@@ -106,6 +106,17 @@ class RootAndErrorsTest(unittest.TestCase):
         self.assertNotIn("Traceback", text)
 
 
+class ProgressTest(unittest.TestCase):
+    def test_progress_is_clamped_to_the_contract_range(self):
+        # The GUI parses "@progress <0-100> <message>"; out-of-range values break the bar.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            system.progress(150, "high")
+            system.progress(-5, "low")
+            system.progress(42, "mid")
+        self.assertEqual(out.getvalue(), "@progress 100 high\n@progress 0 low\n@progress 42 mid\n")
+
+
 class AtomicOutputTest(unittest.TestCase):
     def test_keeps_the_old_file_until_the_new_one_is_complete(self):
         with tempfile.TemporaryDirectory() as tmp:

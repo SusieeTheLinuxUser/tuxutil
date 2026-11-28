@@ -187,8 +187,8 @@ def atomic_output(path):
 
 
 def progress(percent, message=""):
-    """Machine-readable progress line, parsed by the GUI."""
-    print(f"@progress {int(percent)} {message}", flush=True)
+    """Machine-readable progress line, parsed by the GUI. Clamped to the 0-100 it expects."""
+    print(f"@progress {min(100, max(0, int(percent)))} {message}", flush=True)
 
 
 def self_cmd():

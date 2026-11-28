@@ -543,7 +543,10 @@ def update_md5sum(text, updates):
     for line in text.splitlines():
         if not line.strip():
             continue
-        digest, rel = line.split(None, 1)
+        fields = line.split(None, 1)
+        if len(fields) != 2:
+            continue  # a digest with no file name cannot be updated
+        digest, rel = fields
         key = _md5_key(rel)
         if key in updates:
             lines.append(f"{updates[key]}  {rel.strip()}")

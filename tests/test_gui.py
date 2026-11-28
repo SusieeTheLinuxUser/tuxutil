@@ -106,6 +106,33 @@ class TestGuiNoPySide6(unittest.TestCase):
         self.assertIn("MB", gui.format_size(1024 * 1024 * 5))
         self.assertIn("GB", gui.format_size(32010928128))
 
+    def test_split_password_takes_every_flag_shape_out_of_argv(self):
+        self.assertEqual(gui.split_password(["winiso", "build", "--password", "hunter2"]),
+                         (["winiso", "build"], "hunter2"))
+        # The =-form must leave argv too, or the password sits in /proc.
+        self.assertEqual(gui.split_password(["build", "--password=secret", "-o", "x.iso"]),
+                         (["build", "-o", "x.iso"], "secret"))
+        # A flag left without a value must not crash and must not eat anything.
+        self.assertEqual(gui.split_password(["build", "--password"]), (["build"], ""))
+        self.assertEqual(gui.split_password(["build", "--password="]), (["build"], ""))
+        # Given twice: every occurrence leaves argv, the last value wins (as argparse reads it).
+        self.assertEqual(gui.split_password(["build", "--password", "a", "--password", "b"]), (["build"], "b"))
+        self.assertEqual(gui.split_password(["build", "--password", "a", "--password"]), (["build"], ""))
+        self.assertEqual(gui.split_password(["build", "--password=a", "--password=b"]), (["build"], "b"))
+        self.assertEqual(gui.split_password(["build", "-o", "x.iso"]), (["build", "-o", "x.iso"], ""))
+
+    def test_mask_handles_a_password_flag_twice_at_the_end_and_bare(self):
+        self.assertEqual(
+            gui.mask_command_for_log(["x", "--password", "a", "--password", "b", "-o", "y.iso"]),
+            shlex.join(["x", "--password", "******", "--password", "******", "-o", "y.iso"]),
+        )
+        self.assertEqual(gui.mask_command_for_log(["x", "--password=s3cret"]),
+                         shlex.join(["x", "--password=******"]))
+        self.assertEqual(gui.mask_command_for_log(["x", "--password"]), shlex.join(["x", "--password"]))
+
+    def test_format_size_huge_value_does_not_crash(self):
+        self.assertEqual(gui.format_size(10**400), f"{10**400} B")
+
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed; skipping GUI tests")
 class TestTuxUtilGui(unittest.TestCase):
@@ -174,6 +201,12 @@ class TestTuxUtilGui(unittest.TestCase):
         self.assertEqual(form.collect_args(), ["--mode", "b"])
         form.fields["--compression"][1].setCurrentText("xz")
         self.assertEqual(form.collect_args(), ["--compression", "xz", "--mode", "b"])
+
+    def test_a_password_reaches_the_cli_exactly_as_typed(self):
+        # Other fields lose stray whitespace; a password must not be silently altered.
+        form = gui.DynamicFormWidget([{"flag": "--password", "type": "str", "label": "Local Password"}])
+        form.fields["--password"][1].setText("  hunt er2  ")
+        self.assertEqual(form.collect_args(), ["--password", "  hunt er2  "])
 
     def test_clicking_an_edition_fills_the_edition_option(self):
         tab = self.win.tab_winiso
@@ -750,6 +783,15 @@ class ProcessFailureTest(unittest.TestCase):
             self.assertTrue(wait_until(lambda: self.win.active_process is None))
         log = self.win.log_text.toPlainText()
         self.assertIn("ARGV ['winiso', 'build', '--username', 'tux'] ENV hunter2", log)
+
+    def test_a_password_given_twice_leaves_argv_once_with_the_last_value(self):
+        code = "import os, sys; print('ARGV', sys.argv[1:], 'ENV', os.environ.get('TUXUTIL_PASSWORD'))"
+        with patch.dict(os.environ, {"TUXUTIL_CLI": shlex.join([sys.executable, "-c", code])}):
+            self.win.run_cli_job(["winiso", "build", "--password", "a", "--password", "b"], "Build")
+            self.assertTrue(wait_until(lambda: self.win.active_process is None))
+        log = self.win.log_text.toPlainText()
+        self.assertIn("ARGV ['winiso', 'build'] ENV b", log)
+        self.assertNotIn("'a'", log)
 
     def test_stale_linux_info_cannot_enable_build(self):
         tab = self.win.tab_linuxiso

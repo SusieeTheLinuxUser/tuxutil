@@ -61,11 +61,31 @@ def get_cli_base_cmd():
 
 
 def split_password(args):
-    """Take --password's value out of argv, where other processes can read it in /proc."""
-    if "--password" not in args:
-        return args, ""
-    i = args.index("--password")
-    return args[:i] + args[i + 2:], args[i + 1]
+    """Take --password's value out of argv, where other processes can read it in /proc.
+
+    Covers --password VALUE and --password=VALUE, a flag left without a value,
+    and repeats: every occurrence leaves argv, and the last value wins, which
+    is how argparse would have read it.
+    """
+    password = ""
+    kept = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--password":
+            if i + 1 < len(args):
+                password = args[i + 1]
+                i += 2
+            else:
+                password = ""  # a bare flag at the end has no value, like argparse sees it
+                i += 1
+        elif isinstance(arg, str) and arg.startswith("--password="):
+            password = arg.split("=", 1)[1]
+            i += 1
+        else:
+            kept.append(arg)
+            i += 1
+    return kept, password
 
 
 def mask_command_for_log(cmd):
@@ -110,7 +130,11 @@ def format_size(size_bytes):
     if not size_bytes or size_bytes <= 0:
         return "0 B"
     units = ["B", "KB", "MB", "GB", "TB", "PB"]
-    size = float(size_bytes)
+    try:
+        size = float(size_bytes)
+    except OverflowError:
+        # ponytail: past float's range no unit fits, so show the raw byte count.
+        return f"{size_bytes} B"
     for unit in units:
         if size < 1024.0 or unit == "PB":
             return f"{int(size)} {unit}" if unit in ("B", "KB") else f"{size:.1f} {unit}"
@@ -439,7 +463,10 @@ if HAS_PYSIDE6:
                     if val:
                         args.extend([flag, val])
                 elif ftype in ("str", "path"):
-                    val = widget.text().strip()
+                    val = widget.text()
+                    # A password must reach the CLI exactly as typed; other fields lose stray whitespace.
+                    if "password" not in flag.lower():
+                        val = val.strip()
                     if val:
                         args.extend([flag, val])
                 elif ftype == "list":

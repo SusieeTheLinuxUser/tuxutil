@@ -258,6 +258,14 @@ class IsoDownloadTests(unittest.TestCase):
         entry = {"releases_url": self.base + "/SUMS", "variant": "KDE"}
         self.assertEqual(self.latest_with_body(entry, json.dumps(rows)), ("https://x.test/new.iso", "new.iso", good))
 
+    def test_fedora_style_list_skips_versions_int_cannot_read(self):
+        """² passes str.isdigit but int() rejects it: the row is skipped like "11 Beta", not fatal."""
+        good = "a" * 64
+        rows = [{"version": "²", "arch": "x86_64", "variant": "KDE", "link": "https://x.test/weird.iso", "sha256": "b" * 64},
+                {"version": "10", "arch": "x86_64", "variant": "KDE", "link": "https://x.test/new.iso", "sha256": good}]
+        entry = {"releases_url": self.base + "/SUMS", "variant": "KDE"}
+        self.assertEqual(self.latest_with_body(entry, json.dumps(rows)), ("https://x.test/new.iso", "new.iso", good))
+
     def test_pop_style_build_uses_its_url_and_hash(self):
         body = json.dumps({"url": "https://x.test/pop_20.iso", "sha_sum": "A" * 64})
         self.assertEqual(self.latest_with_body({"build_url": self.base + "/SUMS"}, body),

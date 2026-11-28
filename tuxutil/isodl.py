@@ -143,7 +143,8 @@ def _latest(entry):
         if "releases_url" in entry:
             rows = [row for row in json.loads(_read(entry["releases_url"]))
                     if row.get("arch") == "x86_64" and row.get("variant") == entry["variant"]
-                    and row.get("version", "").isdigit() and row.get("link", "").endswith(".iso")]
+                    # isdecimal, not isdigit: "²" passes isdigit but int() rejects it below.
+                    and row.get("version", "").isdecimal() and row.get("link", "").endswith(".iso")]
             if rows:
                 newest = max(rows, key=lambda row: int(row["version"]))
                 url = newest["link"]

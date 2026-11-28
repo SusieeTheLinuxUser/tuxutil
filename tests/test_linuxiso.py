@@ -292,6 +292,19 @@ class IsoMetadataTest(unittest.TestCase):
         for spec in specs:
             self.assertLessEqual({"flag", "type", "label", "help", "default", "choices"}, set(spec))
 
+    def test_options_list_every_build_flag(self):
+        """options --json describes every build option, so the GUI never misses one."""
+        import argparse
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        linuxiso.register(sub)
+        build = sub.choices["linuxiso"]._subparsers._group_actions[0].choices["build"]
+        accepted = {arg for action in build._actions for arg in action.option_strings
+                    if arg.startswith("--")} - {"--help", "--output"}
+        listed = {spec["flag"] for spec in linuxiso.option_specs()}
+        self.assertEqual(accepted - listed, set())
+        self.assertEqual(listed - accepted, set())
+
 
 class ImageSymlinkTest(unittest.TestCase):
     """A crafted image must not redirect writes from the host onto the user's files."""

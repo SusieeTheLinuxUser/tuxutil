@@ -40,6 +40,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(self.sums)
             return
+        if self.path == "/unknown-total":
+            # 206 with an unknown total and a body cut short; HTTP/1.0 closes after the response.
+            start = int(self.headers["Range"].split("=", 1)[1].split("-", 1)[0])
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(DATA)-1}/*")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(DATA[start:start + 50])
+            return
         if self.path == "/disposition":
             name = '../unsafe\\folder.iso'
         else:
@@ -121,6 +130,17 @@ class IsoDownloadTests(unittest.TestCase):
             self.assertEqual(self.run_download(self.base + "/stale.iso", folder,
                                                sha256=hashlib.sha256(DATA).hexdigest()), 0)
             self.assertEqual((folder / "stale.iso").read_bytes(), DATA)
+
+    def test_unknown_range_total_still_refuses_a_truncated_body(self):
+        """A 206 with `Content-Range: bytes N-M/*` names its last byte; a short body is not whole."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "unknown-total.part").write_bytes(DATA[:20])
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(self.run_download(self.base + "/unknown-total", folder), 1)
+            self.assertIn("incomplete", err.getvalue())
+            self.assertFalse((folder / "unknown-total.iso").exists())
 
     def test_catalog_download_uses_the_newest_listed_file_and_its_checksum(self):
         sums = (f"{'1' * 64} *distro-1.0.iso\n{hashlib.sha256(DATA).hexdigest()} *distro-1.1.iso\n"
@@ -213,6 +233,15 @@ class IsoDownloadTests(unittest.TestCase):
     def test_index_listing_skips_non_version_folders(self):
         matches = {"https://x.test/18/SUMS": ("d-18.iso", "d" * 64)}
         listing = '<a href="../"></a><a href="18/"></a><a href="public/"></a><a href="sha256sum.txt"></a>'
+        result, calls = self.latest_with_index(
+            {"index_url": "https://x.test/", "sums": "SUMS", "pattern": r"d-\d+\.iso"}, listing, matches)
+        self.assertEqual(calls, ["https://x.test/18/SUMS"])
+        self.assertEqual(result[0], "https://x.test/18/d-18.iso")
+
+    def test_index_listing_skips_folders_with_odd_digit_characters(self):
+        """'²'.isdigit() is True but int('²') raises: such folders are skipped like any other odd name."""
+        matches = {"https://x.test/18/SUMS": ("d-18.iso", "d" * 64)}
+        listing = '<a href="²/"></a><a href="18/"></a>'
         result, calls = self.latest_with_index(
             {"index_url": "https://x.test/", "sums": "SUMS", "pattern": r"d-\d+\.iso"}, listing, matches)
         self.assertEqual(calls, ["https://x.test/18/SUMS"])
@@ -341,6 +370,30 @@ class IsoDownloadTests(unittest.TestCase):
                 self.assertEqual((folder / "keep.txt").read_text(), "keep this")
                 self.assertFalse((folder / "a.iso").exists())
 
+    def test_part_swapped_mid_download_is_never_saved(self):
+        """A .part swapped for a symlink after the write fd was opened is not hashed or renamed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "keep.txt").write_text("keep this")
+            part = folder / "a.iso.part"
+            real_progress = isodl.system.progress
+            swapped = []
+
+            def swap_part(percent, message):
+                if not swapped:
+                    swapped.append(percent)
+                    part.unlink()
+                    part.symlink_to(folder / "keep.txt")
+                real_progress(percent, message)
+
+            err = io.StringIO()
+            with patch.object(isodl.system, "progress", swap_part), contextlib.redirect_stderr(err):
+                self.assertEqual(self.run_download(self.base + "/a.iso", folder), 1)
+            self.assertIn("replaced", err.getvalue())
+            self.assertFalse((folder / "a.iso").exists())
+            self.assertTrue(part.is_symlink())
+            self.assertEqual((folder / "keep.txt").read_text(), "keep this")
+
     def test_second_download_of_the_same_file_is_refused(self):
         err = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(err):
@@ -390,6 +443,21 @@ class IsoDownloadTests(unittest.TestCase):
             folder = Path(tmp)
             self.assertEqual(self.run_download(self.base + "/dry.iso", folder), 0)
             self.assertEqual(list(folder.iterdir()), [])
+
+    def test_sha256_with_pasted_whitespace_is_accepted(self):
+        """A checksum pasted from a terminal or a web page often ends with a space or newline."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.assertEqual(self.run_download(self.base + "/a.iso", folder,
+                                               sha256=f"  {hashlib.sha256(DATA).hexdigest()}\n"), 0)
+            self.assertEqual((folder / "a.iso").read_bytes(), DATA)
+
+    def test_sha256_of_only_whitespace_is_refused(self):
+        """Stripping must not turn a blank --sha256 into "no checksum" and save an unverified file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.assertEqual(self.run_download(self.base + "/a.iso", folder, sha256="   "), 1)
+            self.assertFalse((folder / "a.iso").exists())
 
     def test_existing_file_requires_matching_checksum(self):
         with tempfile.TemporaryDirectory() as tmp:

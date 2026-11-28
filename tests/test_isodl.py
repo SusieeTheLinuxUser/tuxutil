@@ -97,6 +97,21 @@ class IsoDownloadTests(unittest.TestCase):
             request.return_value.__enter__.return_value = lines
             self.assertEqual(isodl._from_sums("https://x.test/sums", pattern), (names[2], f"{2:064x}"))
 
+    def test_checksum_list_shapes_real_mirrors_serve(self):
+        """Uppercase hex, the * binary marker, pathed names, CRLF and stray spaces all resolve."""
+        lines = ["ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  *sub/dir.iso\r\n",
+                 "ab" * 32 + "   d-2.iso  \n"]
+        with patch.object(isodl, "_request") as request:
+            request.return_value.__enter__.return_value = [line.encode() for line in lines]
+            self.assertEqual(isodl._from_sums("https://x.test/sums", r"d-2\.iso"),
+                             ("d-2.iso", "ab" * 32))
+
+    def test_a_sums_file_with_only_a_bare_hash_names_nothing(self):
+        """Some sites publish just the digest; with no file name there is no verified download."""
+        with patch.object(isodl, "_request") as request:
+            request.return_value.__enter__.return_value = [("ab" * 32 + "\n").encode()]
+            self.assertIsNone(isodl._from_sums("https://x.test/sums", r".*"))
+
     @classmethod
     def setUpClass(cls):
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)

@@ -125,7 +125,8 @@ def _index_folders(entry):
     folders = []
     for name in re.findall(r'href="([^"?/]+)/"', _read(entry["index_url"])):
         parts = name.split(".")
-        if not all(part.isdigit() for part in parts):
+        # isdigit alone passes "²", which int() then rejects and would kill the whole listing.
+        if not all(part.isascii() and part.isdigit() for part in parts):
             continue
         if entry.get("lts") and (int(parts[0]) % 2 or parts[1:2] != ["04"]):
             continue

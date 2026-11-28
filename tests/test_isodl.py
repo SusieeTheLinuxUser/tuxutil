@@ -238,6 +238,15 @@ class IsoDownloadTests(unittest.TestCase):
         self.assertEqual(calls, ["https://x.test/18/SUMS"])
         self.assertEqual(result[0], "https://x.test/18/d-18.iso")
 
+    def test_index_listing_skips_folders_with_odd_digit_characters(self):
+        """'²'.isdigit() is True but int('²') raises: such folders are skipped like any other odd name."""
+        matches = {"https://x.test/18/SUMS": ("d-18.iso", "d" * 64)}
+        listing = '<a href="²/"></a><a href="18/"></a>'
+        result, calls = self.latest_with_index(
+            {"index_url": "https://x.test/", "sums": "SUMS", "pattern": r"d-\d+\.iso"}, listing, matches)
+        self.assertEqual(calls, ["https://x.test/18/SUMS"])
+        self.assertEqual(result[0], "https://x.test/18/d-18.iso")
+
     def test_fedora_style_list_picks_the_newest_stable_x86_iso(self):
         good, old, beta = "a" * 64, "b" * 64, "c" * 64
         rows = [{"version": "9", "arch": "x86_64", "variant": "KDE", "link": "https://x.test/old.iso", "sha256": old},

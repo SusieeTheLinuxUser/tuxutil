@@ -99,25 +99,35 @@ def load_snapshot():
     return normal, inverse, mounts, swaps, zram_backing_devs()
 
 
+UNREADABLE_ZRAM = "unreadable zram backing_dev"
+
+
 def zram_backing_devs(root="/sys/block"):
     """Device paths zram uses as writeback stores, one per configured zram device.
 
     The kernel holds a backing device open: it shows no mount and no swap, so
-    nothing else in the snapshot places it on a disk. Missing, unreadable,
-    empty and 'none' entries mean no store; real paths are placed like any
-    other device, so a path under /dev/disk/by-id resolves through canon().
+    nothing else in the snapshot places it on a disk. Missing, empty and
+    'none' entries mean no store; real paths are placed like any other device,
+    so a path under /dev/disk/by-id resolves through canon(). An entry we
+    cannot read could hide a store, so it comes back as UNREADABLE_ZRAM, which
+    places on no disk and therefore blocks them all.
     """
     found = []
     try:
         names = sorted(os.listdir(root))
-    except OSError:
+    except FileNotFoundError:
         return found
+    except OSError:
+        return [UNREADABLE_ZRAM]
     for name in names:
         if not name.startswith("zram"):
             continue
         try:
             value = (Path(root) / name / "backing_dev").read_text().strip()
+        except FileNotFoundError:
+            continue
         except OSError:
+            found.append(UNREADABLE_ZRAM)
             continue
         if value and value != "none":
             found.append(value)

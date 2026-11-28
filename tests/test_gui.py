@@ -117,6 +117,7 @@ class TestGuiNoPySide6(unittest.TestCase):
         self.assertEqual(gui.split_password(["build", "--password="]), (["build"], ""))
         # Given twice: every occurrence leaves argv, the last value wins (as argparse reads it).
         self.assertEqual(gui.split_password(["build", "--password", "a", "--password", "b"]), (["build"], "b"))
+        self.assertEqual(gui.split_password(["build", "--password", "a", "--password"]), (["build"], ""))
         self.assertEqual(gui.split_password(["build", "--password=a", "--password=b"]), (["build"], "b"))
         self.assertEqual(gui.split_password(["build", "-o", "x.iso"]), (["build", "-o", "x.iso"], ""))
 

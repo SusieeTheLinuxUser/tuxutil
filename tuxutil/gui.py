@@ -77,6 +77,7 @@ def split_password(args):
                 password = args[i + 1]
                 i += 2
             else:
+                password = ""  # a bare flag at the end has no value, like argparse sees it
                 i += 1
         elif isinstance(arg, str) and arg.startswith("--password="):
             password = arg.split("=", 1)[1]

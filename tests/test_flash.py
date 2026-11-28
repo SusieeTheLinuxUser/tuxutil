@@ -327,14 +327,34 @@ class ZramBackingTest(unittest.TestCase):
             (root / "zram2" / "backing_dev").write_text("none\n")
             (root / "zram3").mkdir()
             (root / "zram3" / "backing_dev").write_text("")  # empty value
-            locked = root / "zram4"
-            locked.mkdir()
-            (locked / "backing_dev").write_text("/dev/sdz9")
-            os.chmod(locked / "backing_dev", 0)  # unreadable
             (root / "sdaa").mkdir()  # not a zram device
             (root / "sdaa" / "backing_dev").write_text("/dev/sdb3")
             self.assertEqual(flash.zram_backing_devs(root=root), ["/dev/sdb2"])
+            locked = root / "zram4" / "backing_dev"
+            locked.parent.mkdir()
+            locked.write_text("/dev/sdz9")
+            real_read = Path.read_text
+
+            def read_text(path, *args, **kwargs):
+                # A mock, not chmod: root reads a mode-000 file anyway.
+                if path == locked:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_read(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", read_text):
+                self.assertEqual(flash.zram_backing_devs(root=root), ["/dev/sdb2", flash.UNREADABLE_ZRAM])
         self.assertEqual(flash.zram_backing_devs(root="nonexistent-root"), [])
+
+    def test_an_unreadable_backing_dev_blocks_every_disk(self):
+        rows = flash.list_disks(*snap(
+            [disk("sdb", "/dev/sdb", 16_000_000_000, "usb", True, model="Ultra"),
+             disk("sdc", "/dev/sdc", 32_000_000_000, "usb", True, model="Big")],
+            zram=(flash.UNREADABLE_ZRAM,),
+        ))
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertFalse(row["safe"], row)
+            self.assertIn("zram writeback", row["reason"])
 
 
 class WriteGuardTest(unittest.TestCase):

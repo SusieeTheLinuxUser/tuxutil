@@ -49,6 +49,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(DATA[start:start + 50])
             return
+        if self.path == "/weird-length":
+            # A body the client cannot length-check, behind a header int() would choke on.
+            self.send_response(200)
+            self.send_header("Content-Length", "²")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(DATA)
+            self.close_connection = True
+            return
         if self.path == "/disposition":
             name = '../unsafe\\folder.iso'
         else:
@@ -87,6 +96,21 @@ class IsoDownloadTests(unittest.TestCase):
         with patch.object(isodl, "_request") as request:
             request.return_value.__enter__.return_value = lines
             self.assertEqual(isodl._from_sums("https://x.test/sums", pattern), (names[2], f"{2:064x}"))
+
+    def test_checksum_list_shapes_real_mirrors_serve(self):
+        """Uppercase hex, the * binary marker, pathed names, CRLF and stray spaces all resolve."""
+        lines = ["ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  *sub/dir.iso\r\n",
+                 "ab" * 32 + "   d-2.iso  \n"]
+        with patch.object(isodl, "_request") as request:
+            request.return_value.__enter__.return_value = [line.encode() for line in lines]
+            self.assertEqual(isodl._from_sums("https://x.test/sums", r"d-2\.iso"),
+                             ("d-2.iso", "ab" * 32))
+
+    def test_a_sums_file_with_only_a_bare_hash_names_nothing(self):
+        """Some sites publish just the digest; with no file name there is no verified download."""
+        with patch.object(isodl, "_request") as request:
+            request.return_value.__enter__.return_value = [("ab" * 32 + "\n").encode()]
+            self.assertIsNone(isodl._from_sums("https://x.test/sums", r".*"))
 
     @classmethod
     def setUpClass(cls):
@@ -255,6 +279,14 @@ class IsoDownloadTests(unittest.TestCase):
                 {"version": "11", "arch": "aarch64", "variant": "KDE", "link": "https://x.test/arm.iso", "sha256": beta},
                 {"version": "11", "arch": "x86_64", "variant": "Labs", "link": "https://x.test/labs.iso", "sha256": beta},
                 {"version": "11", "arch": "x86_64", "variant": "KDE", "link": "https://x.test/disk.raw.xz", "sha256": beta}]
+        entry = {"releases_url": self.base + "/SUMS", "variant": "KDE"}
+        self.assertEqual(self.latest_with_body(entry, json.dumps(rows)), ("https://x.test/new.iso", "new.iso", good))
+
+    def test_fedora_style_list_skips_versions_int_cannot_read(self):
+        """² passes str.isdigit but int() rejects it: the row is skipped like "11 Beta", not fatal."""
+        good = "a" * 64
+        rows = [{"version": "²", "arch": "x86_64", "variant": "KDE", "link": "https://x.test/weird.iso", "sha256": "b" * 64},
+                {"version": "10", "arch": "x86_64", "variant": "KDE", "link": "https://x.test/new.iso", "sha256": good}]
         entry = {"releases_url": self.base + "/SUMS", "variant": "KDE"}
         self.assertEqual(self.latest_with_body(entry, json.dumps(rows)), ("https://x.test/new.iso", "new.iso", good))
 
@@ -428,6 +460,13 @@ class IsoDownloadTests(unittest.TestCase):
             self.assertEqual(self.run_download(self.base + "/a.iso", Path(tmp)), 0)
             self.assertEqual((Path(tmp) / "a.iso").read_bytes(), DATA)
         self.assertIn("was resumed", out.getvalue())
+
+    def test_a_garbage_content_length_does_not_kill_the_download(self):
+        """Content-Length ² is no length: the body is read to EOF and the checksum decides."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_download(self.base + "/weird-length", Path(tmp),
+                                               sha256=hashlib.sha256(DATA).hexdigest()), 0)
+            self.assertEqual((Path(tmp) / "weird-length").read_bytes(), DATA)
 
     def test_no_target_at_all_is_a_clear_error(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ"):

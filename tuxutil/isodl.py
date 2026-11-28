@@ -257,7 +257,7 @@ def cmd_download(args):
         if not target:
             raise ValueError("TARGET is required: a catalog ID or an http(s) URL.")
         url, entry = _target(target)
-        expected = args.sha256.lower() if args.sha256 else None
+        expected = args.sha256.strip().lower() if args.sha256 else None
         if expected and not re.fullmatch(r"[0-9a-f]{64}", expected):
             raise ValueError("--sha256 must contain exactly 64 hexadecimal characters.")
         output = Path(args.output).expanduser() if args.output else None

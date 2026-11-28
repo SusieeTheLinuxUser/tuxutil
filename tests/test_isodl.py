@@ -391,6 +391,14 @@ class IsoDownloadTests(unittest.TestCase):
             self.assertEqual(self.run_download(self.base + "/dry.iso", folder), 0)
             self.assertEqual(list(folder.iterdir()), [])
 
+    def test_sha256_with_pasted_whitespace_is_accepted(self):
+        """A checksum pasted from a terminal or a web page often ends with a space or newline."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.assertEqual(self.run_download(self.base + "/a.iso", folder,
+                                               sha256=f"  {hashlib.sha256(DATA).hexdigest()}\n"), 0)
+            self.assertEqual((folder / "a.iso").read_bytes(), DATA)
+
     def test_existing_file_requires_matching_checksum(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

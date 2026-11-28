@@ -270,6 +270,12 @@ class IsoMetadataTest(unittest.TestCase):
         new = linuxiso.update_md5sum(old, {"/casper/filesystem.squashfs": "ccc"})
         self.assertEqual(new, "ccc  ./casper/filesystem.squashfs\nbbb  ./boot/grub/grub.cfg\n")
 
+    def test_md5sum_line_without_a_filename_is_skipped(self):
+        # A truncated md5sum.txt (a digest with no file name) must not crash the build.
+        old = "aaa  ./casper/filesystem.squashfs\nbbb\n"
+        new = linuxiso.update_md5sum(old, {"/casper/filesystem.squashfs": "ccc"})
+        self.assertEqual(new, "ccc  ./casper/filesystem.squashfs\n")
+
     def test_signatures_of_changed_files_are_dropped(self):
         stale = linuxiso.stale_signature_paths(
             ["/arch/x86_64/airootfs.sfs.cms.sig", "/arch/x86_64/airootfs.sfs", "/other.sig"],
@@ -285,6 +291,19 @@ class IsoMetadataTest(unittest.TestCase):
         self.assertNotIn("-o", [spec["flag"] for spec in specs])
         for spec in specs:
             self.assertLessEqual({"flag", "type", "label", "help", "default", "choices"}, set(spec))
+
+    def test_options_list_every_build_flag(self):
+        """options --json describes every build option, so the GUI never misses one."""
+        import argparse
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        linuxiso.register(sub)
+        build = sub.choices["linuxiso"]._subparsers._group_actions[0].choices["build"]
+        accepted = {arg for action in build._actions for arg in action.option_strings
+                    if arg.startswith("--")} - {"--help", "--output"}
+        listed = {spec["flag"] for spec in linuxiso.option_specs()}
+        self.assertEqual(accepted - listed, set())
+        self.assertEqual(listed - accepted, set())
 
 
 class ImageSymlinkTest(unittest.TestCase):

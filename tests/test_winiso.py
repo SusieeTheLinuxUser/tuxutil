@@ -447,6 +447,23 @@ class TestCLIOptionsOutput(unittest.TestCase):
         for flag in required:
             self.assertIn(flag, flags, f"Missing option: {flag}")
 
+    def test_options_list_every_build_flag(self):
+        """options --json describes every build option, so the GUI never misses one."""
+        import argparse
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        winiso.register(sub)
+        build = sub.choices["winiso"]._subparsers._group_actions[0].choices["build"]
+        accepted = {arg for action in build._actions for arg in action.option_strings
+                    if arg.startswith("--")} - {"--help", "--output"}
+        listed = {opt["flag"] for opt in winiso._option_table()}
+        self.assertEqual(accepted - listed, set())
+
+    def test_work_dir_opens_a_folder_picker(self):
+        """The GUI picks a folder, not a file, only when a path option's help starts with "Directory"."""
+        work_dir = next(o for o in winiso._option_table() if o["flag"] == "--work-dir")
+        self.assertTrue(work_dir["help"].startswith("Directory"))
+
 
 class TestBootRecordSelection(unittest.TestCase):
     """Boot catalog selection used by the ISO builder."""

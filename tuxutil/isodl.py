@@ -143,7 +143,8 @@ def _latest(entry):
         if "releases_url" in entry:
             rows = [row for row in json.loads(_read(entry["releases_url"]))
                     if row.get("arch") == "x86_64" and row.get("variant") == entry["variant"]
-                    and row.get("version", "").isdigit() and row.get("link", "").endswith(".iso")]
+                    # isdecimal, not isdigit: "²" passes isdigit but int() rejects it below.
+                    and row.get("version", "").isdecimal() and row.get("link", "").endswith(".iso")]
             if rows:
                 newest = max(rows, key=lambda row: int(row["version"]))
                 url = newest["link"]
@@ -299,7 +300,9 @@ def cmd_download(args):
                     total = int(match.group(3)) if match.group(3) != "*" else int(match.group(2)) + 1
                 else:
                     length = response.headers.get("Content-Length")
-                    total = int(length) if length and length.isdigit() else None
+                    # isdecimal, not isdigit: "²" passes isdigit but int() would crash the run;
+                    # a length we cannot read counts as no length (http.client then reads to EOF).
+                    total = int(length) if length and length.isdecimal() else None
                 if total is not None:
                     free = shutil.disk_usage(folder).free
                     needed = max(0, total - offset)

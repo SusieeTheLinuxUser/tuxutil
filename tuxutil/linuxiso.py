@@ -566,12 +566,16 @@ def format_checksum(digest, basename):
 
 
 def stale_signature_paths(paths, changed):
+    """Signatures that no longer match: exactly each changed file's own detached sigs.
+
+    Exact match only. A prefix match would take signatures of files that did not
+    change with it: /boot/vmlinuz would also delete /boot/vmlinuz-lts.sig.
+    """
     stale = []
     for path in paths:
         for source in changed:
-            if path == source + ".gpg" or path == source + ".sig" or path == source + ".cms.sig":
-                stale.append(path)
-            elif path.startswith(source) and path.endswith(".sig"):
+            # .ipxe.sig: archiso signs the same file again for iPXE netboot.
+            if path in (source + ".gpg", source + ".sig", source + ".cms.sig", source + ".ipxe.sig"):
                 stale.append(path)
         if path.endswith("/md5sum.txt.gpg"):
             stale.append(path)

@@ -282,6 +282,26 @@ class IsoMetadataTest(unittest.TestCase):
             {"/arch/x86_64/airootfs.sfs"})
         self.assertEqual(stale, ["/arch/x86_64/airootfs.sfs.cms.sig"])
 
+    def test_a_similar_kernel_s_sig_is_kept(self):
+        # /boot/vmlinuz changed; /boot/vmlinuz-lts.sig signs the unchanged -lts kernel.
+        stale = linuxiso.stale_signature_paths(
+            ["/boot/vmlinuz.sig", "/boot/vmlinuz-lts.sig", "/boot/vmlinuz-lts"],
+            {"/boot/vmlinuz"})
+        self.assertEqual(stale, ["/boot/vmlinuz.sig"])
+
+    def test_the_lz_initrd_s_sig_is_kept(self):
+        # /casper/initrd changed; /casper/initrd.lz.sig signs the unchanged initrd.lz.
+        stale = linuxiso.stale_signature_paths(
+            ["/casper/initrd", "/casper/initrd.lz.sig"],
+            {"/casper/initrd"})
+        self.assertEqual(stale, [])
+
+    def test_a_changed_file_s_ipxe_sig_is_dropped(self):
+        stale = linuxiso.stale_signature_paths(
+            ["/arch/x86_64/airootfs.sfs", "/arch/x86_64/airootfs.sfs.ipxe.sig"],
+            {"/arch/x86_64/airootfs.sfs"})
+        self.assertEqual(stale, ["/arch/x86_64/airootfs.sfs.ipxe.sig"])
+
     def test_options_json_shape(self):
         out = StringIO()
         with redirect_stdout(out):

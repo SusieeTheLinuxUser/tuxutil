@@ -1129,7 +1129,7 @@ def _option_table():
          "help": "solid (ESD/LZMS), lzx, or none. Files over 4GB are split into install*.swm.",
          "default": "solid", "choices": ["solid", "lzx", "none"]},
         {"flag": "--work-dir", "type": "path", "label": "Work Directory",
-         "help": "Folder for the build's temporary files. Default: a new folder next to the output ISO.",
+         "help": "Directory for the build's temporary files. Default: a new folder next to the output ISO.",
          "default": "", "choices": []},
     ]
 

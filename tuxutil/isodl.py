@@ -212,8 +212,10 @@ def _response_name(response, url):
 
 
 def _sha256(path):
+    """Hash a path, or an open fd (from its start, leaving the fd open)."""
     digest = hashlib.sha256()
-    with open(path, "rb") as stream:
+    with open(path, "rb", closefd=not isinstance(path, int)) as stream:
+        stream.seek(0)
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
@@ -258,8 +260,9 @@ def cmd_download(args):
         if not target:
             raise ValueError("TARGET is required: a catalog ID or an http(s) URL.")
         url, entry = _target(target)
-        expected = args.sha256.strip().lower() if args.sha256 else None
-        if expected and not re.fullmatch(r"[0-9a-f]{64}", expected):
+        expected = args.sha256.strip().lower() if args.sha256 is not None else None
+        # "is not None": a hash of only spaces strips to "" and must be refused, not skipped.
+        if expected is not None and not re.fullmatch(r"[0-9a-f]{64}", expected):
             raise ValueError("--sha256 must contain exactly 64 hexadecimal characters.")
         output = Path(args.output).expanduser() if args.output else None
         folder = output.parent if output else (Path(args.dir).expanduser() if args.dir else Path.home() / "Downloads")
@@ -330,7 +333,8 @@ def cmd_download(args):
         if part.is_symlink() or not part.exists() or os.stat(part).st_ino != os.fstat(lock).st_ino:
             raise ValueError("The partial file was replaced while downloading; nothing was saved.")
         system.progress(99, "Checking the download")
-        actual = _sha256(part)
+        # Hash the pinned fd, not the path, so a file swapped in now is never the one verified.
+        actual = _sha256(lock)
         if expected and actual != expected:
             part.unlink(missing_ok=True)
             raise ValueError(f"SHA-256 mismatch: expected {expected}, got {actual}; partial file deleted.")
@@ -342,6 +346,10 @@ def cmd_download(args):
         # ponytail: a file created between this check and the rename is still replaced; os.link fails on FAT and exFAT.
         if final.exists():
             raise ValueError(f"Refusing to overwrite existing file: {final}; partial file kept.")
+        # ponytail: re-checked right before the rename; a swap in the microseconds between this and os.replace
+        # still wins (no rename-by-fd in Python). Needs write access to the download folder, i.e. the same user.
+        if part.is_symlink() or os.stat(part).st_ino != os.fstat(lock).st_ino:
+            raise ValueError("The partial file was replaced while downloading; nothing was saved.")
         os.replace(part, final)
         system.progress(100, "Download complete")
         print(f"@saved {final.absolute()}")

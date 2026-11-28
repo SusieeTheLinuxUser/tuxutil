@@ -452,6 +452,13 @@ class IsoDownloadTests(unittest.TestCase):
                                                sha256=f"  {hashlib.sha256(DATA).hexdigest()}\n"), 0)
             self.assertEqual((folder / "a.iso").read_bytes(), DATA)
 
+    def test_sha256_of_only_whitespace_is_refused(self):
+        """Stripping must not turn a blank --sha256 into "no checksum" and save an unverified file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.assertEqual(self.run_download(self.base + "/a.iso", folder, sha256="   "), 1)
+            self.assertFalse((folder / "a.iso").exists())
+
     def test_existing_file_requires_matching_checksum(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

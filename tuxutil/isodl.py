@@ -291,7 +291,8 @@ def cmd_download(args):
                     match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range)
                     if not match or int(match.group(1)) != offset:
                         raise ValueError("Server returned an invalid Range response; partial file was kept.")
-                    total = int(match.group(3)) if match.group(3) != "*" else None
+                    # A "*" total is unknown, but the range's end byte still bounds the body.
+                    total = int(match.group(3)) if match.group(3) != "*" else int(match.group(2)) + 1
                 else:
                     length = response.headers.get("Content-Length")
                     total = int(length) if length and length.isdigit() else None

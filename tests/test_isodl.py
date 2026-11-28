@@ -40,6 +40,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(self.sums)
             return
+        if self.path == "/unknown-total":
+            # 206 with an unknown total and a body cut short; HTTP/1.0 closes after the response.
+            start = int(self.headers["Range"].split("=", 1)[1].split("-", 1)[0])
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(DATA)-1}/*")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(DATA[start:start + 50])
+            return
         if self.path == "/disposition":
             name = '../unsafe\\folder.iso'
         else:
@@ -121,6 +130,17 @@ class IsoDownloadTests(unittest.TestCase):
             self.assertEqual(self.run_download(self.base + "/stale.iso", folder,
                                                sha256=hashlib.sha256(DATA).hexdigest()), 0)
             self.assertEqual((folder / "stale.iso").read_bytes(), DATA)
+
+    def test_unknown_range_total_still_refuses_a_truncated_body(self):
+        """A 206 with `Content-Range: bytes N-M/*` names its last byte; a short body is not whole."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "unknown-total.part").write_bytes(DATA[:20])
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(self.run_download(self.base + "/unknown-total", folder), 1)
+            self.assertIn("incomplete", err.getvalue())
+            self.assertFalse((folder / "unknown-total.iso").exists())
 
     def test_catalog_download_uses_the_newest_listed_file_and_its_checksum(self):
         sums = (f"{'1' * 64} *distro-1.0.iso\n{hashlib.sha256(DATA).hexdigest()} *distro-1.1.iso\n"

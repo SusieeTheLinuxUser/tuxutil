@@ -326,6 +326,9 @@ def cmd_download(args):
                             shown = percent
             if total is not None and received != total:
                 raise ValueError(f"Download incomplete: expected {total} bytes, received {received}; partial file kept.")
+        # The lock fd pins the real .part: a path swapped in mid-download must not be hashed or renamed.
+        if part.is_symlink() or not part.exists() or os.stat(part).st_ino != os.fstat(lock).st_ino:
+            raise ValueError("The partial file was replaced while downloading; nothing was saved.")
         system.progress(99, "Checking the download")
         actual = _sha256(part)
         if expected and actual != expected:

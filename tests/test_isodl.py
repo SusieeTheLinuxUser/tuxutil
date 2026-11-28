@@ -370,6 +370,30 @@ class IsoDownloadTests(unittest.TestCase):
                 self.assertEqual((folder / "keep.txt").read_text(), "keep this")
                 self.assertFalse((folder / "a.iso").exists())
 
+    def test_part_swapped_mid_download_is_never_saved(self):
+        """A .part swapped for a symlink after the write fd was opened is not hashed or renamed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "keep.txt").write_text("keep this")
+            part = folder / "a.iso.part"
+            real_progress = isodl.system.progress
+            swapped = []
+
+            def swap_part(percent, message):
+                if not swapped:
+                    swapped.append(percent)
+                    part.unlink()
+                    part.symlink_to(folder / "keep.txt")
+                real_progress(percent, message)
+
+            err = io.StringIO()
+            with patch.object(isodl.system, "progress", swap_part), contextlib.redirect_stderr(err):
+                self.assertEqual(self.run_download(self.base + "/a.iso", folder), 1)
+            self.assertIn("replaced", err.getvalue())
+            self.assertFalse((folder / "a.iso").exists())
+            self.assertTrue(part.is_symlink())
+            self.assertEqual((folder / "keep.txt").read_text(), "keep this")
+
     def test_second_download_of_the_same_file_is_refused(self):
         err = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(err):

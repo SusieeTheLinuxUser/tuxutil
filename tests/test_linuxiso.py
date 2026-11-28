@@ -270,6 +270,12 @@ class IsoMetadataTest(unittest.TestCase):
         new = linuxiso.update_md5sum(old, {"/casper/filesystem.squashfs": "ccc"})
         self.assertEqual(new, "ccc  ./casper/filesystem.squashfs\nbbb  ./boot/grub/grub.cfg\n")
 
+    def test_md5sum_line_without_a_filename_is_skipped(self):
+        # A truncated md5sum.txt (a digest with no file name) must not crash the build.
+        old = "aaa  ./casper/filesystem.squashfs\nbbb\n"
+        new = linuxiso.update_md5sum(old, {"/casper/filesystem.squashfs": "ccc"})
+        self.assertEqual(new, "ccc  ./casper/filesystem.squashfs\n")
+
     def test_signatures_of_changed_files_are_dropped(self):
         stale = linuxiso.stale_signature_paths(
             ["/arch/x86_64/airootfs.sfs.cms.sig", "/arch/x86_64/airootfs.sfs", "/other.sig"],

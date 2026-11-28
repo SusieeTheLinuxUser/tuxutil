@@ -65,10 +65,15 @@ def status():
     """One dict about tuxutil itself, for doctor's JSON and text line."""
     cur, latest = current_version(), latest_version()
     cur_t = parse_version(cur)  # None for e.g. a "0.2.3.dev0" build: then no update is claimed
+    update = False
+    if latest and cur_t:
+        # 1.0 and 1.0.0 are the same release: pad the shorter tuple before comparing.
+        width = max(len(latest), len(cur_t))
+        update = latest + (0,) * (width - len(latest)) > cur_t + (0,) * (width - len(cur_t))
     return {
         "version": cur,
         "latest": ".".join(map(str, latest)) if latest else None,
-        "update_available": bool(latest and cur_t and latest > cur_t),
+        "update_available": update,
         "update_url": RELEASES_URL,
     }
 

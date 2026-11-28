@@ -106,6 +106,14 @@ class StatusTest(unittest.TestCase):
         with mock.patch("tuxutil.selfupdate.latest_version", return_value=None):
             self.assertFalse(selfupdate.status()["update_available"])
 
+    def test_equal_release_with_a_different_length_is_not_an_update(self):
+        """1.0 and 1.0.0 are the same release: the shorter tuple is padded, not called older."""
+        for cur, latest in (("1.0", (1, 0, 0)), ("1.0.0", (1, 0))):
+            with self.subTest(cur=cur, latest=latest), \
+                    mock.patch("tuxutil.selfupdate.latest_version", return_value=latest), \
+                    mock.patch("tuxutil.selfupdate.current_version", return_value=cur):
+                self.assertFalse(selfupdate.status()["update_available"])
+
 
 class DoctorLineTest(unittest.TestCase):
     def test_doctor_prints_one_selfupdate_line(self):

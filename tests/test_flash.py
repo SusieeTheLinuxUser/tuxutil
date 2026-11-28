@@ -176,6 +176,26 @@ class SafetyTest(unittest.TestCase):
         )
         self.assertIn("swap", held(flash.reason_for("/dev/sdf", normal, inverse, mounts, swaps)))
 
+    def test_zram_swap_missing_from_lsblk_does_not_block_other_disks(self):
+        # /proc/swaps lists /dev/zram0, but lsblk's tree has no zram node at all.
+        # A virtual device is on no whole disk, so it must not block every real disk.
+        normal, inverse, _mounts, _swaps = snap([disk("sdb", "/dev/sdb", 100, "usb", True)])
+        swaps = "Filename Type Size Used Priority\n/dev/zram0 partition 100 0 100\n"
+        rows = flash.list_disks(normal, inverse, {"filesystems": []}, swaps)
+        self.assertTrue(rows[0]["safe"], rows[0]["reason"])
+
+    def test_zram_typed_node_swap_does_not_block_other_disks(self):
+        # Some lsblk versions report zram with its own type instead of "disk".
+        normal, inverse, _mounts, _swaps = snap([
+            disk("sdb", "/dev/sdb", 100, "usb", True),
+            {"name": "zram0", "path": "/dev/zram0", "type": "zram", "size": 1000,
+             "tran": None, "rm": False, "model": None, "fstype": "swap",
+             "mountpoints": ["[SWAP]"]},
+        ])
+        swaps = "Filename Type Size Used Priority\n/dev/zram0 partition 100 0 100\n"
+        rows = flash.list_disks(normal, inverse, {"filesystems": []}, swaps)
+        self.assertTrue(rows[0]["safe"], rows[0]["reason"])
+
     def test_partition_and_rom_are_not_targets(self):
         normal, inverse, mounts, swaps = snap([
             disk("sdc", "/dev/sdc", 16_000_000_000, "usb", True, children=[

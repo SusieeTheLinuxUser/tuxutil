@@ -41,8 +41,8 @@ def part(name, path, parent, size=1024, fstype=None, mountpoints=None, children=
     return node
 
 
-def snap(devices, mounts=None, swaps=""):
-    return {"blockdevices": devices}, {"blockdevices": []}, {"filesystems": mounts or []}, swaps
+def snap(devices, mounts=None, swaps="", zram=()):
+    return {"blockdevices": devices}, {"blockdevices": []}, {"filesystems": mounts or []}, swaps, zram
 
 
 def held(reason):
@@ -53,7 +53,7 @@ def held(reason):
 
 class SafetyTest(unittest.TestCase):
     def test_nvme_system_disk_refused(self):
-        normal, inverse, mounts, swaps = snap([
+        normal, inverse, mounts, swaps, _zram = snap([
             disk("nvme0n1", "/dev/nvme0n1", 4000787030016, "nvme", False, model="Samsung SSD 990", children=[
                 part("nvme0n1p1", "/dev/nvme0n1p1", "nvme0n1", fstype="vfat", mountpoints=["/boot"]),
                 part("nvme0n1p2", "/dev/nvme0n1p2", "nvme0n1", fstype="ext4", mountpoints=["/", "/home", "/var"]),
@@ -68,7 +68,7 @@ class SafetyTest(unittest.TestCase):
     def test_btrfs_subvolumes_refused(self):
         # Mounts come only from findmnt, with the btrfs [subvol] suffix. The
         # partition nodes have no mountpoints, so string-matching the disk is not enough.
-        normal, inverse, _mounts, swaps = snap([
+        normal, inverse, _mounts, swaps, _zram = snap([
             disk("nvme0n1", "/dev/nvme0n1", 4000, "nvme", False, children=[
                 part("nvme0n1p1", "/dev/nvme0n1p1", "nvme0n1", fstype="vfat"),
                 part("nvme0n1p2", "/dev/nvme0n1p2", "nvme0n1", fstype="btrfs"),
@@ -112,7 +112,7 @@ class SafetyTest(unittest.TestCase):
         self.assertFalse(rows[0]["safe"])
 
     def test_empty_card_reader_refused(self):
-        normal, inverse, mounts, swaps = snap([
+        normal, inverse, mounts, swaps, _zram = snap([
             disk("sda", "/dev/sda", 0, "usb", True, model="Mass-Storage"),
         ])
         row = flash.list_disks(normal, inverse, mounts, swaps)[0]
@@ -121,7 +121,7 @@ class SafetyTest(unittest.TestCase):
         self.assertEqual(row["size_bytes"], 0)
 
     def test_usb_stick_allowed_with_data_mount(self):
-        normal, inverse, _mounts, swaps = snap([
+        normal, inverse, _mounts, swaps, _zram = snap([
             disk("sdc", "/dev/sdc", 16_000_000_000, "usb", True, model="Ultra", children=[
                 part("sdc1", "/dev/sdc1", "sdc", fstype="vfat", mountpoints=["/run/media/user/STICK"]),
             ]),
@@ -139,7 +139,7 @@ class SafetyTest(unittest.TestCase):
         self.assertIsInstance(row["size_bytes"], int)
 
     def test_usb_transport_without_removable_flag_allowed(self):
-        normal, inverse, mounts, swaps = snap([
+        normal, inverse, mounts, swaps, _zram = snap([
             disk("sdd", "/dev/sdd", 8_000_000_000, "usb", False, model="Enclosure"),
         ])
         row = flash.list_disks(normal, inverse, mounts, swaps)[0]
@@ -147,7 +147,7 @@ class SafetyTest(unittest.TestCase):
         self.assertFalse(row["removable"])
 
     def test_internal_disk_at_run_media_refused(self):
-        normal, inverse, mounts, swaps = snap([
+        normal, inverse, mounts, swaps, _zram = snap([
             disk("nvme1n1", "/dev/nvme1n1", 4000, "nvme", False, children=[
                 part("nvme1n1p1", "/dev/nvme1n1p1", "nvme1n1", mountpoints=["/run/media/user/storage"]),
             ]),
@@ -157,7 +157,7 @@ class SafetyTest(unittest.TestCase):
         self.assertIn("not removable", row["reason"])
 
     def test_usb_mounted_at_opt_refused(self):
-        normal, inverse, mounts, swaps = snap([
+        normal, inverse, mounts, swaps, _zram = snap([
             disk("sde", "/dev/sde", 8000, "usb", True, children=[
                 part("sde1", "/dev/sde1", "sde", mountpoints=["/opt"]),
             ]),
@@ -168,7 +168,7 @@ class SafetyTest(unittest.TestCase):
         )
 
     def test_swap_on_usb_refused(self):
-        normal, inverse, mounts, swaps = snap(
+        normal, inverse, mounts, swaps, _zram = snap(
             [disk("sdf", "/dev/sdf", 8000, "usb", True, children=[
                 part("sdf1", "/dev/sdf1", "sdf", fstype="swap"),
             ])],
@@ -177,7 +177,7 @@ class SafetyTest(unittest.TestCase):
         self.assertIn("swap", held(flash.reason_for("/dev/sdf", normal, inverse, mounts, swaps)))
 
     def test_partition_and_rom_are_not_targets(self):
-        normal, inverse, mounts, swaps = snap([
+        normal, inverse, mounts, swaps, _zram = snap([
             disk("sdc", "/dev/sdc", 16_000_000_000, "usb", True, children=[
                 part("sdc1", "/dev/sdc1", "sdc"),
             ]),
@@ -189,7 +189,7 @@ class SafetyTest(unittest.TestCase):
         self.assertEqual(flash.reason_for("/dev/sdc1", normal, inverse, mounts, swaps), "not a whole disk")
 
     def test_iso_on_target_refused(self):
-        normal, inverse, _mounts, swaps = snap([
+        normal, inverse, _mounts, swaps, _zram = snap([
             disk("sdc", "/dev/sdc", 16_000_000_000, "usb", True, children=[
                 part("sdc1", "/dev/sdc1", "sdc"),
             ]),
@@ -227,12 +227,12 @@ class SafetyTest(unittest.TestCase):
         self.assertEqual(flash.reason_for("/dev/sdb", normal, inverse, mounts, ""), "holds /")
 
     def test_unplaceable_root_mount_blocks_every_disk(self):
-        normal, inverse, _mounts, swaps = snap([disk("sdb", "/dev/sdb", 100, "usb", True)])
+        normal, inverse, _mounts, swaps, _zram = snap([disk("sdb", "/dev/sdb", 100, "usb", True)])
         mounts = {"filesystems": [{"target": "/", "source": "/dev/root", "fstype": "ext4"}]}
         self.assertFalse(flash.list_disks(normal, inverse, mounts, swaps)[0]["safe"])
 
     def test_loop_mount_does_not_block(self):
-        normal, inverse, _mounts, swaps = snap([
+        normal, inverse, _mounts, swaps, _zram = snap([
             disk("sdb", "/dev/sdb", 100, "usb", True),
             {"name": "loop0", "path": "/dev/loop0", "type": "loop", "size": 10},
         ])
@@ -240,7 +240,7 @@ class SafetyTest(unittest.TestCase):
         self.assertTrue(flash.list_disks(normal, inverse, mounts, swaps)[0]["safe"])
 
     def test_cli_list_json(self):
-        normal, inverse, mounts, swaps = snap([
+        normal, inverse, mounts, swaps, _zram = snap([
             disk("sdc", "/dev/sdc", 100, "usb", True, model="Ultra"),
         ])
         buf = io.StringIO()
@@ -251,6 +251,90 @@ class SafetyTest(unittest.TestCase):
         rows = json.loads(buf.getvalue())
         self.assertEqual(rows[0]["path"], "/dev/sdc")
         self.assertTrue(rows[0]["safe"])
+
+
+class ZramBackingTest(unittest.TestCase):
+    """zram can back its writeback store with a real partition: /sys/block/zramN/backing_dev.
+
+    That partition shows no mount and no swap, so without this check its disk
+    reads as safe and flashing it destroys the live store.
+    """
+
+    def test_backing_partition_blocks_its_disk(self):
+        rows = flash.list_disks(*snap(
+            [disk("sdb", "/dev/sdb", 16_000_000_000, "usb", True, model="Ultra", children=[
+                part("sdb2", "/dev/sdb2", "sdb"),
+            ])],
+            zram=("/dev/sdb2",),
+        ))
+        self.assertFalse(rows[0]["safe"], rows)
+        self.assertIn("zram writeback", rows[0]["reason"])
+
+    def test_backing_whole_disk_blocks_itself(self):
+        rows = flash.list_disks(*snap(
+            [disk("sdc", "/dev/sdc", 32_000_000_000, "usb", True, model="Big")],
+            zram=("/dev/sdc",),
+        ))
+        self.assertFalse(rows[0]["safe"], rows)
+        self.assertIn("zram writeback", rows[0]["reason"])
+
+    def test_backing_by_id_symlink_resolves_to_its_disk(self):
+        # /dev/disk/by-id/... is a symlink to the partition node. canon (realpath)
+        # must resolve it, or the label lands nowhere and blocks every disk.
+        mapping = {"/dev/disk/by-id/usb-Ultra_0001-part2": "/dev/sdb2"}
+        with mock.patch.object(flash.os.path, "realpath", side_effect=lambda p, *a, **k: mapping.get(p, p)):
+            rows = flash.list_disks(*snap(
+                [disk("sdb", "/dev/sdb", 16_000_000_000, "usb", True, model="Ultra", children=[
+                    part("sdb2", "/dev/sdb2", "sdb"),
+                ]), disk("sdc", "/dev/sdc", 8000, "usb", True, model="Other")],
+                zram=("/dev/disk/by-id/usb-Ultra_0001-part2",),
+            ))
+        by_disk = {row["path"]: row for row in rows}
+        self.assertFalse(by_disk["/dev/sdb"]["safe"], by_disk["/dev/sdb"])
+        self.assertIn("zram writeback", by_disk["/dev/sdb"]["reason"])
+        self.assertTrue(by_disk["/dev/sdc"]["safe"], by_disk["/dev/sdc"])
+
+    def test_without_zram_backing_nothing_is_blocked(self):
+        rows = flash.list_disks(*snap(
+            [disk("sdb", "/dev/sdb", 16_000_000_000, "usb", True, model="Ultra", children=[
+                part("sdb2", "/dev/sdb2", "sdb"),
+            ])],
+        ))
+        self.assertTrue(rows[0]["safe"], rows)
+
+    def test_backing_partition_refused_at_the_write_recheck(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp, "x.iso")
+            iso.write_bytes(b"x" * 1024)
+            real_stat = os.stat
+            fake = lambda p, *a, **k: os.stat_result((stat.S_IFBLK,) + (0,) * 9) if p == "/dev/sdb" else real_stat(p, *a, **k)
+            snapshot = snap([disk("sdb", "/dev/sdb", 8 << 30, "usb", True, children=[
+                part("sdb2", "/dev/sdb2", "sdb"),
+            ])], zram=("/dev/sdb2",))
+            with mock.patch.object(flash, "canon", side_effect=lambda p: p), \
+                    mock.patch.object(flash.os, "stat", side_effect=fake):
+                with self.assertRaises(SystemExit) as caught:
+                    flash.prepare(str(iso), "/dev/sdb", "/dev/sdb", snapshot=snapshot)
+            self.assertIn("zram writeback", str(caught.exception))
+
+    def test_backing_dev_read_skips_missing_none_and_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "zram0").mkdir()
+            (root / "zram0" / "backing_dev").write_text("/dev/sdb2\n")
+            (root / "zram1").mkdir()  # no backing_dev file: no writeback configured
+            (root / "zram2").mkdir()
+            (root / "zram2" / "backing_dev").write_text("none\n")
+            (root / "zram3").mkdir()
+            (root / "zram3" / "backing_dev").write_text("")  # empty value
+            locked = root / "zram4"
+            locked.mkdir()
+            (locked / "backing_dev").write_text("/dev/sdz9")
+            os.chmod(locked / "backing_dev", 0)  # unreadable
+            (root / "sdaa").mkdir()  # not a zram device
+            (root / "sdaa" / "backing_dev").write_text("/dev/sdb3")
+            self.assertEqual(flash.zram_backing_devs(root=root), ["/dev/sdb2"])
+        self.assertEqual(flash.zram_backing_devs(root="nonexistent-root"), [])
 
 
 class WriteGuardTest(unittest.TestCase):

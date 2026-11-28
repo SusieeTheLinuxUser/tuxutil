@@ -1,9 +1,9 @@
 """Write an ISO to a USB stick, safely.
 
 Whole disks only. The target must be removable or USB, and must not hold a
-system mount or swap. `flash write` checks again immediately before writing.
-The root re-exec (`flash _write`) repeats those checks, so they cannot be
-skipped by calling the writer directly.
+system mount, swap, or a zram writeback store. `flash write` checks again
+immediately before writing. The root re-exec (`flash _write`) repeats those
+checks, so they cannot be skipped by calling the writer directly.
 """
 import argparse
 import fcntl
@@ -84,7 +84,7 @@ def capture(cmd):
 
 
 def load_snapshot():
-    """Live lsblk (normal and inverse), findmnt, and swap devices.
+    """Live lsblk (normal and inverse), findmnt, swap devices, and zram writeback stores.
 
     Parent links come from both trees. ``lsblk -s`` is what resolves a mount
     on a LUKS/LVM/md/btrfs child back to the disk that holds it.
@@ -96,7 +96,32 @@ def load_snapshot():
         swaps = Path("/proc/swaps").read_text()
     except OSError as err:
         refuse(f"cannot read /proc/swaps: {err}")
-    return normal, inverse, mounts, swaps
+    return normal, inverse, mounts, swaps, zram_backing_devs()
+
+
+def zram_backing_devs(root="/sys/block"):
+    """Device paths zram uses as writeback stores, one per configured zram device.
+
+    The kernel holds a backing device open: it shows no mount and no swap, so
+    nothing else in the snapshot places it on a disk. Missing, unreadable,
+    empty and 'none' entries mean no store; real paths are placed like any
+    other device, so a path under /dev/disk/by-id resolves through canon().
+    """
+    found = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return found
+    for name in names:
+        if not name.startswith("zram"):
+            continue
+        try:
+            value = (Path(root) / name / "backing_dev").read_text().strip()
+        except OSError:
+            continue
+        if value and value != "none":
+            found.append(value)
+    return found
 
 
 def walk(node):
@@ -205,7 +230,7 @@ def mount_labels(node):
     return labels
 
 
-def mounts_by_disk(devices, parents, findmnt_doc, swaps_text):
+def mounts_by_disk(devices, parents, findmnt_doc, swaps_text, zram_backing=()):
     """Map each whole disk to the mount targets that resolve onto it."""
     result = {}
     unresolved = set()
@@ -228,6 +253,10 @@ def mounts_by_disk(devices, parents, findmnt_doc, swaps_text):
             add(node.get("path"), label)
     for dev in parse_swaps(swaps_text):
         add(dev, "swap")
+    # A zram writeback store holds live data on a disk no mount or swap shows.
+    # One we cannot place blocks every disk, like any other unknown holder.
+    for dev in zram_backing or ():
+        add(dev, "zram writeback")
     # A mount we cannot place (say /dev/root) could be on any disk, so it blocks all of them.
     if unresolved:
         for path, node in devices.items():
@@ -309,9 +338,9 @@ def disk_id(node):
     return f"{size}:{model}:{serial}"
 
 
-def list_disks(normal, inverse, findmnt_doc, swaps_text):
+def list_disks(normal, inverse, findmnt_doc, swaps_text, zram_backing=()):
     devices, parents = build_topology(normal, inverse)
-    mounts = mounts_by_disk(devices, parents, findmnt_doc, swaps_text)
+    mounts = mounts_by_disk(devices, parents, findmnt_doc, swaps_text, zram_backing)
     rows = []
     seen = set()
     for node in walk_doc(normal):
@@ -356,14 +385,14 @@ def disks_holding_path(path, devices, parents, findmnt_doc):
     return ancestor_disks(best.get("source"), devices, parents)
 
 
-def reason_for(path, normal, inverse, findmnt_doc, swaps_text, iso=None):
+def reason_for(path, normal, inverse, findmnt_doc, swaps_text, zram_backing=(), iso=None):
     devices, parents = build_topology(normal, inverse)
     node = node_for(path, devices)
     if node is None:
         return "not a known disk"
     if node.get("type") != "disk":
         return "not a whole disk"
-    reason = disk_reason(node, mounts_by_disk(devices, parents, findmnt_doc, swaps_text).get(canon(path), set()))
+    reason = disk_reason(node, mounts_by_disk(devices, parents, findmnt_doc, swaps_text, zram_backing).get(canon(path), set()))
     if reason:
         return reason
     if iso and canon(path) in disks_holding_path(iso, devices, parents, findmnt_doc):

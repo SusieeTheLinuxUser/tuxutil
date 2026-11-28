@@ -217,11 +217,8 @@ def mounts_by_disk(devices, parents, findmnt_doc, swaps_text):
         for disk in disks:
             result.setdefault(disk, set()).add(label)
         node = node_for(canon(dev), devices)
-        # Loop, optical and zram devices really have no disk under them. A zram
-        # swap that lsblk does not list at all must not block every disk either.
-        virtual = node is not None and node.get("type") in ("loop", "rom", "zram")
-        virtual = virtual or os.path.basename(dev or "").startswith("zram")
-        if not disks and not virtual:
+        # Loop and optical devices really have no disk under them.
+        if not disks and (node is None or node.get("type") not in ("loop", "rom")):
             unresolved.add(label)
 
     for mount in flatten_findmnt(findmnt_doc):

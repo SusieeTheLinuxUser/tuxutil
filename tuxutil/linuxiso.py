@@ -574,7 +574,8 @@ def stale_signature_paths(paths, changed):
     stale = []
     for path in paths:
         for source in changed:
-            if path == source + ".gpg" or path == source + ".sig" or path == source + ".cms.sig":
+            # .ipxe.sig: archiso signs the same file again for iPXE netboot.
+            if path in (source + ".gpg", source + ".sig", source + ".cms.sig", source + ".ipxe.sig"):
                 stale.append(path)
         if path.endswith("/md5sum.txt.gpg"):
             stale.append(path)

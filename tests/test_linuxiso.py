@@ -296,6 +296,12 @@ class IsoMetadataTest(unittest.TestCase):
             {"/casper/initrd"})
         self.assertEqual(stale, [])
 
+    def test_a_changed_file_s_ipxe_sig_is_dropped(self):
+        stale = linuxiso.stale_signature_paths(
+            ["/arch/x86_64/airootfs.sfs", "/arch/x86_64/airootfs.sfs.ipxe.sig"],
+            {"/arch/x86_64/airootfs.sfs"})
+        self.assertEqual(stale, ["/arch/x86_64/airootfs.sfs.ipxe.sig"])
+
     def test_options_json_shape(self):
         out = StringIO()
         with redirect_stdout(out):

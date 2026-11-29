@@ -460,5 +460,31 @@ class LineUndoTest(unittest.TestCase):
             self.assertFalse(conf.exists())
 
 
+class BrokenCatalogTest(unittest.TestCase):
+    """A tweaks.json that is missing or not JSON must fail with one clean line, not a traceback."""
+
+    def test_a_broken_catalog_file_fails_with_a_clean_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = Path(d) / "tweaks.json"
+            bad.write_text('[1,')
+            with mock.patch.object(tweaks, "CATALOG", bad):
+                rc, out, err = invoke(["tweaks", "list", "--json"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("not valid JSON", err)
+        self.assertIn("tweaks.json", err)
+
+
+    def test_a_catalog_that_is_not_utf8_or_not_a_list_fails_cleanly(self):
+        for body, needle in ((b"\xff\xfe", "Could not read"), (b"null", "JSON list of objects"), (b'["x"]', "JSON list of objects")):
+            with tempfile.TemporaryDirectory() as d:
+                bad = Path(d) / "tweaks.json"
+                bad.write_bytes(body)
+                with mock.patch.object(tweaks, "CATALOG", bad):
+                    rc, out, err = invoke(["tweaks", "list", "--json"])
+            self.assertEqual(rc, 1, body)
+            self.assertNotIn("Traceback", err)
+            self.assertIn(needle, err)
+
 if __name__ == "__main__":
     unittest.main()

@@ -709,14 +709,16 @@ if HAS_PYSIDE6:
                         child.setCheckState(0, state)
 
         def get_selected_ids(self):
-            ids = []
+            ids, seen = [], set()
             for i in range(self.tree.topLevelItemCount()):
                 cat_item = self.tree.topLevelItem(i)
                 for j in range(cat_item.childCount()):
                     child = cat_item.child(j)
                     if child.checkState(0) == Qt.Checked:
                         d = child.data(0, Qt.UserRole)
-                        if d and d.get("id"):
+                        # a catalog with a duplicated id must not send that id twice
+                        if d and d.get("id") and d["id"] not in seen:
+                            seen.add(d["id"])
                             ids.append(d["id"])
             return ids
 

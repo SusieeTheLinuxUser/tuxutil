@@ -1064,6 +1064,66 @@ class GuiCallbackShapeTests(unittest.TestCase):
         # a device without a usable path can never pass the typed confirmation
         self.assertFalse(self.win.btn_flash_write.isEnabled())
 
+    # --- Part C: catalog screens
+    def test_an_empty_catalog_leaves_an_empty_usable_tree(self):
+        self.drive(self.win.tab_apps.load_catalog, 0, "[]")
+        self.assertEqual(self.win.tab_apps.tree.topLevelItemCount(), 0)
+        self.assertEqual(self.win.tab_apps.cat_combo.count(), 1)  # just "All Categories"
+        self.win.tab_apps.set_all_checked(True)
+        self.assertEqual(self.win.tab_apps.get_selected_ids(), [])
+
+    def test_catalog_items_missing_category_or_name_still_render(self):
+        items = [{"id": "no-cat", "name": "No Cat", "description": "", "installed": False, "available": True},
+                 {"id": "no-name", "category": "C", "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        texts = []
+        for i in range(self.win.tab_apps.tree.topLevelItemCount()):
+            cat = self.win.tab_apps.tree.topLevelItem(i)
+            for j in range(cat.childCount()):
+                texts.append(cat.child(j).text(0))
+        joined = " ".join(texts)
+        self.assertEqual(len(texts), 2)
+        self.assertIn("no-cat", joined)
+        self.assertIn("no-name", joined)
+
+    def test_duplicate_ids_are_sent_once_even_when_two_rows_are_checked(self):
+        items = [{"id": "dup", "name": "First", "category": "C", "description": "", "installed": False, "available": True},
+                 {"id": "dup", "name": "Second", "category": "D", "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        self.win.tab_apps.set_all_checked(True)
+        self.assertEqual(self.win.tab_apps.get_selected_ids(), ["dup"])
+
+    def test_a_category_that_disappears_after_a_reload_drops_the_stale_selection(self):
+        first = [{"id": "a", "name": "A", "category": "Graphics", "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(first))
+        self.win.tab_apps.cat_combo.setCurrentText("Graphics")
+        second = [{"id": "b", "name": "B", "category": "Sound", "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(second))
+        self.assertEqual(self.win.tab_apps.cat_combo.currentText(), "All Categories")
+        self.assertEqual(self.win.tab_apps.tree.topLevelItemCount(), 1)  # Sound with its item, nothing hidden away
+
+    def test_names_with_ampersand_or_markup_are_stored_verbatim(self):
+        items = [{"id": "a&b", "name": "Fish & Chips <b>bold</b>", "category": "Media",
+                  "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        cat = self.win.tab_apps.tree.topLevelItem(0)
+        self.assertEqual(cat.text(0), "Media")  # category is capitalize()d on purpose
+        node = cat.child(0)
+        self.assertEqual(node.text(0), "Fish & Chips <b>bold</b> (a&b)")
+        self.win.tab_apps.search_edit.setText("a&b")  # the filter still finds it
+        pump_events(30)
+        self.assertFalse(node.isHidden())
+
+    def test_two_thousand_items_load_and_select(self):
+        items = [{"id": f"app-{i}", "name": f"App {i}", "category": f"Cat {i % 40}",
+                  "description": "", "installed": False, "available": True} for i in range(2000)]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        total = sum(self.win.tab_apps.tree.topLevelItem(i).childCount()
+                    for i in range(self.win.tab_apps.tree.topLevelItemCount()))
+        self.assertEqual(total, 2000)
+        self.win.tab_apps.set_all_checked(True)
+        self.assertEqual(len(self.win.tab_apps.get_selected_ids()), 2000)
+
 
 SLOW_FAKE_CLI = shlex.join([sys.executable, "-c",
     "import os, sys, time; time.sleep(float(os.environ.get('R4_DELAY', '0'))); "

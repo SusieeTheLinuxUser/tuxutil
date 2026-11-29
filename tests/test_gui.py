@@ -819,6 +819,63 @@ class DryRunTest(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
+class GuiCallbackShapeTests(unittest.TestCase):
+    """Wrong-shaped CLI answers show the screen's error banner instead of half-filling it.
+
+    Each test drives an on_done callback directly with a crafted (exit_code, stdout, stderr),
+    the way run_cli_query would deliver it.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        os.environ["TUXUTIL_CLI"] = f"{sys.executable} {FAKE_CLI_PATH}"
+        cls.app = get_qapp()
+
+    def setUp(self):
+        self.win = gui.TuxUtilWindow()
+        self.win.show()
+        pump_events(50)
+        self.captured = []
+        self.win.run_cli_query = lambda args, cb: self.captured.append(cb)
+
+    def tearDown(self):
+        self.win.close()
+        pump_events(30)
+
+    def drive(self, starter, exit_code=0, stdout="", stderr=""):
+        """Start one query and answer its callback with a crafted CLI result."""
+        del self.captured[:]
+        starter()
+        self.assertEqual(len(self.captured), 1, "expected exactly one CLI query")
+        self.captured[0](exit_code, stdout, stderr)
+
+    # --- Doctor tab (load_doctor_info)
+    def test_doctor_with_a_list_instead_of_an_object_shows_the_banner(self):
+        self.drive(self.win.load_doctor_info, 0, "[]")
+        self.assertFalse(self.win.doctor_banner.isHidden())
+
+    def test_doctor_with_null_shows_the_banner(self):
+        self.drive(self.win.load_doctor_info, 0, "null")
+        self.assertFalse(self.win.doctor_banner.isHidden())
+
+    def test_doctor_missing_as_a_string_is_not_split_into_letters(self):
+        self.win.tools_list.clear()
+        self.drive(self.win.load_doctor_info, 0, '{"name": "X", "missing": "git"}')
+        self.assertFalse(self.win.doctor_banner.isHidden())
+        self.assertEqual(self.win.tools_list.count(), 0)
+
+    def test_doctor_labels_survive_non_string_values(self):
+        self.drive(self.win.load_doctor_info, 0, '{"name": 42, "family": null, "missing": []}')
+        self.assertEqual(self.win.lbl_distro_name.text(), "42")
+        self.assertEqual(self.win.lbl_distro_family.text(), "Unknown")
+
+    def test_doctor_tuxutil_that_is_not_an_object_is_ignored(self):
+        self.drive(self.win.load_doctor_info, 0, '{"name": "X", "tuxutil": "nope", "missing": []}')
+        self.assertTrue(self.win.lbl_update.isHidden())
+
+
+@unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
 class ThemeTests(unittest.TestCase):
     def test_dark_unless_asked_for_light(self):
         app = get_qapp()

@@ -2,6 +2,7 @@
 
 A frontend over the CLI: runs tuxutil's CLI via QProcess and reads stdout.
 """
+import html
 import json
 import os
 import shlex
@@ -1306,22 +1307,38 @@ if HAS_PYSIDE6:
                 except Exception as e:
                     self.doctor_banner.show_error("Invalid JSON", f"{e}\n{stdout[:200]}")
                     return
+                if not isinstance(data, dict):
+                    self.doctor_banner.show_error(
+                        "Unexpected doctor output",
+                        f"doctor --json should return a JSON object, got {type(data).__name__}.",
+                    )
+                    return
+                missing = data.get("missing", [])
+                if not isinstance(missing, list) or not all(isinstance(t, str) for t in missing):
+                    self.doctor_banner.show_error(
+                        "Unexpected doctor output",
+                        f"doctor --json should return 'missing' as a list of tool names, got {missing!r}.",
+                    )
+                    return
 
-                self.lbl_distro_name.setText(data.get("name", "Unknown"))
-                self.lbl_distro_family.setText(data.get("family", "Unknown"))
-                self.lbl_distro_id.setText(data.get("id", "Unknown"))
-                self.lbl_sidebar_distro.setText(data.get("name", ""))
+                self.lbl_distro_name.setText(str(data.get("name") or "Unknown"))
+                self.lbl_distro_family.setText(str(data.get("family") or "Unknown"))
+                self.lbl_distro_id.setText(str(data.get("id") or "Unknown"))
+                self.lbl_sidebar_distro.setText(str(data.get("name") or ""))
 
-                tux = data.get("tuxutil") or {}
+                tux = data.get("tuxutil")
+                if not isinstance(tux, dict):
+                    tux = {}
                 if tux.get("update_available"):
+                    latest = html.escape(str(tux.get("latest") or ""))
+                    url = html.escape(str(tux.get("update_url") or ""))
                     self.lbl_update.setText(
-                        f"tuxutil {tux.get('latest')} is out — "
-                        f"<a href='{tux.get('update_url')}'>release page</a>")
+                        f"tuxutil {latest} is out — "
+                        f"<a href='{url}'>release page</a>")
                     self.lbl_update.setVisible(True)
                 else:
                     self.lbl_update.setVisible(False)
 
-                missing = data.get("missing", [])
                 self.tools_list.clear()
                 if not missing:
                     self.lbl_tools_status.setText("All required tools are installed.")

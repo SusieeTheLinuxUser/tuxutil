@@ -704,6 +704,49 @@ class ProcessFailureTest(unittest.TestCase):
         self.assertFalse(self.win.btn_cancel_job.isEnabled())
         self.assertIn("failed", self.win.lbl_job_status.text())
 
+    def test_a_query_that_cannot_start_answers_exactly_once(self):
+        # on_error synthesizes one on_finish for FailedToStart; Qt must not deliver a second one.
+        calls = []
+        with patch.dict(os.environ, {"TUXUTIL_CLI": "/nonexistent/tuxutil"}):
+            self.win.run_cli_query(["doctor"], lambda code, out, err: calls.append((code, err)))
+            self.assertTrue(wait_until(lambda: bool(calls)))
+            pump_events(150)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], -1)
+        self.assertTrue(calls[0][1])
+
+    def test_a_killed_query_answers_once_and_a_killed_job_reports_failed(self):
+        code = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
+        with patch.dict(os.environ, {"TUXUTIL_CLI": shlex.join([sys.executable, "-c", code])}):
+            calls = []
+            self.win.run_cli_query(["x"], lambda *a: calls.append(a))
+            self.assertTrue(wait_until(lambda: bool(calls)))
+            pump_events(100)
+            self.assertEqual(len(calls), 1)  # CrashExit still delivers finished, exactly once
+            self.win.run_cli_job(["x"], "Killed Job")
+            self.assertTrue(wait_until(lambda: self.win.active_process is None))
+            pump_events(100)
+        self.assertIn("failed", self.win.lbl_job_status.text())
+        self.assertFalse(self.win.btn_cancel_job.isEnabled())
+
+    def test_a_progress_line_split_across_reads_never_reaches_the_log(self):
+        # One @progress line written a character at a time: the line buffer must reassemble it.
+        # chr(64) keeps the literal '@progress' out of the echoed command line in the log.
+        code = (
+            "import sys, time\n"
+            "line = chr(64) + 'progress 50 half-way\\n'\n"
+            "for ch in line:\n"
+            "    sys.stdout.write(ch); sys.stdout.flush(); time.sleep(0.002)\n"
+            "sys.stdout.write('all done\\n'); sys.stdout.flush()\n"
+        )
+        with patch.dict(os.environ, {"TUXUTIL_CLI": shlex.join([sys.executable, "-c", code])}):
+            self.win.run_cli_job(["x"], "Chunked Job")
+            self.assertTrue(wait_until(lambda: self.win.active_process is None))
+            pump_events(100)
+        self.assertEqual(self.win.progress_bar.value(), 50)
+        self.assertNotIn("@progress", self.win.log_text.toPlainText())
+        self.assertIn("all done", self.win.log_text.toPlainText())
+
     def test_rejected_flash_does_not_mark_a_flash_as_running(self):
         with patch.dict(os.environ, {"TUXUTIL_CLI": f"{sys.executable} -c"}), \
                 patch("PySide6.QtWidgets.QMessageBox.warning") as warned:

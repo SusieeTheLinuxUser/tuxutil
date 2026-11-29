@@ -3,8 +3,10 @@ import json
 import re
 import shlex
 import subprocess
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 from tuxutil import apps, cli, system
@@ -336,6 +338,21 @@ class InstalledNamesTest(unittest.TestCase):
         with mock.patch.object(system, "query", side_effect=[done, fail]), \
                 mock.patch.object(apps.shutil, "which", return_value=None):
             self.assertEqual(apps.installed_names("arch", strict=True), ({"firefox"}, set()))
+
+
+class BrokenCatalogTest(unittest.TestCase):
+    """A catalog file that is missing or not JSON must fail with one clean line, not a traceback."""
+
+    def test_a_broken_catalog_file_fails_with_a_clean_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = Path(d) / "apps.json"
+            bad.write_text('{"not json"')
+            with mock.patch.object(apps, "CATALOG", bad):
+                rc, out, err = invoke(["apps", "list", "--json"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("not valid JSON", err)
+        self.assertIn("apps.json", err)
 
 
 if __name__ == "__main__":

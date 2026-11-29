@@ -998,6 +998,20 @@ class GuiCallbackShapeTests(unittest.TestCase):
         self.assertFalse(tab.banner.isHidden())
         self.assertIsNone(tab.dynamic_form)
 
+    def test_options_whose_form_cannot_be_built_keep_the_old_form_and_retry_reloads(self):
+        tab = self.win.tab_linuxiso
+        tab.download_combo.addItem("seed")
+        self.drive(tab.load_options, 0, json.dumps([{"flag": "--pkg", "type": "str", "label": "P"}]))
+        form = tab.dynamic_form
+        self.assertIsNotNone(form)
+        self.drive(tab.load_options, 0, json.dumps([{"flag": "--overlay", "type": "path", "help": 42}]))
+        self.assertFalse(tab.banner.isHidden())
+        self.assertIs(tab.dynamic_form, form)
+        self.assertGreaterEqual(tab.options_layout.indexOf(form), 0)
+        with patch.object(tab, "load_options") as reload:
+            tab.on_retry()
+        reload.assert_called_once()  # the banner was an options failure, so Retry reloads them
+
     def test_a_schema_row_without_a_flag_is_skipped(self):
         form = gui.DynamicFormWidget(
             [{"type": "str", "label": "No Flag"}, {"flag": "--pkg", "type": "str", "label": "P"}])
@@ -1029,6 +1043,16 @@ class GuiCallbackShapeTests(unittest.TestCase):
         self.drive(tab.on_refresh_info, 0, '{"editions": "nope"}')
         self.assertFalse(tab.banner.isHidden())
 
+    def test_winiso_bad_editions_for_a_new_iso_keep_the_old_rows_hidden(self):
+        tab = self.win.tab_winiso
+        tab.iso_path_edit.setText("/fake/path/a.iso")
+        self.drive(tab.on_refresh_info, 0, json.dumps({"editions": [{"index": 1, "name": "A"}]}))
+        tab.info_group.setVisible(False)  # what changing the source does
+        tab.iso_path_edit.setText("/fake/path/b.iso")
+        self.drive(tab.on_refresh_info, 0, '{"editions": "bad"}')
+        self.assertFalse(tab.banner.isHidden())
+        self.assertTrue(tab.info_group.isHidden())  # A's rows must not show for B
+
     def test_winiso_editions_skip_non_object_rows_and_bad_sizes(self):
         tab = self.win.tab_winiso
         tab.iso_path_edit.setText("/fake/path/win11.iso")
@@ -1049,6 +1073,13 @@ class GuiCallbackShapeTests(unittest.TestCase):
         self.drive(self.win.load_flash_devices, 0, '{"a": 1}')
         self.assertFalse(self.win.flash_banner.isHidden())
         self.assertEqual(self.win.raw_devices, [])  # the old list is not corrupted
+
+    def test_flash_device_path_that_is_not_text_keeps_the_old_list(self):
+        good = [{"path": "/dev/sdz", "model": "Stick", "size_bytes": 1000, "safe": True, "reason": ""}]
+        self.drive(self.win.load_flash_devices, 0, json.dumps(good))
+        self.drive(self.win.load_flash_devices, 0, json.dumps([{"path": 42, "safe": True}]))
+        self.assertFalse(self.win.flash_banner.isHidden())
+        self.assertEqual(self.win.raw_devices, good)
 
     def test_flash_devices_that_are_not_objects_show_the_banner(self):
         self.drive(self.win.load_flash_devices, 0, '["sda"]')
@@ -1093,6 +1124,13 @@ class GuiCallbackShapeTests(unittest.TestCase):
         self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
         self.win.tab_apps.set_all_checked(True)
         self.assertEqual(self.win.tab_apps.get_selected_ids(), ["dup"])
+
+    def test_a_non_string_id_is_skipped_not_crashing_the_batch(self):
+        items = [{"id": ["git"], "name": "Bad", "category": "C", "description": "", "installed": False, "available": True},
+                 {"id": "ok", "name": "Good", "category": "C", "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        self.win.tab_apps.set_all_checked(True)
+        self.assertEqual(self.win.tab_apps.get_selected_ids(), ["ok"])
 
     def test_a_category_that_disappears_after_a_reload_drops_the_stale_selection(self):
         first = [{"id": "a", "name": "A", "category": "Graphics", "description": "", "installed": False, "available": True}]

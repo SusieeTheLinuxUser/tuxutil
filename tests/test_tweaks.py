@@ -475,5 +475,16 @@ class BrokenCatalogTest(unittest.TestCase):
         self.assertIn("tweaks.json", err)
 
 
+    def test_a_catalog_that_is_not_utf8_or_not_a_list_fails_cleanly(self):
+        for body, needle in ((b"\xff\xfe", "Could not read"), (b"null", "JSON list of objects"), (b'["x"]', "JSON list of objects")):
+            with tempfile.TemporaryDirectory() as d:
+                bad = Path(d) / "tweaks.json"
+                bad.write_bytes(body)
+                with mock.patch.object(tweaks, "CATALOG", bad):
+                    rc, out, err = invoke(["tweaks", "list", "--json"])
+            self.assertEqual(rc, 1, body)
+            self.assertNotIn("Traceback", err)
+            self.assertIn(needle, err)
+
 if __name__ == "__main__":
     unittest.main()

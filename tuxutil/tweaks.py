@@ -12,12 +12,15 @@ CATALOG = Path(__file__).with_name("tweaks.json")
 def load():
     try:
         catalog = CATALOG.read_text()
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         raise SystemExit(f"Could not read the tweak catalog {CATALOG}: {e}") from None
     try:
-        return json.loads(catalog)
+        data = json.loads(catalog)
     except json.JSONDecodeError as e:
         raise SystemExit(f"The tweak catalog {CATALOG} is not valid JSON: {e}") from None
+    if not isinstance(data, list) or not all(isinstance(it, dict) for it in data):
+        raise SystemExit(f"The tweak catalog {CATALOG} should be a JSON list of objects.")
+    return data
 
 
 def select(catalog, ids):

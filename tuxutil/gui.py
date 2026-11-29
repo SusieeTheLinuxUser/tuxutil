@@ -731,7 +731,7 @@ if HAS_PYSIDE6:
                     if child.checkState(0) == Qt.Checked:
                         d = child.data(0, Qt.UserRole)
                         # a catalog with a duplicated id must not send that id twice
-                        if d and d.get("id") and d["id"] not in seen:
+                        if d and isinstance(d.get("id"), str) and d["id"] and d["id"] not in seen:
                             seen.add(d["id"])
                             ids.append(d["id"])
             return ids
@@ -760,6 +760,7 @@ if HAS_PYSIDE6:
             self.main_win = main_win
             self.flavor = flavor  # "winiso" or "linuxiso"
             self.dynamic_form = None
+            self._options_failed = False
 
             outer = QVBoxLayout(self)
             outer.setContentsMargins(0, 0, 0, 0)
@@ -1004,6 +1005,7 @@ if HAS_PYSIDE6:
                 self.load_download_catalog()
 
             def on_done(exit_code, stdout, stderr):
+                self._options_failed = True  # until a new form is in place; Retry reloads options
                 if exit_code != 0:
                     self.banner.show_error(
                         f"{self.flavor} Options Error",
@@ -1022,13 +1024,19 @@ if HAS_PYSIDE6:
                     )
                     return
 
-                # Only tear the old form down once the new data is known to be usable.
+                # Build the new form first: the old one is torn down only once it exists.
+                try:
+                    form = DynamicFormWidget(options)
+                except Exception as e:
+                    self.banner.show_error("Invalid Options JSON", f"Could not build the options form: {e}")
+                    return
                 if self.dynamic_form:
                     self.options_layout.removeWidget(self.dynamic_form)
                     self.dynamic_form.deleteLater()
 
-                self.dynamic_form = DynamicFormWidget(options)
+                self.dynamic_form = form
                 self.options_layout.addWidget(self.dynamic_form)
+                self._options_failed = False
 
             self.main_win.run_cli_query([self.flavor, "options", "--json"], on_done)
 
@@ -1066,7 +1074,7 @@ if HAS_PYSIDE6:
 
         def on_retry(self):
             # The banner also reports options failures, which on_refresh_info alone cannot recover.
-            if self.dynamic_form is None:
+            if self.dynamic_form is None or self._options_failed:
                 self.load_options()
             self.on_refresh_info()
 
@@ -1103,15 +1111,17 @@ if HAS_PYSIDE6:
                         self.btn_build.setEnabled(False)
                     return
 
+                editions = data.get("editions", [])
+                if self.flavor == "winiso" and not isinstance(editions, list):
+                    # checked before the group shows: the old ISO's rows must not appear for this one
+                    self.banner.show_error(
+                        "Invalid ISO Info JSON",
+                        f"'editions' should be a JSON list, got {type(editions).__name__}.",
+                    )
+                    return
+
                 self.info_group.setVisible(True)
                 if self.flavor == "winiso":
-                    editions = data.get("editions", [])
-                    if not isinstance(editions, list):
-                        self.banner.show_error(
-                            "Invalid ISO Info JSON",
-                            f"'editions' should be a JSON list, got {type(editions).__name__}.",
-                        )
-                        return
                     self.editions_tree.clear()
                     for ed in editions:
                         if not isinstance(ed, dict):
@@ -1548,6 +1558,12 @@ if HAS_PYSIDE6:
                     self.flash_banner.show_error(
                         "Invalid Device List JSON",
                         f"flash list --json should return a JSON list of devices, got {type(devices).__name__}.",
+                    )
+                    return
+                if any(d.get("path") is not None and not isinstance(d.get("path"), str) for d in devices):
+                    self.flash_banner.show_error(
+                        "Invalid Device List JSON",
+                        "flash list --json gave a device whose path is not text.",
                     )
                     return
 

@@ -589,6 +589,12 @@ if HAS_PYSIDE6:
                         f"Failed to parse backend output: {e}\nRaw output: {stdout[:250]}",
                     )
                     return
+                if not isinstance(data, list) or not all(isinstance(it, dict) for it in data):
+                    self.banner.show_error(
+                        f"{self.catalog_type.capitalize()} Backend Error",
+                        f"{self.catalog_type} list --json should return a JSON list of items, got {type(data).__name__}.",
+                    )
+                    return
                 self.raw_data = data
                 self.populate_tree(data)
 
@@ -601,7 +607,7 @@ if HAS_PYSIDE6:
             self.cat_combo.clear()
             self.cat_combo.addItem("All Categories")
 
-            categories = sorted({it.get("category", "General").capitalize() for it in items})
+            categories = sorted({str(it.get("category") or "General").capitalize() for it in items})
             for cat in categories:
                 self.cat_combo.addItem(cat)
             if current_cat in categories:
@@ -620,14 +626,15 @@ if HAS_PYSIDE6:
                 cat_nodes[cat] = c_item
 
             for it in items:
-                parent = cat_nodes.get(it.get("category", "General").capitalize())
+                parent = cat_nodes.get(str(it.get("category") or "General").capitalize())
                 if not parent:
                     continue
 
                 node = QTreeWidgetItem()
-                node.setText(0, f"{it.get('name', '')} ({it.get('id', '')})")
+                node.setText(0, f"{it.get('name') or ''} ({it.get('id') or ''})")
                 node.setToolTip(0, node.text(0))
                 node.setData(0, Qt.UserRole, it)
+                desc = str(it.get("description") or "")
 
                 available = it.get("available", True)
 
@@ -635,19 +642,19 @@ if HAS_PYSIDE6:
                     inst = it.get("installed", False)
                     node.setText(1, "Yes" if inst else "No")
                     node.setText(2, "Yes" if available else "No (Distro)")
-                    node.setText(3, it.get("description", ""))
+                    node.setText(3, desc)
                     if inst:
                         node.setForeground(1, QColor(C["ok"]))
-                    node.setToolTip(3, it.get("description", ""))
+                    node.setToolTip(3, desc)
                 else:
-                    risk = (it.get("risk") or "low").upper()
+                    risk = str(it.get("risk") or "low").upper()
                     node.setText(1, risk)
                     applied = it.get("applied")
                     node.setText(2, "Yes" if applied is True else ("No" if applied is False else "Unknown"))
                     node.setText(3, "Yes" if available else f"No ({it.get('reason') or 'Unsupported'})")
-                    node.setText(4, it.get("description", ""))
+                    node.setText(4, desc)
 
-                    node.setToolTip(4, it.get("description", ""))
+                    node.setToolTip(4, desc)
                     node.setForeground(1, QColor(C[{"HIGH": "err", "MEDIUM": "warn"}.get(risk, "ok")]))
 
                     if applied is True:

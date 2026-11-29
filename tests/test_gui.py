@@ -883,6 +883,38 @@ class GuiCallbackShapeTests(unittest.TestCase):
         self.assertNotIn("<b>", self.win.lbl_update.text())
         self.assertIn("release page", self.win.lbl_update.text())
 
+    # --- Apps/Tweaks catalog (load_catalog / populate_tree)
+    def test_catalog_with_a_dict_instead_of_a_list_shows_the_banner(self):
+        self.drive(self.win.tab_apps.load_catalog, 0, '{"a": 1}')
+        self.assertFalse(self.win.tab_apps.banner.isHidden())
+
+    def test_catalog_with_null_shows_the_banner(self):
+        self.drive(self.win.tab_apps.load_catalog, 0, "null")
+        self.assertFalse(self.win.tab_apps.banner.isHidden())
+
+    def test_catalog_items_that_are_not_objects_show_the_banner(self):
+        self.drive(self.win.tab_apps.load_catalog, 0, '["git"]')
+        self.assertFalse(self.win.tab_apps.banner.isHidden())
+
+    def test_catalog_fields_of_the_wrong_type_do_not_crash_the_tree(self):
+        items = [
+            {"id": "a", "name": "A", "category": None, "description": 42, "installed": False, "available": True},
+            {"id": "b", "name": None, "category": "c", "description": "", "installed": False, "available": True},
+        ]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        self.assertEqual(self.win.tab_apps.tree.topLevelItemCount(), 2)  # General (null) and C ("c")
+        for i in range(2):
+            self.assertEqual(self.win.tab_apps.tree.topLevelItem(i).childCount(), 1)
+
+    def test_tweak_fields_of_the_wrong_type_do_not_crash_the_tree(self):
+        items = [{"id": "t", "name": "T", "category": "C", "description": 42,
+                  "risk": 5, "applied": None, "available": True}]
+        self.drive(self.win.tab_tweaks.load_catalog, 0, json.dumps(items))
+        cat = self.win.tab_tweaks.tree.topLevelItem(0)
+        self.assertEqual(cat.childCount(), 1)
+        self.assertEqual(cat.child(0).text(4), "42")  # description str()-ed into the cell
+        self.assertEqual(cat.child(0).text(1), "5")   # risk str()-ed, not crashed
+
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
 class ThemeTests(unittest.TestCase):

@@ -489,6 +489,7 @@ if HAS_PYSIDE6:
             self.main_win = main_win
             self.catalog_type = catalog_type  # "apps" or "tweaks"
             self.raw_data = []
+            self._catalog_seq = 0  # bumped per load; an older answer arriving late is dropped
 
             layout = QVBoxLayout(self)
             layout.setContentsMargins(24, 20, 24, 16)
@@ -577,8 +578,12 @@ if HAS_PYSIDE6:
 
         def load_catalog(self):
             self.banner.setVisible(False)
+            self._catalog_seq += 1
+            seq = self._catalog_seq
 
             def on_done(exit_code, stdout, stderr):
+                if seq != self._catalog_seq:
+                    return  # a newer refresh superseded this answer
                 if exit_code != 0:
                     self.banner.show_error(
                         f"{self.catalog_type.capitalize()} Backend Error",
@@ -1154,6 +1159,9 @@ if HAS_PYSIDE6:
             self.last_saved_path = ""
             self._active_queries = set()
             self._closing = False
+            # bumped per load; an older answer arriving late is dropped
+            self._doctor_seq = 0
+            self._flash_list_seq = 0
 
             self.setWindowTitle("TuxUtil")
             self.resize(1000, 720)
@@ -1334,8 +1342,12 @@ if HAS_PYSIDE6:
 
         def load_doctor_info(self):
             self.doctor_banner.setVisible(False)
+            self._doctor_seq += 1
+            seq = self._doctor_seq
 
             def on_done(exit_code, stdout, stderr):
+                if seq != self._doctor_seq:
+                    return  # a newer refresh superseded this answer
                 if exit_code != 0:
                     self.doctor_banner.show_error(
                         "Doctor Command Failed",
@@ -1493,8 +1505,12 @@ if HAS_PYSIDE6:
         def load_flash_devices(self):
             self.flash_banner.setVisible(False)
             self.confirm_input.clear()
+            self._flash_list_seq += 1
+            seq = self._flash_list_seq
 
             def on_done(exit_code, stdout, stderr):
+                if seq != self._flash_list_seq:
+                    return  # a newer refresh superseded this answer
                 # stale refresh: the flash owns the window, the list reloads on the next refresh
                 if self.active_process is not None and self.active_job_is_flash:
                     return

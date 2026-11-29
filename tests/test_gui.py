@@ -1065,6 +1065,104 @@ class GuiCallbackShapeTests(unittest.TestCase):
         self.assertFalse(self.win.btn_flash_write.isEnabled())
 
 
+SLOW_FAKE_CLI = shlex.join([sys.executable, "-c",
+    "import os, sys, time; time.sleep(float(os.environ.get('R4_DELAY', '0'))); "
+    "sys.stdout.write(os.environ.get('R4_OUT', '')); "
+    "sys.exit(int(os.environ.get('R4_EXIT', '0')))"])
+
+
+@unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
+class StaleQueryOverwriteTests(unittest.TestCase):
+    """Two queries started on one screen: the newer must win even if the older answers later.
+
+    The fake CLI answers whatever R4_OUT holds, after R4_DELAY seconds; the test
+    rewrites those between the two query starts, so the children see different answers.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        os.environ["TUXUTIL_CLI"] = SLOW_FAKE_CLI
+        cls.app = get_qapp()
+
+    def setUp(self):
+        self.win = gui.TuxUtilWindow()
+        self.win.show()
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=5000))
+        pump_events(30)
+
+    def tearDown(self):
+        for key in ("R4_DELAY", "R4_OUT", "R4_EXIT"):
+            os.environ.pop(key, None)
+        self.win.close()
+        pump_events(30)
+
+    def answer(self, out, delay="0", exit_code="0"):
+        os.environ["R4_OUT"] = out
+        os.environ["R4_DELAY"] = delay
+        os.environ["R4_EXIT"] = exit_code
+
+    def test_an_older_flash_list_answer_cannot_overwrite_a_newer_one(self):
+        list_a = json.dumps([{"path": "/dev/sdA", "model": "Stick A", "size_bytes": 1000,
+                              "transport": "usb", "removable": True, "safe": True, "reason": ""}])
+        list_b = json.dumps([{"path": "/dev/sdB", "model": "Stick B", "size_bytes": 2000,
+                              "transport": "usb", "removable": True, "safe": True, "reason": ""}])
+        self.answer(list_a, delay="0.35")
+        self.win.load_flash_devices()
+        self.answer(list_b)
+        self.win.load_flash_devices()
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=4000))
+        pump_events(50)
+        texts = [self.win.device_combo.itemText(i) for i in range(self.win.device_combo.count())]
+        self.assertTrue(any("/dev/sdB" in t for t in texts), texts)
+        self.assertFalse(any("/dev/sdA" in t for t in texts), texts)
+
+    def test_a_late_failed_flash_refresh_cannot_show_a_stale_error_banner(self):
+        good = json.dumps([{"path": "/dev/sdB", "model": "Stick B", "size_bytes": 2000,
+                            "transport": "usb", "removable": True, "safe": True, "reason": ""}])
+        self.answer("", exit_code="1", delay="0.35")
+        self.win.load_flash_devices()  # slow failing refresh starts
+        self.answer(good)
+        self.win.load_flash_devices()  # fast successful refresh
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=4000))
+        pump_events(50)
+        self.assertTrue(self.win.flash_banner.isHidden())  # the late failure is not shown
+        self.assertGreater(self.win.device_combo.count(), 0)  # the newer good answer survived
+
+    def test_an_older_apps_list_answer_cannot_overwrite_a_newer_one(self):
+        list_a = json.dumps([{"id": "app-a", "name": "Old App", "category": "C",
+                              "description": "", "installed": False, "available": True}])
+        list_b = json.dumps([{"id": "app-b", "name": "New App", "category": "C",
+                              "description": "", "installed": False, "available": True}])
+        self.answer(list_a, delay="0.35")
+        self.win.tab_apps.load_catalog()
+        self.answer(list_b)
+        self.win.tab_apps.load_catalog()
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=4000))
+        pump_events(50)
+        self.assertEqual([it["id"] for it in self.win.tab_apps.raw_data], ["app-b"])
+
+    def test_a_late_failed_apps_refresh_cannot_show_a_stale_error_banner(self):
+        good = json.dumps([{"id": "app-b", "name": "New App", "category": "C",
+                            "description": "", "installed": False, "available": True}])
+        self.answer("boom", delay="0.35", exit_code="1")
+        self.win.tab_apps.load_catalog()
+        self.answer(good)
+        self.win.tab_apps.load_catalog()
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=4000))
+        pump_events(50)
+        self.assertTrue(self.win.tab_apps.banner.isHidden())
+
+    def test_an_older_doctor_answer_cannot_overwrite_a_newer_one(self):
+        self.answer(json.dumps({"name": "OldName", "family": "x", "missing": []}), delay="0.35")
+        self.win.load_doctor_info()
+        self.answer(json.dumps({"name": "NewName", "family": "x", "missing": []}))
+        self.win.load_doctor_info()
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=4000))
+        pump_events(50)
+        self.assertEqual(self.win.lbl_distro_name.text(), "NewName")
+
+
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
 class ThemeTests(unittest.TestCase):
     def test_dark_unless_asked_for_light(self):

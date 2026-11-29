@@ -874,6 +874,15 @@ class GuiCallbackShapeTests(unittest.TestCase):
         self.drive(self.win.load_doctor_info, 0, '{"name": "X", "tuxutil": "nope", "missing": []}')
         self.assertTrue(self.win.lbl_update.isHidden())
 
+    def test_doctor_update_url_cannot_inject_html(self):
+        # The update label renders rich text, so a crafted update_url must not break out of the href.
+        payload = {"name": "X", "missing": [],
+                   "tuxutil": {"update_available": True, "latest": "1.0",
+                               "update_url": "https://x.test/'><b>hi</b>"}}
+        self.drive(self.win.load_doctor_info, 0, json.dumps(payload))
+        self.assertNotIn("<b>", self.win.lbl_update.text())
+        self.assertIn("release page", self.win.lbl_update.text())
+
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
 class ThemeTests(unittest.TestCase):

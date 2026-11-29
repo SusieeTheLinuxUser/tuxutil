@@ -145,6 +145,11 @@ def format_size(size_bytes):
     return f"{size_bytes} B"
 
 
+def positional(path):
+    """Make a hand-typed path safe as an argparse positional: '-x.iso' reads as a flag, './-x.iso' does not."""
+    return f"./{path}" if path.startswith("-") else path
+
+
 THEMES = {
     "dark": {
         "bg": "#16181d", "surface": "#1e2127", "raised": "#2a2e37", "field": "#121419", "border": "#363b46",
@@ -466,19 +471,28 @@ if HAS_PYSIDE6:
                 elif ftype == "choice":
                     val = widget.currentText().strip()
                     if val:
-                        args.extend([flag, val])
+                        if val.startswith("-"):
+                            args.append(f"{flag}={val}")  # space form would read as a flag
+                        else:
+                            args.extend([flag, val])
                 elif ftype in ("str", "path"):
                     val = widget.text()
                     # A password must reach the CLI exactly as typed; other fields lose stray whitespace.
                     if "password" not in flag.lower():
                         val = val.strip()
                     if val:
-                        args.extend([flag, val])
+                        if val.startswith("-"):
+                            args.append(f"{flag}={val}")  # space form would read as a flag
+                        else:
+                            args.extend([flag, val])
                 elif ftype == "list":
                     for i in range(widget.count()):
                         val = widget.item(i).text().strip()
                         if val:
-                            args.extend([flag, val])
+                            if val.startswith("-"):
+                                args.append(f"{flag}={val}")
+                            else:
+                                args.extend([flag, val])
             return args
 
     class CatalogTab(QWidget):
@@ -1128,7 +1142,7 @@ if HAS_PYSIDE6:
                         self.btn_build.setEnabled(False)
                         self.banner.show_error("ISO Not Supported", f"This Linux ISO cannot be customized.\nNotes: {notes}")
 
-            self.main_win.run_cli_query([self.flavor, "info", path, "--json"], on_done)
+            self.main_win.run_cli_query([self.flavor, "info", positional(path), "--json"], on_done)
 
         def on_build_clicked(self):
             iso_path = self.iso_path_edit.text().strip()
@@ -1141,7 +1155,10 @@ if HAS_PYSIDE6:
                 return
 
             opts = self.dynamic_form.collect_args() if self.dynamic_form else []
-            cmd = [self.flavor, "build", iso_path, "-o", out_path, *opts]
+            if out_path.startswith("-"):  # '-o -out.iso' would read as a flag; the =-form binds it
+                cmd = [self.flavor, "build", positional(iso_path), f"-o={out_path}", *opts]
+            else:
+                cmd = [self.flavor, "build", positional(iso_path), "-o", out_path, *opts]
 
             def on_success():
                 self.main_win.last_built_iso = out_path
@@ -1638,7 +1655,7 @@ if HAS_PYSIDE6:
                 return
 
             # Hard rule: Passing `--confirm` is only ever done after that typed confirmation.
-            cmd = ["flash", "write", iso_path, device_path, "--confirm", device_path, "--cancel-on-eof"]
+            cmd = ["flash", "write", positional(iso_path), device_path, "--confirm", device_path, "--cancel-on-eof"]
             # The disk picked, not just its path: a stick swapped since the list was read is refused.
             if dev.get("id"):
                 cmd += ["--expect-id", dev["id"]]

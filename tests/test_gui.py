@@ -1,4 +1,5 @@
 """Unit and integration tests for PySide6 desktop GUI."""
+import argparse
 import io
 import json
 import os
@@ -8,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from tuxutil import gui
+from tuxutil import flash, gui, linuxiso, winiso
 
 try:
     import PySide6
@@ -1123,6 +1124,84 @@ class GuiCallbackShapeTests(unittest.TestCase):
         self.assertEqual(total, 2000)
         self.win.tab_apps.set_all_checked(True)
         self.assertEqual(len(self.win.tab_apps.get_selected_ids()), 2000)
+
+    # --- Part D: how option values become CLI arguments
+    def test_collect_args_sends_dash_leading_values_in_equals_form(self):
+        # argparse reads a space-separated value starting with '-' as a flag ('expected one argument');
+        # the =-form binds it. Everything else keeps the plain two-token form.
+        form = gui.DynamicFormWidget([
+            {"flag": "--work-dir", "type": "path", "label": "W"},
+            {"flag": "--username", "type": "str", "label": "U"},
+            {"flag": "--drivers", "type": "list", "label": "D"},
+        ])
+        form.fields["--work-dir"][1].setText("-weird dir")
+        form.fields["--username"][1].setText("-bob")
+        form.fields["--drivers"][1].addItem("-x")
+        self.assertEqual(form.collect_args(), ["--work-dir=-weird dir", "--username=-bob", "--drivers=-x"])
+        form.fields["--work-dir"][1].setText("/work dir")
+        form.fields["--username"][1].setText("ad=min")
+        form.fields["--drivers"][1].clear()
+        form.fields["--drivers"][1].addItem("/x")
+        self.assertEqual(form.collect_args(), ["--work-dir", "/work dir", "--username", "ad=min", "--drivers", "/x"])
+
+    def test_empty_optional_fields_send_nothing(self):
+        form = gui.DynamicFormWidget([
+            {"flag": "--work-dir", "type": "path", "label": "W"},
+            {"flag": "--username", "type": "str", "label": "U"},
+            {"flag": "--drivers", "type": "list", "label": "D"},
+            {"flag": "--compression", "type": "choice", "label": "C", "default": [], "choices": ["gzip"]},
+        ])
+        self.assertEqual(form.collect_args(), [])
+
+    def test_the_real_cli_parser_accepts_the_forms_the_gui_sends(self):
+        parser = argparse.ArgumentParser(prog="tuxutil")
+        parser.add_argument("--dry-run", action="store_true")
+        sub = parser.add_subparsers(dest="command")
+        winiso.register(sub)
+        linuxiso.register(sub)
+        form = gui.DynamicFormWidget([
+            {"flag": "--work-dir", "type": "path", "label": "W"},
+            {"flag": "--username", "type": "str", "label": "U"},
+            {"flag": "--drivers", "type": "list", "label": "D"},
+        ])
+        form.fields["--work-dir"][1].setText("-weird dir")
+        form.fields["--username"][1].setText("ad=min")
+        form.fields["--drivers"][1].addItem("-x")
+        argv = ["winiso", "build", "./-a.iso", "-o=-out.iso", *form.collect_args()]
+        ns = parser.parse_args(argv)  # parse only; nothing runs
+        self.assertEqual(ns.work_dir, "-weird dir")
+        self.assertEqual(ns.username, "ad=min")
+        self.assertEqual(ns.drivers, ["-x"])
+        self.assertEqual(ns.output, "-out.iso")
+
+    def test_build_command_survives_dash_leading_paths(self):
+        tab = self.win.tab_winiso
+        tab.dynamic_form = None
+        with patch.object(self.win, "run_cli_job") as job:
+            tab.iso_path_edit.setText("-x.iso")
+            tab.out_path_edit.setText("-out.iso")
+            tab.on_build_clicked()
+        self.assertEqual(job.call_args[0][0][:4], ["winiso", "build", "./-x.iso", "-o=-out.iso"])
+
+    def test_flash_write_names_the_selected_disk_and_survives_a_dash_leading_iso(self):
+        dev = {"path": "/dev/sdb", "model": "Stick", "size_bytes": 1000, "safe": True,
+               "reason": "", "id": "1000:Stick:ABC"}
+        self.win.raw_devices = [dev]
+        self.win.device_combo.addItem("Stick — /dev/sdb (1000 B)", dev)
+        self.win.flash_iso_edit.setText("-x.iso")
+        self.win.confirm_input.setText("/dev/sdb")
+        self.assertTrue(self.win.btn_flash_write.isEnabled())
+        with patch.object(self.win, "run_cli_job") as job:
+            self.win.on_flash_write()
+        cmd = job.call_args[0][0]
+        self.assertEqual(cmd, ["flash", "write", "./-x.iso", "/dev/sdb", "--confirm", "/dev/sdb",
+                               "--cancel-on-eof", "--expect-id", "1000:Stick:ABC"])
+        parser = argparse.ArgumentParser(prog="tuxutil")
+        sub = parser.add_subparsers(dest="command")
+        flash.register(sub)
+        ns = parser.parse_args(cmd)  # parse only; nothing runs
+        self.assertEqual((ns.iso, ns.device, ns.confirm, ns.expect_id),
+                         ("./-x.iso", "/dev/sdb", "/dev/sdb", "1000:Stick:ABC"))
 
 
 SLOW_FAKE_CLI = shlex.join([sys.executable, "-c",

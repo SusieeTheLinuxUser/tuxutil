@@ -866,6 +866,11 @@ if HAS_PYSIDE6:
                     entries = json.loads(stdout) if exit_code == 0 else []
                 except ValueError:
                     entries = []
+                # This picker degrades quietly like the exit/parse paths above: a wrong
+                # shape or non-object entry shows an empty combo, never a crash.
+                if not isinstance(entries, list):
+                    entries = []
+                entries = [e for e in entries if isinstance(e, dict)]
                 kind = "windows" if self.flavor == "winiso" else "linux"
                 self.download_combo.clear()
                 for entry in entries:

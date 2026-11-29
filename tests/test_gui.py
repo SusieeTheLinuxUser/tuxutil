@@ -915,6 +915,19 @@ class GuiCallbackShapeTests(unittest.TestCase):
         self.assertEqual(cat.child(0).text(4), "42")  # description str()-ed into the cell
         self.assertEqual(cat.child(0).text(1), "5")   # risk str()-ed, not crashed
 
+    # --- ISO tab download catalog (load_download_catalog)
+    def test_download_catalog_with_a_wrong_shape_leaves_a_usable_empty_picker(self):
+        iso = self.win.tab_linuxiso
+        self.drive(iso.load_download_catalog, 0, '{"a": 1}')
+        self.assertFalse(iso.download_row.isHidden())  # the picker must still appear
+        self.assertEqual(iso.download_combo.count(), 0)
+
+    def test_download_catalog_skips_entries_that_are_not_objects(self):
+        iso = self.win.tab_linuxiso
+        entries = [{"id": "arch", "name": "Arch", "kind": "linux", "direct": True, "page": "", "notes": ""}, "junk"]
+        self.drive(iso.load_download_catalog, 0, json.dumps(entries))
+        self.assertEqual(iso.download_combo.count(), 1)
+
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
 class ThemeTests(unittest.TestCase):

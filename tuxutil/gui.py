@@ -128,14 +128,16 @@ def mask_command_for_log(cmd):
 
 def format_size(size_bytes):
     """Format bytes into human-readable string (e.g. 29.8 GB)."""
-    if not size_bytes or size_bytes <= 0:
+    if not size_bytes:
         return "0 B"
     units = ["B", "KB", "MB", "GB", "TB", "PB"]
     try:
         size = float(size_bytes)
-    except OverflowError:
-        # ponytail: past float's range no unit fits, so show the raw byte count.
+    except (TypeError, ValueError, OverflowError):
+        # ponytail: not a number at all (or past float's range), so show the raw value.
         return f"{size_bytes} B"
+    if size <= 0:
+        return "0 B"
     for unit in units:
         if size < 1024.0 or unit == "PB":
             return f"{int(size)} {unit}" if unit in ("B", "KB") else f"{size:.1f} {unit}"
@@ -1071,24 +1073,41 @@ if HAS_PYSIDE6:
                     if self.flavor == "linuxiso":
                         self.btn_build.setEnabled(False)
                     return
+                if not isinstance(data, dict):
+                    self.banner.show_error(
+                        "Invalid ISO Info JSON",
+                        f"info --json should return a JSON object, got {type(data).__name__}.",
+                    )
+                    if self.flavor == "linuxiso":
+                        self.btn_build.setEnabled(False)
+                    return
 
                 self.info_group.setVisible(True)
                 if self.flavor == "winiso":
+                    editions = data.get("editions", [])
+                    if not isinstance(editions, list):
+                        self.banner.show_error(
+                            "Invalid ISO Info JSON",
+                            f"'editions' should be a JSON list, got {type(editions).__name__}.",
+                        )
+                        return
                     self.editions_tree.clear()
-                    for ed in data.get("editions", []):
+                    for ed in editions:
+                        if not isinstance(ed, dict):
+                            continue
                         item = QTreeWidgetItem([
                             str(ed.get("index", "")),
-                            ed.get("name", "Unknown"),
-                            ed.get("arch", ""),
-                            ed.get("build", ""),
+                            str(ed.get("name") or "Unknown"),
+                            str(ed.get("arch") or ""),
+                            str(ed.get("build") or ""),
                             format_size(ed.get("size_bytes", 0)),
                         ])
                         self.editions_tree.addTopLevelItem(item)
                 else:
-                    self.lbl_family.setText(data.get("family", "Unknown"))
-                    self.lbl_arch.setText(data.get("arch", "Unknown"))
+                    self.lbl_family.setText(str(data.get("family") or "Unknown"))
+                    self.lbl_arch.setText(str(data.get("arch") or "Unknown"))
                     notes = data.get("notes", "")
-                    self.lbl_notes.setText(notes or "No notes provided.")
+                    self.lbl_notes.setText(str(notes) if notes else "No notes provided.")
                     supported = bool(data.get("supported", False))
 
                     # Hard rule: Show notes and block Build when supported is false

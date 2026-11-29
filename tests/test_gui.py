@@ -961,6 +961,45 @@ class GuiCallbackShapeTests(unittest.TestCase):
         form.fields["--pkg"][1].setText("x")
         self.assertEqual(form.collect_args(), ["--pkg", "x"])
 
+    # --- ISO tab info (on_refresh_info)
+    def test_iso_info_with_a_list_instead_of_an_object_shows_the_banner(self):
+        tab = self.win.tab_winiso
+        tab.iso_path_edit.setText("/fake/path/win11.iso")  # fires its own query; drive() clears it
+        self.drive(tab.on_refresh_info, 0, "[]")
+        self.assertFalse(tab.banner.isHidden())
+        self.assertTrue(tab.info_group.isHidden())  # nothing half-filled
+
+    def test_linuxiso_info_labels_survive_non_string_values(self):
+        tab = self.win.tab_linuxiso
+        tab.iso_path_edit.setText("/fake/path/archlinux-live.iso")
+        payload = {"family": 42, "arch": None, "notes": 7, "supported": True}
+        self.drive(tab.on_refresh_info, 0, json.dumps(payload))
+        self.assertEqual(tab.lbl_family.text(), "42")
+        self.assertEqual(tab.lbl_arch.text(), "Unknown")
+        self.assertEqual(tab.lbl_notes.text(), "7")
+        self.assertTrue(tab.btn_build.isEnabled())
+
+    def test_winiso_editions_that_are_not_a_list_show_the_banner(self):
+        tab = self.win.tab_winiso
+        tab.iso_path_edit.setText("/fake/path/win11.iso")
+        self.drive(tab.on_refresh_info, 0, '{"editions": "nope"}')
+        self.assertFalse(tab.banner.isHidden())
+
+    def test_winiso_editions_skip_non_object_rows_and_bad_sizes(self):
+        tab = self.win.tab_winiso
+        tab.iso_path_edit.setText("/fake/path/win11.iso")
+        payload = {"editions": [{"index": 1, "name": "X", "arch": "x64", "size_bytes": "big", "build": "1"}, "junk"]}
+        self.drive(tab.on_refresh_info, 0, json.dumps(payload))
+        self.assertEqual(tab.editions_tree.topLevelItemCount(), 1)
+        self.assertEqual(tab.editions_tree.topLevelItem(0).text(4), "big B")
+
+    def test_format_size_with_a_non_numeric_value_does_not_crash(self):
+        self.assertEqual(gui.format_size("abc"), "abc B")
+        self.assertEqual(gui.format_size(None), "0 B")
+        self.assertEqual(gui.format_size(""), "0 B")
+        self.assertEqual(gui.format_size(False), "0 B")
+        self.assertEqual(gui.format_size(10**400), f"{10**400} B")
+
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
 class ThemeTests(unittest.TestCase):

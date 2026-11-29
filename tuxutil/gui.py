@@ -351,6 +351,8 @@ if HAS_PYSIDE6:
 
             for opt in self.schema:
                 flag = opt.get("flag", "")
+                if not flag:
+                    continue  # a schema row without a flag has nothing to collect
                 otype = opt.get("type", "str")
                 label_txt = opt.get("label", flag)
                 help_txt = opt.get("help", "")
@@ -990,7 +992,14 @@ if HAS_PYSIDE6:
                 except Exception as e:
                     self.banner.show_error("Invalid Options JSON", f"{e}\n{stdout[:200]}")
                     return
+                if not isinstance(options, list) or not all(isinstance(o, dict) for o in options):
+                    self.banner.show_error(
+                        "Invalid Options JSON",
+                        f"options --json should return a JSON list of option objects, got {type(options).__name__}.",
+                    )
+                    return
 
+                # Only tear the old form down once the new data is known to be usable.
                 if self.dynamic_form:
                     self.options_layout.removeWidget(self.dynamic_form)
                     self.dynamic_form.deleteLater()

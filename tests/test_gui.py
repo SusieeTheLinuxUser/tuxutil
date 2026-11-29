@@ -928,6 +928,39 @@ class GuiCallbackShapeTests(unittest.TestCase):
         self.drive(iso.load_download_catalog, 0, json.dumps(entries))
         self.assertEqual(iso.download_combo.count(), 1)
 
+    # --- ISO tab options form (load_options)
+    def test_options_with_a_dict_instead_of_a_list_shows_the_banner(self):
+        tab = self.win.tab_linuxiso
+        tab.download_combo.addItem("seed")  # skip the download-catalog load an empty combo would trigger
+        self.drive(tab.load_options, 0, '{"a": 1}')
+        self.assertFalse(tab.banner.isHidden())
+        self.assertIsNone(tab.dynamic_form)
+
+    def test_options_with_a_wrong_shape_keeps_the_previous_form(self):
+        tab = self.win.tab_linuxiso
+        tab.download_combo.addItem("seed")
+        form = gui.DynamicFormWidget([{"flag": "--pkg", "type": "str", "label": "P"}])
+        tab.options_layout.addWidget(form)  # as load_options does for the form it builds
+        tab.dynamic_form = form
+        self.drive(tab.load_options, 0, '{"a": 1}')
+        self.assertFalse(tab.banner.isHidden())
+        self.assertIs(tab.dynamic_form, form)
+        self.assertGreaterEqual(tab.options_layout.indexOf(form), 0)  # the old form survives
+
+    def test_options_entries_that_are_not_objects_show_the_banner(self):
+        tab = self.win.tab_linuxiso
+        tab.download_combo.addItem("seed")
+        self.drive(tab.load_options, 0, '["git"]')
+        self.assertFalse(tab.banner.isHidden())
+        self.assertIsNone(tab.dynamic_form)
+
+    def test_a_schema_row_without_a_flag_is_skipped(self):
+        form = gui.DynamicFormWidget(
+            [{"type": "str", "label": "No Flag"}, {"flag": "--pkg", "type": "str", "label": "P"}])
+        self.assertEqual(form.collect_args(), [])
+        form.fields["--pkg"][1].setText("x")
+        self.assertEqual(form.collect_args(), ["--pkg", "x"])
+
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
 class ThemeTests(unittest.TestCase):

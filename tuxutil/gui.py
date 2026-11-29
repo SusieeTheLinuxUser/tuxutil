@@ -1509,6 +1509,12 @@ if HAS_PYSIDE6:
                 except Exception as e:
                     self.flash_banner.show_error("Invalid Device List JSON", f"{e}\n{stdout[:200]}")
                     return
+                if not isinstance(devices, list) or not all(isinstance(d, dict) for d in devices):
+                    self.flash_banner.show_error(
+                        "Invalid Device List JSON",
+                        f"flash list --json should return a JSON list of devices, got {type(devices).__name__}.",
+                    )
+                    return
 
                 self.raw_devices = devices
                 self.device_combo.blockSignals(True)
@@ -1516,11 +1522,11 @@ if HAS_PYSIDE6:
 
                 first_safe = -1
                 for idx, dev in enumerate(devices):
-                    path = dev.get("path", "")
-                    model = dev.get("model", "Drive")
+                    path = dev.get("path") or ""
+                    model = dev.get("model") or "Drive"
                     size = format_size(dev.get("size_bytes", 0))
                     safe = dev.get("safe", False)
-                    reason = dev.get("reason", "")
+                    reason = dev.get("reason") or ""
 
                     if safe:
                         self.device_combo.addItem(f"{model} — {path} ({size})", dev)
@@ -1552,12 +1558,12 @@ if HAS_PYSIDE6:
 
             dev = self.raw_devices[idx]
             safe = dev.get("safe", False)
-            path = dev.get("path", "")
-            model = dev.get("model", "Drive")
+            path = dev.get("path") or ""
+            model = dev.get("model") or "Drive"
             size = format_size(dev.get("size_bytes", 0))
 
             if not safe:
-                reason = dev.get("reason", "Drive is protected or unsafe")
+                reason = dev.get("reason") or "Drive is protected or unsafe"
                 self.lbl_selected_device.setText(f"{path} can't be used: {reason}.")
                 self.lbl_confirm_prompt.setText("Plug in a USB drive and click Refresh Devices.")
                 self.confirm_input.setEnabled(False)
@@ -1587,7 +1593,7 @@ if HAS_PYSIDE6:
                 self.btn_flash_write.setEnabled(False)
                 return False
 
-            expected_path = dev.get("path", "").strip()
+            expected_path = (dev.get("path") or "").strip()
             typed = self.confirm_input.text().strip()
 
             # Hard rule: Flash button MUST stay disabled until an ISO exists on disk,
@@ -1607,7 +1613,7 @@ if HAS_PYSIDE6:
                 return
 
             iso_path = self.flash_iso_edit.text().strip()
-            device_path = dev.get("path", "").strip()
+            device_path = (dev.get("path") or "").strip()
             typed = self.confirm_input.text().strip()
             if typed != device_path:
                 QMessageBox.critical(self, "Confirmation Mismatch", f"Confirmation must exactly match {device_path}.")

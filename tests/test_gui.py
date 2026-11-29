@@ -1000,6 +1000,27 @@ class GuiCallbackShapeTests(unittest.TestCase):
         self.assertEqual(gui.format_size(False), "0 B")
         self.assertEqual(gui.format_size(10**400), f"{10**400} B")
 
+    # --- Flash tab device list (load_flash_devices)
+    def test_flash_list_with_a_dict_instead_of_a_list_shows_the_banner(self):
+        self.drive(self.win.load_flash_devices, 0, '{"a": 1}')
+        self.assertFalse(self.win.flash_banner.isHidden())
+        self.assertEqual(self.win.raw_devices, [])  # the old list is not corrupted
+
+    def test_flash_devices_that_are_not_objects_show_the_banner(self):
+        self.drive(self.win.load_flash_devices, 0, '["sda"]')
+        self.assertFalse(self.win.flash_banner.isHidden())
+        self.assertEqual(self.win.raw_devices, [])
+
+    def test_flash_device_fields_of_the_wrong_type_do_not_crash_the_list(self):
+        devices = [{"path": None, "model": None, "size_bytes": None, "safe": True, "reason": None}]
+        self.drive(self.win.load_flash_devices, 0, json.dumps(devices))
+        self.assertEqual(len(self.win.raw_devices), 1)
+        self.assertIn("Drive", self.win.device_combo.itemText(0))
+        self.win.device_combo.setCurrentIndex(0)
+        pump_events(20)
+        # a device without a usable path can never pass the typed confirmation
+        self.assertFalse(self.win.btn_flash_write.isEnabled())
+
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
 class ThemeTests(unittest.TestCase):

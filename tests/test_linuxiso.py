@@ -435,5 +435,59 @@ class IdentityHostsTest(unittest.TestCase):
         self.assertEqual(linuxiso.guess_arch(["/EFI/boot/bootaa64.efi", "/casper/vmlinuz"]), "aarch64")
 
 
+class SniffImageTest(unittest.TestCase):
+    """The live-root image kind comes from its first bytes, before any tool runs."""
+
+    def test_magics(self):
+        self.assertEqual(linuxiso.sniff_image(b""), "unknown")
+        self.assertEqual(linuxiso.sniff_image(b"random garbage"), "unknown")
+        self.assertEqual(linuxiso.sniff_image(linuxiso.SQUASH_MAGIC + b"\0" * 100), "squashfs")
+        head = bytearray(1028)
+        head[1024:1028] = linuxiso.EROFS_MAGIC
+        self.assertEqual(linuxiso.sniff_image(bytes(head)), "erofs")
+        # The erofs magic only counts at offset 1024 of a superblock-sized head.
+        self.assertEqual(linuxiso.sniff_image(linuxiso.EROFS_MAGIC), "unknown")
+        head = bytearray(linuxiso.EXT4_MAGIC_OFF + 2)
+        head[linuxiso.EXT4_MAGIC_OFF:linuxiso.EXT4_MAGIC_OFF + 2] = b"\x53\xef"
+        self.assertEqual(linuxiso.sniff_image(bytes(head)), "ext4")
+
+
+class CasperLayersTest(unittest.TestCase):
+    def test_full_chain_is_bottom_to_top(self):
+        paths = ["/casper/minimal.standard.live.squashfs", "/casper/minimal.squashfs",
+                 "/casper/minimal.standard.squashfs", "/casper/other.squashfs"]
+        self.assertEqual(linuxiso.casper_layers(paths), [
+            "/casper/minimal.squashfs",
+            "/casper/minimal.standard.squashfs",
+            "/casper/minimal.standard.live.squashfs",
+        ])
+
+    def test_an_incomplete_chain_falls_back_to_a_shorter_one(self):
+        paths = ["/casper/minimal.standard.live.squashfs", "/casper/minimal.squashfs"]
+        self.assertEqual(linuxiso.casper_layers(paths), ["/casper/minimal.squashfs"])
+
+    def test_only_the_top_layer_means_no_chain(self):
+        self.assertEqual(linuxiso.casper_layers(["/casper/minimal.standard.live.squashfs"]), [])
+
+    def test_squashfs_outside_casper_is_ignored(self):
+        self.assertEqual(linuxiso.casper_layers(["/live/filesystem.squashfs"]), [])
+
+
+class LabelCarrierTest(unittest.TestCase):
+    """Only small boot files may carry the volume label rewrite."""
+
+    def test_boot_configs_and_efi_images_are_carriers(self):
+        for path in ("/boot/grub/grub.cfg", "/boot/isolinux/isolinux.cfg",
+                     "/boot/syslinux/syslinux.cfg", "/boot/loader/loader.conf",
+                     "/boot/loader/entries/boot.conf", "/boot/x86_64-efi/grub.cfg",
+                     "/EFI/BOOT/efi.img", "/boot/eltorito.img", "/EFI/BOOT/bootx64.efi"):
+            self.assertTrue(linuxiso.is_label_carrier(path), path)
+
+    def test_kernels_images_and_plain_files_are_not(self):
+        for path in ("/boot/vmlinuz-6.1", "/boot/initrd.img", "/casper/filesystem.squashfs",
+                     "/boot/module.ko", "/docs/readme.txt"):
+            self.assertFalse(linuxiso.is_label_carrier(path), path)
+
+
 if __name__ == "__main__":
     unittest.main()

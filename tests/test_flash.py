@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -724,6 +725,145 @@ class HybridBootTest(unittest.TestCase):
             done = subprocess.CompletedProcess([], 0, text, "")
             with mock.patch.object(flash.subprocess, "run", return_value=done):
                 self.assertEqual(flash.hybrid_boot("x.iso"), want, text)
+
+
+class PureParserTest(unittest.TestCase):
+    """The small parsers and path guards that decide what is safe to touch."""
+
+    def test_device_from_source_strips_btrfs_subvol_and_ignores_non_devices(self):
+        self.assertEqual(flash.device_from_source("/dev/nvme0n1p2[/@home]"), "/dev/nvme0n1p2")
+        self.assertEqual(flash.device_from_source("/dev/sdb1"), "/dev/sdb1")
+        for not_a_device in ("", None, "tmpfs", "dev/sda", "/proc"):
+            self.assertIsNone(flash.device_from_source(not_a_device), repr(not_a_device))
+
+    def test_parse_swaps_keeps_only_devices(self):
+        text = ("Filename\t\t\tType\t\tSize\tUsed\tPriority\n"
+                "/dev/sdf1                               partition\t100\t0\t-2\n"
+                "tmpfs                                   tmpfs\t50\t0\t5\n")
+        self.assertEqual(flash.parse_swaps(text), ["/dev/sdf1"])
+        self.assertEqual(flash.parse_swaps(""), [])
+        self.assertEqual(flash.parse_swaps("Filename Type Size Used Priority\n"), [])
+
+    def test_is_under_dev_catches_dotdot_and_symlinks(self):
+        self.assertTrue(flash.is_under_dev("/dev"))
+        self.assertTrue(flash.is_under_dev("/dev/sda"))
+        self.assertTrue(flash.is_under_dev("/dev/../dev/sda"))
+        self.assertFalse(flash.is_under_dev("/devx"))
+        self.assertFalse(flash.is_under_dev("/home/user"))
+        self.assertFalse(flash.is_under_dev(""))
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp) / "stick"
+            link.symlink_to("/dev")
+            self.assertTrue(flash.is_under_dev(str(link)))
+
+
+class WriteTargetGuardTest(unittest.TestCase):
+    """assert_writable_target is the last check before a byte is written."""
+
+    def setUp(self):
+        self._env = os.environ.copy()
+        os.environ.pop(flash.TEST_ENV, None)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._env)
+
+    def test_block_target_must_be_a_dev_block_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_disk = Path(tmp) / "disk.img"
+            fake_disk.write_bytes(b"\0" * 64)
+            with self.assertRaises(SystemExit) as caught:
+                flash.assert_writable_target(str(fake_disk), True)
+            self.assertIn("not a /dev block device", str(caught.exception))
+
+    def test_test_mode_regular_file_must_live_under_work(self):
+        os.environ[flash.TEST_ENV] = "1"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / ".work"
+            work.mkdir()
+            allowed = work / "disk.img"
+            allowed.write_bytes(b"\0" * 64)
+            self.assertEqual(flash.assert_writable_target(str(allowed), False), flash.canon(str(allowed)))
+            outside = Path(tmp) / "disk.img"
+            outside.write_bytes(b"\0" * 64)
+            with self.assertRaises(SystemExit) as caught:
+                flash.assert_writable_target(str(outside), False)
+            self.assertIn("is not a test file under .work", str(caught.exception))
+
+    def test_non_test_mode_never_writes_a_regular_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / ".work"
+            work.mkdir()
+            target = work / "disk.img"
+            target.write_bytes(b"\0" * 64)
+            with self.assertRaises(SystemExit) as caught:
+                flash.assert_writable_target(str(target), False)
+            self.assertIn("is not a test file under .work", str(caught.exception))
+
+
+class Sha256FileTest(unittest.TestCase):
+    def test_hashes_the_whole_file_and_reports_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data.bin"
+            data = os.urandom(1000)
+            path.write_bytes(data)
+            seen = []
+            got = flash.sha256_file(str(path), length=len(data), on_progress=seen.append)
+            self.assertEqual(got, hashlib.sha256(data).hexdigest())
+            self.assertEqual(seen, [len(data)])
+
+    def test_a_short_read_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data.bin"
+            path.write_bytes(b"x" * 100)
+            with self.assertRaises(SystemExit) as caught:
+                flash.sha256_file(str(path), length=101)
+            self.assertIn("short read", str(caught.exception))
+
+
+class SplitOversizedWimsTest(unittest.TestCase):
+    def test_missing_sources_dir_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit) as caught:
+                flash.split_oversized_wims(Path(tmp))
+            self.assertIn("no sources directory", str(caught.exception))
+
+    def test_oversized_esd_is_refused_because_it_is_not_a_split_wim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            sources = tree / "sources"
+            sources.mkdir()
+            esd = sources / "install.esd"
+            with open(esd, "wb") as handle:
+                handle.truncate(flash.FAT32_MAX_FILE + 1)  # sparse: no real 4 GiB is written
+            with self.assertRaises(SystemExit) as caught:
+                flash.split_oversized_wims(tree)
+            self.assertIn("not a split WIM", str(caught.exception))
+
+    def test_any_other_file_over_the_fat32_limit_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            sources = tree / "sources"
+            sources.mkdir()
+            (sources / "install.wim").write_bytes(b"w" * 100)
+            big = tree / "bigfile.bin"
+            with open(big, "wb") as handle:
+                handle.truncate(flash.FAT32_MAX_FILE + 1)
+            with self.assertRaises(SystemExit) as caught:
+                flash.split_oversized_wims(tree)
+            self.assertIn("over the FAT32 4 GiB limit", str(caught.exception))
+
+    def test_a_small_install_image_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            sources = tree / "Sources"  # find_named matches case-insensitively
+            sources.mkdir()
+            wim = sources / "install.wim"
+            wim.write_bytes(b"w" * 100)
+            with mock.patch.object(system, "require_tools") as require:
+                flash.split_oversized_wims(tree)
+            require.assert_not_called()  # no wimlib split was needed
+            self.assertTrue(wim.is_file())
 
 
 if __name__ == "__main__":

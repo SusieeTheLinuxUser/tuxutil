@@ -519,5 +519,41 @@ class IsoDownloadTests(unittest.TestCase):
         self.assertFalse(windows["direct"])
 
 
+class SafeNameTest(unittest.TestCase):
+    """The server-chosen file name must reduce to a bare, harmless name."""
+
+    def test_paths_and_backslashes_reduce_to_a_bare_name(self):
+        self.assertEqual(isodl._safe_name("dir/file.iso"), "file.iso")
+        self.assertEqual(isodl._safe_name("a\\b\\c.iso"), "c.iso")
+        self.assertEqual(isodl._safe_name("x%2Fname.iso"), "name.iso")
+
+    def test_control_characters_are_stripped(self):
+        self.assertEqual(isodl._safe_name("a\x00b\x7fc.iso"), "abc.iso")
+
+    def test_unusable_names_are_refused(self):
+        for bad in ("", ".", "..", "%2E%2E", "/"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                isodl._safe_name(bad)
+
+
+class TargetTest(unittest.TestCase):
+    def test_catalog_id_resolves_to_its_entry(self):
+        url, entry = isodl._target("arch")
+        self.assertIsNone(url)
+        self.assertEqual(entry["id"], "arch")
+
+    def test_a_non_direct_catalog_entry_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "no direct download"):
+            isodl._target("windows-11")
+
+    def test_a_plain_http_url_passes_through(self):
+        self.assertEqual(isodl._target("https://example.com/x.iso"), ("https://example.com/x.iso", None))
+
+    def test_other_schemes_and_bare_words_are_refused(self):
+        for bad in ("ftp://example.com/x.iso", "file:///etc/passwd", "just-a-name"):
+            with self.assertRaisesRegex(ValueError, "http", msg=bad):
+                isodl._target(bad)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,7 @@ CI runs both commands above on Python 3.10 and 3.13 for every push and pull requ
 
 ## Branches
 
-`dev` is the default branch. Branch from `dev` (use `feat/<name>` or `fix/<name>`) and open your PR into `dev`. `main` is prod: releases are a PR from `dev` into `main`. Don't open PRs into `main`.
+`dev` is the default branch. Branch from `dev` (use `feat/<name>` or `fix/<name>`) and open your PR into `dev`. `main` is prod: releases are a PR from `dev` into `main`. Don't open other PRs into `main`.
 
 ## Commits
 

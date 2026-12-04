@@ -367,7 +367,9 @@ def _validate_username(name: str):
     if len(name) > 20 or not name.strip() or name.endswith(".") or set(name) & set('/\\[]:;|=,+*?<>"@'):
         raise SystemExit(f"Invalid Windows username: {name!r}. Use up to 20 characters without "
                          '/ \\ [ ] : ; | = , + * ? < > " @')
-    if name.lower() in ("administrator", "guest", "defaultaccount", "system", "wdagutilityaccount"):
+    reserved = {"administrator", "guest", "defaultaccount", "system", "wdagutilityaccount",
+                "con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+    if name.lower() in reserved:
         raise SystemExit(f"{name!r} is reserved by Windows. Pick another username.")
 
 
@@ -1057,9 +1059,14 @@ def _do_build(iso_path, output_path, opts, work_dir, extract_dir):
 
 
 def _flat(values):
-    """Flatten repeated flags, each of which may itself be comma-separated."""
-    parts = [part.strip() for value in values or [] for part in str(value).split(",")]
-    return [part for part in parts if part] or None
+    """Flatten repeated flags, each of which may itself be comma-separated.
+
+    None means the flag was not given; an explicitly empty value stays an empty list.
+    """
+    if values is None:
+        return None
+    parts = [part.strip() for value in values for part in str(value).split(",")]
+    return [part for part in parts if part]
 
 
 def options_from_args(args) -> BuildOptions:
@@ -1092,7 +1099,7 @@ def _option_table():
          "help": "Edition to keep (name or index). Default: Pro if present, else first.",
          "default": "", "choices": []},
         {"flag": "--remove-apps", "type": "list", "label": "Apps to Remove",
-         "help": "App package names to remove. Replaces the default bloat list when set.",
+         "help": "App package names to remove. Replaces the default bloat list when set; an empty value (--remove-apps=) removes nothing.",
          "default": [name for name, default in BLOAT_APPS if default]},
         {"flag": "--keep-apps", "type": "list", "label": "Apps to Keep",
          "help": "Apps to keep even if in the default removal list.",

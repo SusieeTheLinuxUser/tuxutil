@@ -145,6 +145,9 @@ def cmd_build(args):
         raise SystemExit("Volume label must be at most 32 bytes (ISO 9660).")
     if args.hostname and not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?", args.hostname):
         raise SystemExit("Hostname must be a single DNS label (letters, digits, hyphen).")
+    for value in [args.label] + list(args.kernel_arg or []):
+        if any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise SystemExit(f"--label and --kernel-arg must not contain control characters: {value!r}")
     if args.default_timeout is not None and args.default_timeout < 0:
         raise SystemExit("--default-timeout must be zero or a positive number of seconds.")
     if args.overlay and not Path(args.overlay).is_dir():
@@ -480,7 +483,6 @@ def _add_kernel_args(text, args, kind):
         if "memtest" in (prefix + body).lower():
             return match.group(0)
         updated = _append_cmdline(body, args)
-        spacer = "" if kind == "grub" and match.group(2) is None else ""
         if kind == "grub":
             return prefix + (" " + updated if updated else "")
         return prefix + updated
@@ -1035,6 +1037,8 @@ def _apply_identity(root, args):
                     names = [f for f in fields[1:] if f != args.hostname]
                     if names:
                         rows.append("\t".join([fields[0], " ".join(names)]))
+                    else:
+                        rows.append(f"{fields[0]}\tlocalhost")
                 else:
                     rows.append(line)
             if not replaced:

@@ -203,6 +203,28 @@ class TestTuxUtilGui(unittest.TestCase):
         form.fields["--compression"][1].setCurrentText("xz")
         self.assertEqual(form.collect_args(), ["--compression", "xz", "--mode", "b"])
 
+    def test_an_emptied_list_with_a_non_empty_default_sends_an_explicit_empty_value(self):
+        # "Remove no apps" has to reach the CLI as --remove-apps=, not as no flag at all.
+        form = gui.DynamicFormWidget([
+            {"flag": "--remove-apps", "type": "list", "label": "R", "default": ["BloatA"], "choices": []},
+            {"flag": "--keep-apps", "type": "list", "label": "K", "default": [], "choices": []},
+        ])
+        self.assertEqual(form.collect_args(), ["--remove-apps", "BloatA"])
+        lw = form.fields["--remove-apps"][1]
+        while lw.count():
+            lw.takeItem(0)
+        self.assertEqual(form.collect_args(), ["--remove-apps="])
+
+    def test_an_emptied_list_with_an_empty_default_still_sends_nothing(self):
+        form = gui.DynamicFormWidget([
+            {"flag": "--keep-apps", "type": "list", "label": "K", "default": [], "choices": []},
+        ])
+        self.assertEqual(form.collect_args(), [])
+        form.fields["--keep-apps"][1].addItem("X")
+        self.assertEqual(form.collect_args(), ["--keep-apps", "X"])
+        form.fields["--keep-apps"][1].takeItem(0)
+        self.assertEqual(form.collect_args(), [])
+
     def test_a_password_reaches_the_cli_exactly_as_typed(self):
         # Other fields lose stray whitespace; a password must not be silently altered.
         form = gui.DynamicFormWidget([{"flag": "--password", "type": "str", "label": "Local Password"}])

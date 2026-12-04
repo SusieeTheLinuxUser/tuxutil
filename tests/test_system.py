@@ -1,4 +1,5 @@
 import io
+import os
 import shlex
 import subprocess
 import tempfile
@@ -132,6 +133,51 @@ class AtomicOutputTest(unittest.TestCase):
                 Path(partial).write_text("new")
             self.assertEqual(out.read_text(), "new")
             self.assertEqual([p.name for p in Path(tmp).iterdir()], ["out.iso"])
+
+
+class DetectFallbackTest(unittest.TestCase):
+    def test_unknown_id_falls_back_to_a_probed_package_manager(self):
+        with tempfile.NamedTemporaryFile("w", suffix="os-release") as f:
+            f.write('ID=weirddistro\nPRETTY_NAME="Weird Linux"\n')
+            f.flush()
+            with mock.patch("tuxutil.system.shutil.which",
+                            side_effect=lambda b: "/usr/bin/apt-get" if b == "apt-get" else None):
+                got = system.detect(f.name)
+        self.assertEqual((got.id, got.name, got.family), ("weirddistro", "Weird Linux", "debian"))
+
+    def test_missing_os_release_and_no_package_manager_is_unknown(self):
+        with mock.patch("tuxutil.system.shutil.which", return_value=None):
+            got = system.detect("/nonexistent-os-release")
+        self.assertEqual((got.id, got.family), ("unknown", "unknown"))
+
+
+class AsRootTest(unittest.TestCase):
+    def _as_root(self, euid, env, binaries, cmd=("cmd", "--flag")):
+        with mock.patch("tuxutil.system.os.geteuid", return_value=euid), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("tuxutil.system.shutil.which", side_effect=lambda name: binaries.get(name)):
+            return system.as_root(list(cmd))
+
+    def test_root_needs_no_prefix(self):
+        self.assertEqual(self._as_root(0, {}, {}), ["cmd", "--flag"])
+
+    def test_desktop_with_pkexec_uses_pkexec_not_sudo(self):
+        got = self._as_root(1000, {"DISPLAY": ":0"},
+                            {"pkexec": "/usr/bin/pkexec", "sudo": "/usr/bin/sudo"})
+        self.assertEqual(got, ["pkexec", "cmd", "--flag"])
+
+    def test_headless_falls_back_to_sudo_then_doas(self):
+        self.assertEqual(self._as_root(1000, {}, {"sudo": "/usr/bin/sudo"}), ["sudo", "cmd", "--flag"])
+        self.assertEqual(self._as_root(1000, {}, {"doas": "/usr/bin/doas"}), ["doas", "cmd", "--flag"])
+
+    def test_no_escalation_available_exits_unless_dry_run(self):
+        with self.assertRaises(SystemExit):
+            self._as_root(1000, {}, {})
+        system.DRY_RUN = True
+        try:
+            self.assertEqual(self._as_root(1000, {}, {}), ["cmd", "--flag"])
+        finally:
+            system.DRY_RUN = False
 
 
 if __name__ == "__main__":

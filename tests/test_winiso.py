@@ -746,6 +746,8 @@ class TestAssertUnderLimit(unittest.TestCase):
     def test_files_at_or_under_the_limit_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "ok.iso").write_bytes(b"x" * 1024)
+            with open(Path(tmp, "edge.wim"), "wb") as handle:
+                handle.truncate(winiso.ISO_FILE_LIMIT)  # exactly at the limit, sparse
             self.assertIsNone(winiso._assert_under_limit(tmp))
 
     def test_a_file_over_the_4gb_limit_is_named_and_refused(self):

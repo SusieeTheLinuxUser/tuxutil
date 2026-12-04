@@ -8,6 +8,7 @@ import tempfile
 import textwrap
 import unittest
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 from tuxutil import winiso
@@ -756,6 +757,45 @@ class TestInfoUnderDryRun(unittest.TestCase):
         finally:
             system.DRY_RUN = False
         self.assertEqual(seen, [False, False])
+
+
+class TestValidateUsernameRules(unittest.TestCase):
+    """Setup fails late when a bad account name slips into the answer file."""
+
+    def test_normal_names_pass(self):
+        for name in ("User", "Alice_01", "a b"):
+            winiso._validate_username(name)
+
+    def test_overlong_trailing_dot_blank_and_special_chars_fail(self):
+        for bad in ("a" * 21, "name.", " ", "a/b", "a\\b", "a:b", 'a"b', "a<b", "a@b"):
+            with self.assertRaises(SystemExit, msg=repr(bad)):
+                winiso._validate_username(bad)
+
+    def test_reserved_names_fail_case_insensitively(self):
+        for bad in ("administrator", "Guest", "SYSTEM", "DefaultAccount", "WDAGUtilityAccount"):
+            with self.assertRaisesRegex(SystemExit, "reserved", msg=bad):
+                winiso._validate_username(bad)
+
+
+class TestAssertUnderLimit(unittest.TestCase):
+    """Windows Setup cannot read a >4GB file from the ISO9660/UDF bridge."""
+
+    def test_files_at_or_under_the_limit_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "ok.iso").write_bytes(b"x" * 1024)
+            with open(Path(tmp, "edge.wim"), "wb") as handle:
+                handle.truncate(winiso.ISO_FILE_LIMIT)  # exactly at the limit, sparse
+            self.assertIsNone(winiso._assert_under_limit(tmp))
+
+    def test_a_file_over_the_4gb_limit_is_named_and_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            big = Path(tmp, "big.wim")
+            with open(big, "wb") as handle:
+                handle.truncate(winiso.ISO_FILE_LIMIT + 1)  # sparse: no real 4 GiB is written
+            with self.assertRaises(SystemExit) as caught:
+                winiso._assert_under_limit(tmp)
+            self.assertIn("over 4GB", str(caught.exception))
+            self.assertIn("big.wim", str(caught.exception))
 
 
 if __name__ == "__main__":

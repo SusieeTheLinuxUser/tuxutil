@@ -469,10 +469,7 @@ def prepare(iso, device, confirm, snapshot=None, expect_id=None):
     return {
         "iso": iso_real,
         "device": real,
-        "device_arg": device,
-        "confirm": confirm,
         "size": size,
-        "iso_size": iso_size,
         "block": block,
     }
 

@@ -219,6 +219,41 @@ class TestGetAppsToRemove(unittest.TestCase):
         # Other defaults should still be removed
         self.assertIn("Clipchamp.Clipchamp", apps)
 
+    def test_empty_removal_list_removes_nothing(self):
+        """--remove-apps= (an explicit empty list) must beat the default bloat list."""
+        opts = winiso.BuildOptions(remove_apps=[])
+        self.assertEqual(winiso._get_apps_to_remove(opts), [])
+
+
+class TestFlat(unittest.TestCase):
+    """A flag that was not given is None; one given empty stays an empty list."""
+
+    def test_none_stays_none(self):
+        self.assertIsNone(winiso._flat(None))
+
+    def test_empty_value_stays_empty_list(self):
+        self.assertEqual(winiso._flat([""]), [])
+        self.assertEqual(winiso._flat([" , "]), [])
+
+    def test_values_are_split_on_commas_and_stripped(self):
+        self.assertEqual(winiso._flat(["a, b", " c "]), ["a", "b", "c"])
+
+
+class TestValidateUsername(unittest.TestCase):
+    def test_device_names_are_reserved(self):
+        for name in ("con", "Prn", "AUX", "nul", "com1", "COM9", "lpt1", "LPT9"):
+            with self.assertRaises(SystemExit) as ctx:
+                winiso._validate_username(name)
+            self.assertIn("is reserved by Windows", str(ctx.exception))
+
+    def test_builtin_accounts_are_still_reserved(self):
+        with self.assertRaises(SystemExit) as ctx:
+            winiso._validate_username("Administrator")
+        self.assertIn("is reserved by Windows", str(ctx.exception))
+
+    def test_regular_name_passes(self):
+        winiso._validate_username("alice")  # must not raise
+
 
 class TestAutounattendXml(unittest.TestCase):
     """Test autounattend.xml generation."""
@@ -696,7 +731,9 @@ class TestValidation(unittest.TestCase):
 
     def test_flat_strips_and_drops_empty_parts(self):
         self.assertEqual(winiso._flat(["a, b", " c ,"]), ["a", "b", "c"])
-        self.assertIsNone(winiso._flat([""]))
+        self.assertIsNone(winiso._flat(None))
+        # An explicitly empty value is a value: [] means "remove nothing", not "flag absent".
+        self.assertEqual(winiso._flat([""]), [])
 
 
 class TestInfoUnderDryRun(unittest.TestCase):
@@ -722,7 +759,7 @@ class TestInfoUnderDryRun(unittest.TestCase):
         self.assertEqual(seen, [False, False])
 
 
-class TestValidateUsername(unittest.TestCase):
+class TestValidateUsernameRules(unittest.TestCase):
     """Setup fails late when a bad account name slips into the answer file."""
 
     def test_normal_names_pass(self):

@@ -411,7 +411,7 @@ class IdentityHostsTest(unittest.TestCase):
         linuxiso._apply_identity(root, SimpleNamespace(overlay=None, hostname="mint", first_boot=None))
         self.assertEqual(hosts.read_text(), "127.0.0.1\tlocalhost\n127.0.1.10 printer.lan\n127.0.1.1\tmint\n")
 
-    def test_a_loopback_line_with_only_the_hostname_is_dropped(self):
+    def test_a_loopback_line_with_only_the_hostname_keeps_localhost(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name) / "root"
@@ -419,7 +419,7 @@ class IdentityHostsTest(unittest.TestCase):
         hosts = root / "etc/hosts"
         hosts.write_text("127.0.0.1\tmint\n::1\tlocalhost\n")
         linuxiso._apply_identity(root, SimpleNamespace(overlay=None, hostname="mint", first_boot=None))
-        self.assertEqual(hosts.read_text(), "::1\tlocalhost\n127.0.1.1\tmint\n")
+        self.assertEqual(hosts.read_text(), "127.0.0.1\tlocalhost\n::1\tlocalhost\n127.0.1.1\tmint\n")
 
     def test_hostname_localhost_keeps_the_loopback_line(self):
         tmp = tempfile.TemporaryDirectory()
@@ -433,6 +433,39 @@ class IdentityHostsTest(unittest.TestCase):
 
     def test_guess_arch_arm64(self):
         self.assertEqual(linuxiso.guess_arch(["/EFI/boot/bootaa64.efi", "/casper/vmlinuz"]), "aarch64")
+
+
+class CmdBuildValidationTest(unittest.TestCase):
+    """cmd_build rejects control characters in --label and --kernel-arg, but not spaces."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.iso = Path(tmp.name) / "in.iso"
+        self.iso.write_bytes(b"x")
+        self.out = Path(tmp.name) / "out.iso"
+
+    def args(self, **kw):
+        return SimpleNamespace(**{"iso": str(self.iso), "output": str(self.out), "label": "",
+                                  "hostname": "", "kernel_arg": None, "default_timeout": None,
+                                  "overlay": None, "first_boot": None, **kw})
+
+    def test_label_with_a_control_character_is_rejected(self):
+        with self.assertRaises(SystemExit) as ctx:
+            linuxiso.cmd_build(self.args(label="bad\x07label"))
+        self.assertIn("control character", str(ctx.exception))
+
+    def test_kernel_arg_with_del_is_rejected(self):
+        with self.assertRaises(SystemExit) as ctx:
+            linuxiso.cmd_build(self.args(kernel_arg=["quiet splash\x7f"]))
+        self.assertIn("control character", str(ctx.exception))
+
+    def test_spaces_are_allowed(self):
+        # Past the control-character check the build stops at the (patched) tool check.
+        with patch.object(linuxiso.system, "require_tools", side_effect=SystemExit("stop-here")):
+            with self.assertRaises(SystemExit) as ctx:
+                linuxiso.cmd_build(self.args(label="my iso", kernel_arg=["console=ttyS0 quiet splash"]))
+        self.assertEqual(str(ctx.exception), "stop-here")
 
 
 if __name__ == "__main__":

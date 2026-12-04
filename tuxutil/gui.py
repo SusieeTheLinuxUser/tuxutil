@@ -417,6 +417,8 @@ if HAS_PYSIDE6:
                     lw = QListWidget()
                     lw.setFixedHeight(92)
                     lw.setAccessibleName(label_txt)
+                    # Cleared list with a non-empty default means "explicitly empty", sent as flag=.
+                    lw.default_had_items = isinstance(default_val, list) and bool(default_val)
                     if isinstance(default_val, list):
                         for item in default_val:
                             lw.addItem(str(item))
@@ -493,6 +495,8 @@ if HAS_PYSIDE6:
                                 args.append(f"{flag}={val}")
                             else:
                                 args.extend([flag, val])
+                    if not widget.count() and getattr(widget, "default_had_items", False):
+                        args.append(f"{flag}=")
             return args
 
     class CatalogTab(QWidget):
@@ -896,7 +900,7 @@ if HAS_PYSIDE6:
                 # shape or non-object entry shows an empty combo, never a crash.
                 if not isinstance(entries, list):
                     entries = []
-                entries = [e for e in entries if isinstance(e, dict)]
+                entries = [e for e in entries if isinstance(e, dict) and e.get("id")]
                 kind = "windows" if self.flavor == "winiso" else "linux"
                 self.download_combo.clear()
                 for entry in entries:
@@ -1171,7 +1175,6 @@ if HAS_PYSIDE6:
                 cmd = [self.flavor, "build", positional(iso_path), "-o", out_path, *opts]
 
             def on_success():
-                self.main_win.last_built_iso = out_path
                 self.main_win.flash_iso_edit.setText(out_path)
 
             title = "Building Windows ISO" if self.flavor == "winiso" else "Building Linux ISO"
@@ -1184,7 +1187,6 @@ if HAS_PYSIDE6:
             super().__init__()
             self.active_process = None
             self.active_job_is_flash = False
-            self.last_built_iso = ""
             self.last_saved_path = ""
             self._active_queries = set()
             self._closing = False

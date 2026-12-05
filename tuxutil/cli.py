@@ -32,8 +32,14 @@ def cmd_doctor(args):
 
 def cmd_update(args):
     distro = system.detect()
-    cmds = system.UPDATE_CMDS.get(distro.family, [])
-    if cmds:
+    cmds = system.UPDATE_CMDS.get(distro.family)
+    if not cmds:
+        # NixOS is recognized, and an unknown distro too, but neither has an update command.
+        # Exiting 0 here looked like a finished update that never ran.
+        print(f"Don't know how to update packages on family '{distro.family}'.", file=sys.stderr)
+        if not shutil.which("flatpak"):
+            return 1
+    else:
         system.run(system.as_root_all(cmds))
     if shutil.which("flatpak"):
         system.run(["flatpak", "update", "-y"])

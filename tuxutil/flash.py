@@ -790,13 +790,27 @@ def partition_and_format(target, block):
     if len(parts) != 1:
         refuse(f"expected one partition, sfdisk produced {len(parts)}")
     sector = int(table.get("sectorsize") or 512)
-    offset = int(parts[0]["start"]) * sector
+    mkfs_offset, offset = vfat_offset_arg(parts[0]["start"], sector)
     length = int(parts[0]["size"]) * sector
     # -I: the kernel still lists the old partitions (--no-tell-kernel), and mkfs would
     # refuse a disk with children. We already checked this target ourselves.
-    system.run(["mkfs.vfat", "-I", "-F", "32", "-n", "TUXUTIL", f"--offset={parts[0]['start']}",
+    system.run(["mkfs.vfat", "-I", "-F", "32", "-n", "TUXUTIL", f"--offset={mkfs_offset}",
                 target, str(length // 1024)])
     return offset, length
+
+
+def vfat_offset_arg(start, sector_size):
+    """Return (mkfs.vfat --offset, byte offset).
+
+    sfdisk's start is in the disk's logical sectors. mkfs.vfat --offset is
+    always a count of 512-byte sectors, so passing a 4096-byte disk's start
+    through unchanged formats 1 MiB in and then copies files at 8 MiB.
+    """
+    sector_size = int(sector_size or 512)
+    offset = int(start) * sector_size
+    if offset % 512:
+        refuse(f"partition start is not aligned to 512 bytes ({offset})")
+    return offset // 512, offset
 
 
 def image_spec(target, offset):

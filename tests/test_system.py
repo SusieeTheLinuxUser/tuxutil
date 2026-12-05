@@ -74,6 +74,23 @@ class RootAndErrorsTest(unittest.TestCase):
         self.assertEqual(argv[0], "sh")
         self.assertIn("apt-get update && apt-get dist-upgrade -y", argv[2])
 
+    def test_nixos_update_does_not_pretend_it_ran(self):
+        # Family is recognized, but there is no native update command. Exit 0
+        # with no output used to look like a finished update.
+        distro = system.Distro("nixos", "NixOS", "nixos")
+        err = io.StringIO()
+        out = io.StringIO()
+        try:
+            with mock.patch("tuxutil.system.detect", return_value=distro), \
+                    mock.patch("tuxutil.cli.shutil.which", return_value=None), \
+                    redirect_stdout(out), redirect_stderr(err):
+                rc = cli.main(["update"])
+        finally:
+            system.DRY_RUN = False
+        self.assertEqual(rc, 1)
+        self.assertIn("nixos", err.getvalue())
+        self.assertNotIn("$ ", out.getvalue())
+
     def test_command_failure_is_one_line(self):
         def boom(args):
             raise subprocess.CalledProcessError(2, ["ufw", "allow", "22/tcp"])

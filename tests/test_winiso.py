@@ -184,6 +184,17 @@ class TestResolveEdition(unittest.TestCase):
         ed = winiso._resolve_edition(self.editions, "Education")
         self.assertEqual(ed.name, "Windows 11 Education")
 
+    def test_partial_name_does_not_take_a_longer_edition_or_a_letter_inside_windows(self):
+        # "Pro" listed after the longer name must still be Pro, not Workstations.
+        ordered = [
+            winiso.Edition(1, "Windows 11 Pro for Workstations", "x86_64", 1, "1"),
+            winiso.Edition(2, "Windows 11 Pro N", "x86_64", 1, "1"),
+            winiso.Edition(3, "Windows 11 Pro", "x86_64", 1, "1"),
+        ]
+        self.assertEqual(winiso._resolve_edition(ordered, "Pro").name, "Windows 11 Pro")
+        # "N" is a whole word. It must not match the "n" in "Windows" and return Home.
+        self.assertEqual(winiso._resolve_edition(self.editions, "N").name, "Windows 11 Pro N")
+
     def test_bad_index(self):
         with self.assertRaises(SystemExit):
             winiso._resolve_edition(self.editions, "99")
@@ -767,7 +778,7 @@ class TestValidateUsernameRules(unittest.TestCase):
             winiso._validate_username(name)
 
     def test_overlong_trailing_dot_blank_and_special_chars_fail(self):
-        for bad in ("a" * 21, "name.", " ", "a/b", "a\\b", "a:b", 'a"b', "a<b", "a@b"):
+        for bad in ("a" * 21, "name.", " ", " alice", "alice ", "a/b", "a\\b", "a:b", 'a"b', "a<b", "a@b"):
             with self.assertRaises(SystemExit, msg=repr(bad)):
                 winiso._validate_username(bad)
 

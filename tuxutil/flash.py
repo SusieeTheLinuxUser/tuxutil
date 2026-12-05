@@ -802,15 +802,16 @@ def partition_and_format(target, block):
 def vfat_offset_arg(start, sector_size):
     """Return (mkfs.vfat --offset, byte offset).
 
-    sfdisk's start is in the disk's logical sectors. mkfs.vfat --offset is
-    always a count of 512-byte sectors, so passing a 4096-byte disk's start
-    through unchanged formats 1 MiB in and then copies files at 8 MiB.
+    sfdisk's start and mkfs.vfat --offset both count the disk's logical
+    sectors. --offset is not a count of 512-byte sectors: mkfs multiplies it
+    by the sector size, so on a 4096-byte disk that conversion formats 56 MiB
+    past the partition. mtools still needs the byte offset.
     """
     sector_size = int(sector_size or 512)
-    offset = int(start) * sector_size
-    if offset % 512:
-        refuse(f"partition start is not aligned to 512 bytes ({offset})")
-    return offset // 512, offset
+    start = int(start)
+    if sector_size < 512 or sector_size % 512:
+        refuse(f"unexpected sector size {sector_size}")
+    return start, start * sector_size
 
 
 def image_spec(target, offset):

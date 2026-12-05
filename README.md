@@ -173,4 +173,4 @@ Older Fedora live ISOs, such as Fedora 34, nest the root in an ext4 `LiveOS/root
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).

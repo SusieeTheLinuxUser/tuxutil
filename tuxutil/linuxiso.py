@@ -538,6 +538,24 @@ def device_pseudo(listing):
     return "\n".join(kept) + "\n" if kept else ""
 
 
+def render_md5sum(text, updates):
+    """md5sum.txt body. A line naming the file itself is left out.
+
+    That digest covers the line it is written on, so it never matches
+    `md5sum -c`. Replacing it with a hash of the previous text fails the
+    same way once the line changes.
+    """
+    updates = {key: value for key, value in updates.items() if key != "/md5sum.txt"}
+    rendered = update_md5sum(text, updates)
+    lines = []
+    for line in rendered.splitlines():
+        fields = line.split(None, 1)
+        if len(fields) == 2 and _md5_key(fields[1]) == "/md5sum.txt":
+            continue
+        lines.append(line)
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
 def update_md5sum(text, updates):
     """Replace or add md5 lines. ``updates`` maps ISO paths ('/casper/x') to hex digests."""
     lines = []
@@ -1333,14 +1351,9 @@ def _metadata_and_boot(iso, paths, scratch, info, label, args, root, changed):
         for iso_path, host in iso_to_host.items():
             if Path(host).is_file():
                 updates[iso_path] = _hash_file(host, "md5")
-        rendered = update_md5sum(old, updates)
         md5_host = work / "md5sum.txt"
-        md5_host.write_text(rendered)
+        md5_host.write_text(render_md5sum(old, updates))
         iso_to_host["/md5sum.txt"] = md5_host
-        # The md5sum file itself is not usually listed inside itself. Re-hash if it is.
-        if "/md5sum.txt" in {_md5_key(line.split(None, 1)[1]) for line in old.splitlines() if line.strip() and len(line.split(None, 1)) == 2}:
-            updates["/md5sum.txt"] = _hash_file(md5_host, "md5")
-            md5_host.write_text(update_md5sum(old, updates))
 
     deletes = stale_signature_paths(paths, set(iso_to_host) | {primary})
     # Don't delete a file we are also mapping.

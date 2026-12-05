@@ -353,9 +353,13 @@ def _resolve_edition(editions: list, spec: str) -> Edition:
     for ed in editions:
         if spec_lower == ed.name.lower():
             return ed
-    for ed in editions:
-        if spec_lower in ed.name.lower():
-            return ed
+    # Whole words only, then the shortest name. "Pro" must not land on "Pro for
+    # Workstations" just because that image is listed first, and "N" must not
+    # match the "n" inside "Windows".
+    matches = [ed for ed in editions if re.search(
+        rf"(?<![\w]){re.escape(spec_lower)}(?![\w])", ed.name.lower())]
+    if matches:
+        return min(matches, key=lambda ed: (len(ed.name), ed.index))
     raise SystemExit(
         f"No edition matching '{spec}'. "
         f"Available: {', '.join(f'{e.index}: {e.name}' for e in editions)}"
@@ -364,9 +368,12 @@ def _resolve_edition(editions: list, spec: str) -> Edition:
 
 def _validate_username(name: str):
     """Windows rejects these in account names, and Setup fails late if they slip through."""
-    if len(name) > 20 or not name.strip() or name.endswith(".") or set(name) & set('/\\[]:;|=,+*?<>"@'):
+    # Windows rejects a name that starts or ends with a space, and Setup fails
+    # only after the ISO is built. "a b" is allowed; " alice" and "alice " are not.
+    if (len(name) > 20 or not name.strip() or name != name.strip() or name.endswith(".")
+            or set(name) & set('/\\[]:;|=,+*?<>"@')):
         raise SystemExit(f"Invalid Windows username: {name!r}. Use up to 20 characters without "
-                         '/ \\ [ ] : ; | = , + * ? < > " @')
+                         'leading or trailing spaces, or / \\ [ ] : ; | = , + * ? < > " @')
     reserved = {"administrator", "guest", "defaultaccount", "system", "wdagutilityaccount",
                 "con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
     if name.lower() in reserved:

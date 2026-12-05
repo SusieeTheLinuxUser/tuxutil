@@ -265,6 +265,13 @@ class IsoMetadataTest(unittest.TestCase):
                   "-append_partition 2 0xef --interval:local_fs:2048d-4095d::'a.iso'\n")
         self.assertEqual(linuxiso.appended_partitions(report), [(2, "0xef", 2048 * 512, 2048 * 512)])
 
+    def test_md5sum_drops_a_line_that_names_itself(self):
+        # The stored digest covered the previous text, so md5sum -c failed the
+        # moment that line was rewritten.
+        old = "aaa  ./md5sum.txt\nbbb  ./casper/filesystem.squashfs\n"
+        new = linuxiso.render_md5sum(old, {"/casper/filesystem.squashfs": "ccc", "/md5sum.txt": "ddd"})
+        self.assertEqual(new, "ccc  ./casper/filesystem.squashfs\n")
+
     def test_md5sum_updates_only_changed_lines(self):
         old = "aaa  ./casper/filesystem.squashfs\nbbb  ./boot/grub/grub.cfg\n"
         new = linuxiso.update_md5sum(old, {"/casper/filesystem.squashfs": "ccc"})

@@ -660,6 +660,13 @@ class WriteGuardTest(unittest.TestCase):
         self.assertEqual(flash.mode_from_flags(False, True), "windows")
         self.assertEqual(flash.mode_from_flags(False, False), "raw")
 
+    def test_vfat_offset_stays_in_logical_sectors_on_a_4k_disk(self):
+        # mkfs.vfat --offset uses the disk's logical sectors, same as sfdisk start.
+        # On a 4096-byte disk, start 2048 is 8 MiB. Telling mkfs 16384 would
+        # format 64 MiB in, 56 MiB past the partition, while mtools copies at 8 MiB.
+        self.assertEqual(flash.vfat_offset_arg(2048, 512), (2048, 2048 * 512))
+        self.assertEqual(flash.vfat_offset_arg(2048, 4096), (2048, 2048 * 4096))
+
     def test_windows_install_names(self):
         records = [
             {"Path": "README.TXT", "Size": "10"},

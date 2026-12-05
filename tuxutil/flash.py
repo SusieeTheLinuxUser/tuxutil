@@ -790,13 +790,28 @@ def partition_and_format(target, block):
     if len(parts) != 1:
         refuse(f"expected one partition, sfdisk produced {len(parts)}")
     sector = int(table.get("sectorsize") or 512)
-    offset = int(parts[0]["start"]) * sector
+    mkfs_offset, offset = vfat_offset_arg(parts[0]["start"], sector)
     length = int(parts[0]["size"]) * sector
     # -I: the kernel still lists the old partitions (--no-tell-kernel), and mkfs would
     # refuse a disk with children. We already checked this target ourselves.
-    system.run(["mkfs.vfat", "-I", "-F", "32", "-n", "TUXUTIL", f"--offset={parts[0]['start']}",
+    system.run(["mkfs.vfat", "-I", "-F", "32", "-n", "TUXUTIL", f"--offset={mkfs_offset}",
                 target, str(length // 1024)])
     return offset, length
+
+
+def vfat_offset_arg(start, sector_size):
+    """Return (mkfs.vfat --offset, byte offset).
+
+    sfdisk's start and mkfs.vfat --offset both count the disk's logical
+    sectors. --offset is not a count of 512-byte sectors: mkfs multiplies it
+    by the sector size, so on a 4096-byte disk that conversion formats 56 MiB
+    past the partition. mtools still needs the byte offset.
+    """
+    sector_size = int(sector_size or 512)
+    start = int(start)
+    if sector_size < 512 or sector_size % 512:
+        refuse(f"unexpected sector size {sector_size}")
+    return start, start * sector_size
 
 
 def image_spec(target, offset):

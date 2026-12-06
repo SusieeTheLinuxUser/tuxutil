@@ -25,6 +25,12 @@ class BuildArgvTest(unittest.TestCase):
         for key in ("iso", "output", "overlay", "label", "kernel_arg", "add_pkg", "default_timeout"):
             self.assertEqual(getattr(second, key), getattr(first, key), key)
 
+    def test_copy_tree_ends_options_before_paths(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(linuxiso, "run") as run:
+            linuxiso._copy_tree(Path("-ov"), Path(tmp) / "dst")
+        argv = run.call_args[0][0]
+        self.assertLess(argv.index("--"), argv.index("-ov/."))
+
 
 class DetectTest(unittest.TestCase):
     def layout(self, *paths):

@@ -410,17 +410,22 @@ fn euid() -> u32 {
 }
 
 /// Prefix cmd so it runs as root: nothing if root, pkexec on a desktop, else sudo/doas.
-pub fn as_root(cmd: Vec<String>) -> Result<Vec<String>, String> {
-    // An empty DISPLAY="" is not a desktop session (Python's `or` treats it as unset).
-    let desktop = std::env::var("DISPLAY")
+/// True when a display server is configured. An empty DISPLAY="" is not a
+/// desktop session (Python's `os.environ.get("DISPLAY") or ...` treats it as unset).
+fn desktop_session() -> bool {
+    std::env::var("DISPLAY")
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| {
             std::env::var("WAYLAND_DISPLAY")
                 .ok()
                 .filter(|s| !s.is_empty())
-        });
-    as_root_impl(cmd, euid(), desktop.is_some(), dry_run(), |b| {
+        })
+        .is_some()
+}
+
+pub fn as_root(cmd: Vec<String>) -> Result<Vec<String>, String> {
+    as_root_impl(cmd, euid(), desktop_session(), dry_run(), |b| {
         which(b).is_some()
     })
 }
@@ -902,17 +907,29 @@ mod tests {
     }
 
     #[test]
-    fn as_root_ignores_an_empty_display_variable() {
-        // Python's `os.environ.get("DISPLAY") or ...` treats DISPLAY="" as unset.
+    fn desktop_session_ignores_empty_display_variables() {
+        // UID-independent: as_root with euid 0 would return early and never pick an escalation.
         let _g = env_lock();
-        let tmp = TempDir::new("display");
-        write_stub(tmp.path(), "pkexec", "exit 0");
-        write_stub(tmp.path(), "sudo", "exit 0");
         let old_display = std::env::var_os("DISPLAY");
         let old_wayland = std::env::var_os("WAYLAND_DISPLAY");
-        std::env::set_var("DISPLAY", "");
-        std::env::remove_var("WAYLAND_DISPLAY");
-        let got = with_path(tmp.path(), || as_root(vec!["cmd".to_string()]));
+        let set = |d: Option<&str>, w: Option<&str>| {
+            match d {
+                Some(v) => std::env::set_var("DISPLAY", v),
+                None => std::env::remove_var("DISPLAY"),
+            }
+            match w {
+                Some(v) => std::env::set_var("WAYLAND_DISPLAY", v),
+                None => std::env::remove_var("WAYLAND_DISPLAY"),
+            }
+        };
+        set(Some(""), None);
+        assert!(!desktop_session());
+        set(Some(""), Some("wayland-0"));
+        assert!(desktop_session());
+        set(Some(":0"), None);
+        assert!(desktop_session());
+        set(None, None);
+        assert!(!desktop_session());
         match old_display {
             Some(v) => std::env::set_var("DISPLAY", v),
             None => std::env::remove_var("DISPLAY"),
@@ -921,7 +938,6 @@ mod tests {
             Some(v) => std::env::set_var("WAYLAND_DISPLAY", v),
             None => std::env::remove_var("WAYLAND_DISPLAY"),
         }
-        assert_eq!(got.unwrap(), vec!["sudo", "cmd"]);
     }
 
     #[test]

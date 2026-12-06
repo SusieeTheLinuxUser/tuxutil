@@ -10,7 +10,8 @@ and the venv that `install.sh` has to build today: one binary, no interpreter.
 ## 1. What the app is today (the map)
 
 Plain Python 3.10+, standard library only outside `tuxutil/gui.py` (PySide6, lazily
-imported). ~8.6k lines in the package, ~5.5k in tests. Entry: `python -m tuxutil`
+imported). 6,955 lines in the package (`tuxutil/*.py`), 6,043 in `tests/*.py`.
+Entry: `python -m tuxutil`
 (`tuxutil/__main__.py` -> `cli.main`), installed as the `tuxutil` console script
 (`pyproject.toml`).
 
@@ -18,7 +19,11 @@ imported). ~8.6k lines in the package, ~5.5k in tests. Entry: `python -m tuxutil
 
 - Global: `tuxutil --dry-run ...` prints commands instead of running them
   (handled once in `system.run`). Long jobs print `@progress <0-100> <message>`
-  lines on stdout (`system.progress`). No subprocess ever uses a shell.
+  lines on stdout (`system.progress`). `system.run`/`system.query` never use a shell —
+  argv arrays only. One deliberate exception: `as_root_all` joins several root commands
+  into a single `sh -c "a && b"` so only one password prompt happens (used by `update`,
+  `apps install/remove`, `tweaks apply/undo`; `apps` also appends `sh -c "apt-get update || true"`
+  on Debian).
 - Subcommands, each registered by its own module:
   - `doctor [--json] [--install]` — distro, missing external tools, update status; `--install` installs them via the family package manager as root.
   - `update` — family update commands as root (joined with `&&`), plus `flatpak update -y`.
@@ -99,9 +104,12 @@ pickers, and live progress bars fed by long-running jobs. Four candidates:
   `tuxutil tui` extra for headless/SSH use, reusing the same library.
 
 **Pick: egui/eframe** (glow backend by default, wgpu optional), because it keeps the
-whole app pure Rust with zero system GUI dependencies — the main packaging win of the
-port — and maps most directly onto the existing "CLI contract + progress stream"
-design. Keep the CLI as the primary interface; the egui app calls the same library
+build pure Rust with no build-time GUI dev packages — the main packaging win of the
+port (unlike PySide6, `install.sh` never has to install system Qt libraries). Runtime
+qualifier: winit/glutin still load the desktop's Wayland/X11 client libraries,
+`libxkbcommon`, and GL/EGL at runtime, so a window needs a normal desktop session —
+but no GUI packages are needed to compile or install. It also maps most directly onto
+the existing "CLI contract + progress stream" design. Keep the CLI as the primary interface; the egui app calls the same library
 in-process (jobs on worker threads, progress via channel), so there is one
 implementation of every feature.
 
@@ -118,7 +126,9 @@ implementation of every feature.
   checks, zram `/sys` parsing stays plain file reads.
 - `tempfile` — work dirs, atomic output (write `.partial`, rename).
 - `anyhow`/`thiserror` — error plumbing; CLI maps errors to exit codes like today.
-- `eframe`/`egui` (feature `gui`, default on) — the desktop GUI.
+- `eframe`/`egui` (feature `gui`, default on) — the desktop GUI; `rfd` for native file
+  pickers (ISO/device/output paths); `egui_kittest` (dev-dependency) for headless GUI
+  tests (see section 7).
 - Everything else is `std`: process spawning (`std::process::Command`, argv arrays,
   never a shell), threads + `std::sync::mpsc` for progress, os-release parsing
   (trivial key=value), file I/O for flashing (1 MiB blocks, read-back verify).
@@ -165,9 +175,16 @@ worker thread and rendering the same progress events.
 
 The safety architecture is ported as-is, not redesigned:
 
-- **Never a shell.** Every external command is an argv array via
-  `std::process::Command`. `system::run` echoes `$ ...`, honors the global `--dry-run`
-  (prints instead of executing), and captures stay off stdout so `--json` stays clean.
+- **No shell except the one documented exception.** Every external command is an argv
+  array via `std::process::Command`; `run`/`query` echo `$ ...`, honor the global
+  `--dry-run` (print instead of executing), and keep captures off stdout so `--json`
+  stays clean. The single exception is ported verbatim: `as_root_all`'s one
+  `sh -c "a && b"` wrapper under a single `pkexec`/`sudo`/`doas` escalation, because
+  running each command with its own escalation would prompt for the password once per
+  command. Its argv comes only from the repo-controlled catalogs/update tables, each
+  argument shell-quoted when joined, and `--dry-run` must print the exact same argv
+  (including the `sh -c` wrapper) the Python app prints, so existing dry-run tests and
+  the GUI contract hold.
 - **Root only when needed.** ISO building stays rootless (user namespaces via
   `unshare --map-auto --map-root-user`); package installs/tweaks use one `pkexec`/
   `sudo`/`doas` escalation (`as_root_all` equivalent); flashing re-execs
@@ -203,7 +220,9 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
    `update`, and all read-only listings: `apps list --json`, `tweaks list --json`,
    `flash list --json`, `iso list --json`, plus `--dry-run` plans for the mutating
    commands. Immediately useful (inspect the machine, preview any command) and the
-   safest possible first slice — no writes, no block devices.
+   safest possible first slice — no ISO or block-device writes. Note `doctor --install`
+   and `update` do modify installed packages, exactly as the Python app does today;
+   like everything else they honor `--dry-run`.
 3. **Phase 2 — `winiso info/options/build`** (priority 1), with the test file ported
    alongside.
 4. **Phase 3 — `linuxiso info/options/build`**, same approach; the `unshare`/`chroot`
@@ -213,12 +232,23 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
 6. **Phase 5 — mutations and downloads:** `apps install/remove`, `tweaks apply/undo`,
    `iso download` (reqwest + sha2 + resume), `selfupdate`.
 7. **Phase 6 — egui GUI** with all 7 tabs, forms generated from `options --json`,
-   jobs on worker threads with channel-driven progress bars.
-8. **Phase 7 — cutover.** `install.sh`/`run.sh` switch to shipping the Rust binary
-   (prebuilt release asset or `cargo install --locked`; the `curl|sh` model maps to
-   downloading a release binary), version source becomes `Cargo.toml` only, the
-   Python package and its tests are removed in one PR, release docs in AGENTS.md
-   updated. Done when `cargo test` is the only test suite and `ci-ok` is green.
+   jobs on worker threads with channel-driven progress bars, `rfd` for file pickers.
+   One recorded workflow change: the current GUI embeds a `QWebEngineView` to capture
+   the ISO URL from Microsoft's Windows download page (`downloadRequested` ->
+   `TUXUTIL_DOWNLOAD_URL`); egui has no web view, so the Windows 11 download becomes a
+   browser handoff — the GUI opens the download page in the system browser
+   (`xdg-open`, the same fallback the current code already uses when WebEngine is
+   missing) and the user pastes the ISO URL into a URL field, which feeds the existing
+   `iso download` path with checksum verification. Linux ISO downloads from the
+   catalog are unchanged.
+8. **Phase 7 — cutover, in this order.** (a) merge the Rust code and CI; (b) publish
+   the first release that carries a prebuilt binary asset; (c) only then merge the
+   `install.sh`/`run.sh` switch to fetching that binary (until asset (b) exists,
+   `run.sh` keeps a working fallback — build from the source tarball with
+   `cargo build --release --locked`, since `main` ships on merge but releases are
+   created after it). Version source becomes `Cargo.toml` only, the Python package
+   and its tests are removed in one PR, release docs in AGENTS.md updated. Done when
+   `cargo test` is the only test suite and `ci-ok` is green.
 
 ## 7. Tests and CI carryover
 
@@ -227,8 +257,13 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
   the same assertions the Python tests make, including exact JSON shapes and
   `--dry-run` output. Pure logic (argv building, boot-text patching, md5sums, WIM
   parsing, flash safety decisions) gets unit tests in the modules.
-- The `fake_cli.py` trick disappears: the GUI is in-process over the library, so GUI
-  behavior is tested by driving the library directly with stub tools on `PATH`.
+- GUI-level tests, two layers: (a) the egui widgets stay thin — all tab state and
+  actions (start job, ingest an `@progress` line, enable/disable buttons) live in a
+  plain non-egui state struct that is unit-tested directly; (b) `egui_kittest`
+  headless snapshot tests drive the real widgets to cover callback wiring and progress
+  rendering (a broken button handler must fail a test, not just a manual check).
+  Library-level tests with stub tools on `PATH` (the `fake_cli.py` pattern, minus the
+  fake CLI — the GUI is in-process over the library) stay on top of both.
 - Same hard constraint: tests pass with no root, no real ISOs, no network, no block
   devices — fixtures and stub executables only.
 - CI: keep the existing Python matrix until cutover; add a stable-toolchain Rust job

@@ -680,13 +680,23 @@ pub fn progress(percent: i64, message: &str) {
 
 /// Argv prefix that re-invokes this binary, e.g. under pkexec. The Rust binary
 /// is self-contained, so unlike Python's `python -I -c ...` no path is needed.
-pub fn self_cmd() -> Vec<String> {
-    let exe = std::env::current_exe().expect("current_exe");
-    match exe.to_str() {
-        Some(s) => vec![s.to_string()],
-        // A non-UTF-8 binary path cannot go into a String argv; /proc/self/exe
-        // always names the real executable in the re-invoked (root) process.
-        None => vec!["/proc/self/exe".to_string()],
+/// Argv prefix that re-invokes this binary, e.g. under pkexec/sudo. The Rust
+/// binary is self-contained, so unlike Python's `python -I -c ...` no path is needed.
+///
+/// The path must be resolved HERE, in this process: a literal "/proc/self/exe"
+/// would resolve to the escalation binary (sudo) in the root child, not to us.
+/// A binary path that is not valid UTF-8 cannot be represented in a String argv,
+/// so instead of silently corrupting it we refuse with a clear error.
+pub fn self_cmd() -> Result<Vec<String>, String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot locate the running binary: {e}"))?;
+    // Resolve any remaining symlinks now, so the root child gets the real path.
+    let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+    match resolved.to_str() {
+        Some(s) => Ok(vec![s.to_string()]),
+        None => Err(format!(
+            "cannot re-exec tuxutil: its binary path is not valid UTF-8 ({resolved:?})"
+        )),
     }
 }
 
@@ -1026,6 +1036,21 @@ mod tests {
         });
         set_dry_run(false);
         assert_eq!(out.code, 127);
+    }
+
+    #[test]
+    fn self_cmd_names_the_resolved_running_binary() {
+        // The re-exec path must be a real file we can exec again — never a
+        // /proc/self/exe-style path that an escalation binary would resolve to itself.
+        let argv = self_cmd().expect("self_cmd");
+        assert_eq!(argv.len(), 1);
+        let path = Path::new(&argv[0]);
+        assert!(path.is_absolute(), "{}", argv[0]);
+        assert!(path.is_file(), "{}", argv[0]);
+        assert!(!argv[0].contains("/proc/self"), "{}", argv[0]);
+        // canonicalized: no symlink components left
+        let canon = std::fs::canonicalize(path).unwrap();
+        assert_eq!(canon.to_str().unwrap(), argv[0]);
     }
 
     #[test]

@@ -1,0 +1,21 @@
+[package]
+name = "tuxutil"
+version = "0.2.7"
+edition = "2021"
+description = "Winutil for Linux: apps, tweaks, updates, custom Windows 11 and Linux ISOs, USB flashing."
+license = "MIT"
+
+# Rust port of the Python package (docs/rust-port-plan.md). Until cutover the
+# Python app stays the shipping app; the version here mirrors pyproject.toml.
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+
+[lib]
+name = "tuxutil"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tuxutil"
+path = "src/main.rs"

@@ -1,0 +1,5 @@
+//! TuxUtil library: the Rust port of the Python package, module by module
+//! (docs/rust-port-plan.md). The CLI contract is preserved verbatim.
+
+pub mod cli;
+pub mod system;

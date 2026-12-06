@@ -40,6 +40,12 @@ winiso options --json, linuxiso options --json:
 ```
 `options --json` describes every `build` option, so the GUI generates its forms from data and new options never need GUI changes.
 
+## Rust port
+
+- The Rust crate at the repo root (`Cargo.toml`, `src/`, `tests/*.rs`) is the port described in [docs/rust-port-plan.md](docs/rust-port-plan.md). Until the cutover PR the Python package above stays the shipping app and both live side by side; `apps.json`/`tweaks.json` are shared data files read by both.
+- CI runs both suites (`python -m unittest ...` and `cargo test` + clippy + fmt); `ci-ok` requires both jobs. Locally: `nice -n 19 env -u LD_LIBRARY_PATH CARGO_BUILD_JOBS=4 cargo test` and `cargo clippy --all-targets -- -D warnings`.
+- Rust integration tests in `tests/test_*.rs` drive the compiled binary (`env!("CARGO_BIN_EXE_tuxutil")`); pure logic gets unit tests in the modules. Same constraint: no root, no ISOs, no network, stub executables on `PATH` only. `TUXUTIL_OS_RELEASE` points `system::detect` at a fixture file (the Python tests mock `detect()` instead).
+
 ## Code style
 Smallest thing that works. No unrequested abstractions, no new dependencies, no scaffolding for later. Mark deliberate shortcuts with a `ponytail:` comment naming the limit. Non-trivial logic gets a small `unittest` in `tests/test_<module>.py`. Tests must pass in CI with no root, no ISOs and no network.
 
@@ -60,7 +66,7 @@ Agents run on the owner's daily PC, often unattended.
 - To undo a merged change: `git revert <sha>` in a new PR. Every merge to `main` gets a `v0.x.y` tag as a known-good restore point.
 
 ## Releasing
-- Bump `version` in `pyproject.toml` and `__version__` in `tuxutil/__init__.py` in a "Release vX.Y.Z" PR into `main`. The update check (`selfupdate.py`) reads `pyproject.toml` and compares it with GitHub's latest release, so a missed bump makes the app say the new version "is out" forever.
+- Bump `version` in `pyproject.toml`, `__version__` in `tuxutil/__init__.py`, and `version` in `Cargo.toml` (the Rust port's version source) in a "Release vX.Y.Z" PR into `main`; if dependencies changed, refresh `Cargo.lock` with `cargo generate-lockfile` in the same PR. The update check (`selfupdate.py`) reads `pyproject.toml` and compares it with GitHub's latest release, so a missed bump makes the app say the new version "is out" forever.
 - `run.sh` downloads the `main` branch tarball, not a tag, so whatever is on `main` ships the moment it merges.
 - After the PR merges: tag `main` (`git tag -a vX.Y.Z -m vX.Y.Z`), push the tag, then `gh release create` with short user-facing notes in the same style as the last release (the `curl … run.sh | sh` line, "New in this release", "Not tested yet"). No binary assets. Check it shows as Latest.
 - `dev` and `main` drift: some fixes land on `main` directly and some only on `dev`. The repo allows squash merges only, so their histories never match and `git log origin/main..origin/dev` always lists old commits. Compare content instead: `git diff origin/main origin/dev --stat`.

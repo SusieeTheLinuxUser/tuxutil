@@ -5,3 +5,4 @@ pub mod apps;
 pub mod cli;
 pub mod selfupdate;
 pub mod system;
+pub mod tweaks;

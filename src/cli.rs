@@ -40,6 +40,30 @@ enum Commands {
         #[command(subcommand)]
         command: AppsCommands,
     },
+    /// apply and undo system tweaks
+    Tweaks {
+        #[command(subcommand)]
+        command: TweaksCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum TweaksCommands {
+    /// list tweaks
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// apply tweaks by id
+    Apply {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// undo tweaks by id
+    Undo {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -194,6 +218,14 @@ pub fn main() -> i32 {
                 AppsCommands::List { json } => crate::apps::cmd_list(&distro, json),
                 AppsCommands::Install { ids } => crate::apps::change(&distro, &ids, "install"),
                 AppsCommands::Remove { ids } => crate::apps::change(&distro, &ids, "remove"),
+            }
+        }
+        Commands::Tweaks { command } => {
+            let distro = system::detect();
+            match command {
+                TweaksCommands::List { json } => crate::tweaks::cmd_list(&distro, json),
+                TweaksCommands::Apply { ids } => crate::tweaks::run_actions(&distro, &ids, "apply"),
+                TweaksCommands::Undo { ids } => crate::tweaks::run_actions(&distro, &ids, "undo"),
             }
         }
     };

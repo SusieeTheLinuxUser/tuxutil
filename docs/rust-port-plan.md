@@ -1,0 +1,313 @@
+# Rust port plan for TuxUtil
+
+Status: plan only. Nothing here is implemented yet. The Python app stays the shipping
+app until the phases below are done and cut over.
+
+Why: TuxUtil is the only Python app left, and the rule for this user's apps is
+"no Python; Rust first". A Rust port also removes the PySide6/system-Qt dependency
+and the venv that `install.sh` has to build today: one binary, no interpreter.
+
+## 1. What the app is today (the map)
+
+Plain Python 3.10+, standard library only outside `tuxutil/gui.py` (PySide6, lazily
+imported). 6,955 lines in the package (`tuxutil/*.py`), 6,043 in `tests/*.py`.
+Entry: `python -m tuxutil`
+(`tuxutil/__main__.py` -> `cli.main`), installed as the `tuxutil` console script
+(`pyproject.toml`).
+
+### CLI contract (the GUI and scripts depend on it)
+
+- Global: `tuxutil --dry-run ...` prints commands instead of running them
+  (handled once in `system.run`). Long jobs print `@progress <0-100> <message>`
+  lines on stdout (`system.progress`). `system.run`/`system.query` never use a shell —
+  argv arrays only. One deliberate exception: `as_root_all` joins several root commands
+  into a single `sh -c "a && b"` so only one password prompt happens (used by `update`,
+  `apps install/remove`, `tweaks apply/undo`; `apps` also appends `sh -c "apt-get update || true"`
+  on Debian).
+- Subcommands, each registered by its own module:
+  - `doctor [--json] [--install]` — distro, missing external tools, update status; `--install` installs them via the family package manager as root.
+  - `update` — family update commands as root (joined with `&&`), plus `flatpak update -y`.
+  - `apps list --json | install ID... | remove ID...`
+  - `tweaks list --json | apply ID... | undo ID...`
+  - `winiso info ISO --json | options --json | build ISO -o OUT [options]`
+  - `linuxiso info ISO --json | options --json | build ISO -o OUT [options]`
+  - `flash list --json | write ISO DEVICE --confirm DEVICE [--no-verify] [--expect-id ID]` (plus hidden `_write` root re-exec)
+  - `iso list --json | download [TARGET] [-o FILE | --dir DIR] [--sha256 HEX]`
+  - `gui` (also the default when no subcommand is given)
+- Listing commands print fixed JSON shapes (documented in AGENTS.md); `options --json`
+  describes every `build` flag so the GUI generates its forms from data.
+
+### Modules and what they do
+
+| Module | Lines | Feature |
+|---|---|---|
+| `tuxutil/system.py` | 206 | Distro detection (`/etc/os-release` ID/ID_LIKE -> family, then package-manager probing; families: arch, debian, fedora, suse, void, alpine, solus, gentoo, nixos, unknown). `INSTALL_CMD`/`REMOVE_CMD`/`UPDATE_CMDS` per family, `TOOL_PACKAGES` tool->package map. `run()` (echo, dry-run, never a shell), `query()` (read-only, never raises), `as_root()` (pkexec on desktop, else sudo/doas), `as_root_all()` (one escalation, `&&`-joined), `atomic_output()`, `progress()`, `self_cmd()` (root re-exec without cwd on sys.path). |
+| `tuxutil/cli.py` | 87 | argparse tree, `--dry-run`, `--version`, no-args -> `gui`, uniform error mapping for failed/missing commands. |
+| `tuxutil/apps.py` + `apps.json` | 259 + 1843 | 99 apps in 8 categories. Catalog entries: `{id,name,category,description,packages:{family:[...]},flatpak?}`. Installed-state via one native query (`pacman -Qq`, `dpkg-query -W`, `rpm -qa`) or `flatpak --columns`. Install/remove via the family manager as root, flatpak fallback (Ubuntu Firefox case). |
+| `tuxutil/tweaks.py` + `tweaks.json` | 180 + 1083 | 32 tweaks in 10 categories, risk low/medium. Entries: `{id,name,category,description,risk,families,apply:[[cmd]...],undo:[[cmd]...],check:[cmd]}`. `apply`/`undo` run as root via `as_root_all`; `applied` comes from the `check` command; `available` from `families`. |
+| `tuxutil/winiso.py` | 1229 | Custom Windows 11 ISO (MicroWin equivalent), rootless: `7z x` the ISO (UDF), `wimlib-imagex info/export/update` on `sources/install.{wim,esd}`, inject a generated `tuxutil-setup.ps1` + `autounattend.xml`, remove bloat apps/OneDrive/Edge, bypass TPM/SecureBoot/RAM/CPU, local account (username, password via `TUXUTIL_PASSWORD` env), locale/keyboard/timezone, driver dirs, compact-os, `--wipe-disk` danger flag, compression; write with `xorriso` (El Torito, 4 GiB file limit, split WIM at 3800 MiB). |
+| `tuxutil/linuxiso.py` | 1474 | Remaster a Linux live ISO, rootless: detect layout (squashfs/erofs/ext4, casper layers, arch), unpack with `unsquashfs`/erofs reader, edit rootfs inside `unshare --map-auto --map-root-user` + `chroot` (package add/remove per family, hostname, first-boot script, resolv.conf), repack with `mksquashfs` or `mkfs.erofs`, patch grub/syslinux boot config, md5sums, appended partitions, FAT boot image (mtools), rebuild with `xorriso -boot_image any replay` to keep hybrid MBR/GPT/El Torito. |
+| `tuxutil/flash.py` | 1072 | Write an ISO to a USB stick, safely. Whole disks only; target must be removable/USB and hold no system mount, swap, or zram writeback (via `lsblk -J`, `findmnt -J`, `swapon --show`, `/sys/block` zram scan). `--confirm` must equal DEVICE exactly; `--expect-id` ("size:model:serial") refuses a swapped stick; checks re-run immediately before writing and again in the root re-exec (`flash _write` under pkexec), so they can't be skipped. Unmount, raw write in 1 MiB blocks with sha256 read-back verify, `blockdev --rereadpt`; FAT hybrid path via `mkfs.vfat`/`mcopy` for Windows ISOs. Test mode: `TUXUTIL_FLASH_TEST_FILE` targets a regular file. |
+| `tuxutil/isodl.py` | 386 | Download supported ISOs: catalog of Linux ISOs (Arch, CachyOS, ...) with sha256 verification from official checksum pages, scraped Windows download pages, resumable downloads with lock files, `--sha256`, default target from `$TUXUTIL_DOWNLOAD_URL`. stdlib `urllib` only. |
+| `tuxutil/selfupdate.py` | 86 | Version check: GitHub `releases/latest` redirect -> tag, compared with `pyproject.toml` version. No API, nothing downloaded. |
+| `tuxutil/gui.py` | 1972 | PySide6 GUI, a thin frontend over the CLI: runs `python -m tuxutil ...` via QProcess and parses stdout/`@progress`. Tabs: Doctor, Apps, Tweaks, Updates, Windows ISO, Linux ISO, Flash USB. ISO builder forms are generated from `options --json`. |
+
+### External commands the app runs (contract stays external in Rust)
+
+Package managers: `pacman`, `apt-get`, `dpkg-query`, `dnf`, `zypper`, `xbps-install`,
+`apk`, `eopkg`, `emerge`, `rpm`; `flatpak`; `systemctl`.
+ISO tooling: `7z`, `wimlib-imagex`, `xorriso`, `unsquashfs`, `mksquashfs`, `mkfs.erofs`,
+`unshare`, `chroot`, `newuidmap`/`newgidmap`, `mcopy`/`mdir` (mtools), `sfdisk`.
+Block/device: `lsblk`, `findmnt`, `swapon`, `blockdev`, `mkfs.vfat`.
+Packaging scripts: `install.sh` (user-local venv + `.desktop` + `~/.local/bin/tuxutil`),
+`run.sh` (`curl|sh`: downloads the `main` tarball into `~/.cache/tuxutil`, runs with
+system `python3`; curl/wget/tar only).
+
+### Tests and CI
+
+- `tests/`: `unittest`, ~5.5k lines, incl. `fake_cli.py` (a fake CLI that emits the
+  JSON/`@progress` contract for GUI tests). Must pass with no root, no ISOs, no network;
+  flashing is tested against regular files via `TUXUTIL_FLASH_TEST_FILE`.
+- `.github/workflows/ci.yml`: ubuntu-latest, Python 3.10 and 3.13,
+  `python -m unittest discover -s tests -v` + `python -m tuxutil --version`;
+  required check `ci-ok` gates merges.
+
+## 2. UI options for the Rust version
+
+The GUI is a desktop app with 7 tabs, data-driven forms (from `options --json`), file
+pickers, and live progress bars fed by long-running jobs. Four candidates:
+
+- **egui (immediate mode, eframe)**
+  - Pure Rust, no system libraries: wgpu or glow backend, so `install.sh` no longer
+    needs system Qt/PySide6 libs — one static-ish binary is realistic.
+  - Immediate mode makes the current "spawn job, stream `@progress`, update widgets"
+    pattern trivial: run the job on a `std::thread`, send `(percent, msg)` over an
+    `mpsc` channel, repaint on receive. Forms built from `options --json` are just
+    generated `ui.horizontal` rows.
+  - Fast to port the existing 7-tab layout 1:1; widget set covers everything used
+    (tables, checkboxes, combo boxes, text fields, progress bars, log view).
+  - Downside: less "native" look than GTK, and wgpu builds are heavy (compile time,
+    binary size); glow is the lighter fallback.
+- **iced (retained mode, Elm architecture)**
+  - Nicer long-term architecture for a growing UI (Message/Update/View), pure Rust,
+    good async story for streaming job progress.
+  - Heavier mental model and bigger dependency tree than the app needs today; porting
+    the current tabbed forms takes more scaffolding than egui.
+  - Good upgrade path if the GUI grows beyond forms+logs.
+- **gtk4-rs**
+  - Most native on the user's KDE/GNOME Linux desktop and matches the platform.
+  - Requires system GTK4 dev libraries and links dynamically — exactly the packaging
+    pain PySide6 has today (`install.sh` must not install system packages), and the
+    GUI feature would not be pure-Rust-portable. Rejected for that reason.
+- **ratatui TUI** — rejected as the primary UI: the app is a desktop GUI today
+  (file dialogs, rich tables), and a TUI would be a downgrade. Could be a later
+  `tuxutil tui` extra for headless/SSH use, reusing the same library.
+
+**Pick: egui/eframe** (glow backend by default, wgpu optional), because it keeps the
+build pure Rust with no build-time GUI dev packages — the main packaging win of the
+port (unlike PySide6, `install.sh` never has to install system Qt libraries). Runtime
+qualifier: winit/glutin still load the desktop's Wayland/X11 client libraries,
+`libxkbcommon`, and GL/EGL at runtime, so a window needs a normal desktop session —
+but no GUI packages are needed to compile or install. It also maps most directly onto
+the existing "CLI contract + progress stream" design. Keep the CLI as the primary interface; the egui app calls the same library
+in-process (jobs on worker threads, progress via channel), so there is one
+implementation of every feature.
+
+## 3. Crate list (keep it lean)
+
+- `clap` (derive) — CLI tree, same subcommands/flags/defaults as argparse.
+- `serde` + `serde_json` — catalogs (`apps.json`, `tweaks.json` stay the single source
+  of truth, embedded with `include_str!` until cutover) and all `--json` output.
+- `regex` — isodl page/checksum patterns, winiso WIM info parsing, boot-text patching.
+- `sha2` — ISO download checksums, flash write/verify hashing.
+- `reqwest` (blocking, rustls) — isodl downloads + selfupdate version check, no
+  system OpenSSL.
+- `libc` (or `nix` for just the fcntl/ioctl bits) — `O_EXCL` device open, block-device
+  checks, zram `/sys` parsing stays plain file reads.
+- `tempfile` — work dirs, atomic output (write `.partial`, rename).
+- `anyhow`/`thiserror` — error plumbing; CLI maps errors to exit codes like today.
+- `eframe`/`egui` (feature `gui`, default on) — the desktop GUI; `rfd` for native file
+  pickers (ISO/device/output paths); `egui_kittest` (dev-dependency) for headless GUI
+  tests (see section 7).
+- Everything else is `std`: process spawning (`std::process::Command`, argv arrays,
+  never a shell), threads + `std::sync::mpsc` for progress, os-release parsing
+  (trivial key=value), file I/O for flashing (1 MiB blocks, read-back verify).
+
+No Rust-native ISO/WIM/squashfs libraries: `7z`, `wimlib-imagex`, `xorriso`,
+`unsquashfs`, `mksquashfs`, `mkfs.erofs`, `unshare`, `chroot`, `lsblk`, `findmnt`,
+`swapon`, `blockdev`, `mkfs.vfat`, `mcopy`, the package managers — all stay external
+exactly as today, with the same `doctor --install` tool->package mapping. Reimplementing
+any of them in Rust would be a huge risk for zero user benefit.
+
+## 4. Module layout
+
+One crate, library + binary, mirroring the Python package 1:1 so parallel work stays
+conflict-free (same rule as today: one module per feature):
+
+```
+Cargo.toml               # version lives here after cutover (replaces pyproject + __init__)
+src/
+  main.rs                # -> cli::main()
+  lib.rs
+  system.rs              # distro detect, run() with dry-run, query() always runs, as_root(), progress()
+  cli.rs                 # clap tree: doctor, update, apps, tweaks, winiso, linuxiso, flash, iso, gui
+  apps.rs   (+ apps.json via include_str!)
+  tweaks.rs (+ tweaks.json)
+  winiso.rs  linuxiso.rs  flash.rs  isodl.rs  selfupdate.rs
+  gui/
+    mod.rs               # eframe app, 7 tabs (Doctor, Apps, Tweaks, Updates, Windows ISO, Linux ISO, Flash USB)
+    catalog_tab.rs       # shared apps/tweaks tab
+    iso_builder_tab.rs   # shared winiso/linuxiso tab, forms generated from options --json
+    flash_tab.rs  doctor_tab.rs  updates_tab.rs
+tests/                   # integration tests driving the compiled binary (CARGO_BIN_EXE_tuxutil)
+  test_system.rs  test_apps.rs  test_tweaks.rs  test_winiso.rs  test_linuxiso.rs
+  test_flash.rs  test_isodl.rs  test_selfupdate.rs  test_cli.rs
+install.sh  run.sh       # reworked at cutover (see phase 7)
+```
+
+The CLI contract is preserved verbatim — same subcommands, flags, `--dry-run`
+semantics, `@progress <n> <msg>` stdout lines, and JSON shapes — because scripts, the
+GUI contract, and the test suite all key off it. In Rust the GUI no longer shells out
+to the CLI; both call the same `lib` functions, with the GUI wrapping long jobs on a
+worker thread and rendering the same progress events.
+
+## 5. Keeping dangerous operations safe and testable
+
+The safety architecture is ported as-is, not redesigned:
+
+- **No shell except the one documented exception.** Every external command is an argv
+  array via `std::process::Command`. `run` echoes `$ ...` and honors the global
+  `--dry-run` (prints instead of executing); `query` (read-only probes like `lsblk`)
+  **always executes**, even under `--dry-run` — exactly like Python's `system.query`
+  ("never dry-runs"), so e.g. `--dry-run flash list --json` still lists real disks.
+  Note on test coverage: the existing `test_dry_run_list_still_reads_disks` mocks
+  `system.query`, so it only pins that `flash.capture` forwards query output under
+  dry-run; it would not catch a `query` that started honoring dry-run. The Rust port
+  must therefore add a unit test that calls the real `query` with dry-run enabled
+  (against a stub tool on `PATH`) and asserts it still executes and returns output.
+  Captures stay off stdout so `--json` stays clean. The single shell exception is
+  ported verbatim: `as_root_all`'s one
+  `sh -c "a && b"` wrapper under a single `pkexec`/`sudo`/`doas` escalation, because
+  running each command with its own escalation would prompt for the password once per
+  command. Its argv comes only from the repo-controlled catalogs/update tables, each
+  argument shell-quoted when joined, and `--dry-run` must print the exact same argv
+  (including the `sh -c` wrapper) the Python app prints, so existing dry-run tests and
+  the GUI contract hold.
+- **Root only when needed.** ISO building stays rootless (user namespaces via
+  `unshare --map-auto --map-root-user`); package installs/tweaks use one `pkexec`/
+  `sudo`/`doas` escalation (`as_root_all` equivalent); flashing re-execs
+  `tuxutil flash _write` under `pkexec` — and the child *repeats every safety check*,
+  so calling the writer directly skips nothing.
+- **Flashing.** Whole disks only; must be removable/USB; refuse if the disk holds a
+  system mount, swap, or zram writeback (lsblk/findmnt/swapon + `/sys/block` scan);
+  `--confirm` must equal the device path exactly; `--expect-id` ("size:model:serial")
+  refuses a stick swapped onto the same path; checks run again immediately before the
+  write; target opened `O_RDWR|O_EXCL` where applicable; unmount first; raw write in
+  1 MiB blocks; sha256 read-back verify unless `--no-verify`; `blockdev --rereadpt`
+  after. In Rust the write/verify is native `std::fs` I/O with `sha2` — no `dd`.
+- **Testability.** The same tricks carry over: `--dry-run` makes every dangerous
+  command assertable as printed text; flash tests run against regular files via the
+  `TUXUTIL_FLASH_TEST_FILE` equivalent; all external tools are faked with stub
+  executables on `PATH` (the `fake_cli.py` pattern); tests never need root, ISOs, or
+  network. `winiso`/`linuxiso` build logic is split into pure "build the argv/plan"
+  functions (unit-tested: xorriso command lines, boot-text patches, md5sum updates,
+  WIM update lines) and thin "execute" wrappers — same split the Python code already
+  has, which is what makes its 800-line test files work.
+
+## 6. Phased migration
+
+Each phase is its own PR into `dev`, CI green (Python tests + `cargo test` both run
+until cutover). Parity order follows the project's stated priorities: custom Windows
+ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
+
+1. **Phase 0 — skeleton.** `Cargo.toml`, `system.rs` (distro detect, `run`/`query`/
+   dry-run/progress), `cli.rs` with `--version`/`--dry-run`. CI gains a Rust job
+   (`cargo test`, `clippy`, `fmt --check`) next to the Python job; `ci-ok` requires
+   both. Python app untouched.
+2. **Phase 1 — smallest useful Rust binary.** `doctor [--json] [--install]`,
+   `update`, and all read-only listings: `apps list --json`, `tweaks list --json`,
+   `flash list --json`, `iso list --json`, plus `--dry-run` plans for the mutating
+   commands. Immediately useful (inspect the machine, preview any command) and the
+   safest possible first slice — no ISO or block-device writes. Note `doctor --install`
+   and `update` do modify installed packages, exactly as the Python app does today;
+   like everything else they honor `--dry-run`.
+3. **Phase 2 — `winiso info/options/build`** (priority 1), with the test file ported
+   alongside.
+4. **Phase 3 — `linuxiso info/options/build`**, same approach; the `unshare`/`chroot`
+   rootfs editing is ported carefully with its tests.
+5. **Phase 4 — `flash list/write`** (most safety-critical): port `tests/test_flash.py`
+   first, then the writer; test-mode env var keeps tests on regular files.
+6. **Phase 5 — mutations and downloads:** `apps install/remove`, `tweaks apply/undo`,
+   `iso download` (reqwest + sha2 + resume), `selfupdate`.
+7. **Phase 6 — egui GUI** with all 7 tabs, forms generated from `options --json`,
+   jobs on worker threads with channel-driven progress bars, `rfd` for file pickers.
+   One recorded workflow change: the current GUI embeds a `QWebEngineView` to capture
+   the ISO URL from Microsoft's Windows download page (`downloadRequested` ->
+   `TUXUTIL_DOWNLOAD_URL`); egui has no web view, so the Windows 11 download becomes a
+   browser handoff — the GUI opens the download page in the system browser
+   (`xdg-open`, the same fallback the current code already uses when WebEngine is
+   missing) and the user pastes the ISO URL into a URL field. A pasted URL has no
+   catalog entry, so it carries no checksum of its own: the GUI adds a SHA-256 field
+   next to the URL and keeps the download button disabled until a valid 64-hex
+   checksum is entered, passing it as `--sha256` so the download is verified like
+   every catalog one (verify by default). The CLI still allows a bare
+   `iso download URL` without `--sha256`, which is unverified — the GUI does not
+   offer that path. Linux ISO downloads from the catalog are unchanged.
+8. **Phase 7 — cutover, in this order.** (a) merge the Rust code and CI, and in the
+   same PR update the release procedure in AGENTS.md (which currently says "No binary
+   assets") to describe publishing a prebuilt binary asset with `gh release create` —
+   this must land *before* step (b), or the first binary release has no documented
+   way to attach its asset; (b) publish the first release that carries the prebuilt
+   binary asset; (c) only then merge the `install.sh`/`run.sh` switch to fetching
+   that binary (until asset (b) exists, `run.sh` keeps a working fallback — build
+   from the source tarball with `cargo build --release --locked`, since `main`
+   ships on merge but releases are created after it). Version source becomes
+   `Cargo.toml` only, the Python package and its tests are removed in one PR. Done
+   when `cargo test` is the only test suite and `ci-ok` is green.
+
+## 7. Tests and CI carryover
+
+- `tests/test_*.py` port to `tests/test_*.rs` integration tests that run the compiled
+  binary (`env!("CARGO_BIN_EXE_tuxutil")`) and assert on stdout/stderr/exit codes —
+  the same assertions the Python tests make, including exact JSON shapes and
+  `--dry-run` output. Pure logic (argv building, boot-text patching, md5sums, WIM
+  parsing, flash safety decisions) gets unit tests in the modules.
+- GUI-level tests, two layers: (a) the egui widgets stay thin — all tab state and
+  actions (start job, ingest an `@progress` line, enable/disable buttons) live in a
+  plain non-egui state struct that is unit-tested directly; (b) `egui_kittest`
+  headless snapshot tests drive the real widgets to cover callback wiring and progress
+  rendering (a broken button handler must fail a test, not just a manual check).
+  Library-level tests with stub tools on `PATH` (the `fake_cli.py` pattern, minus the
+  fake CLI — the GUI is in-process over the library) stay on top of both.
+- Same hard constraint: tests pass with no root, no real ISOs, no network, no block
+  devices — fixtures and stub executables only.
+- CI: keep the existing Python matrix until cutover; add a stable-toolchain Rust job
+  running `cargo test` (plus `clippy -- -D warnings` and `fmt --check`); `ci-ok`
+  requires both jobs. Nothing here touches the owner's local toolchain — CI runners
+  only.
+
+## 8. Risks
+
+- **Flash safety regression** — the highest-stakes risk. Mitigated by porting
+  `test_flash.py` first, keeping the re-exec-and-recheck architecture, `O_EXCL` open,
+  verify-by-default, and never testing against real `/dev/*`.
+- **Dual maintenance** — Python and Rust live side by side for many PRs. Mitigated by
+  keeping `apps.json`/`tweaks.json` as shared data files (no drift) and by cutting over
+  in one final PR instead of deleting Python early.
+- **GUI rewrite cost** — `gui.py` is 1972 lines. egui keeps it straightforward, but
+  expect phase 6 to be the biggest single PR; split it by tab if it exceeds review
+  size.
+- **egui binary size/compile time** — wgpu is heavy; default to the glow backend and
+  make `gui` a default-on cargo feature so headless builds can drop it.
+- **External tool contract unchanged** — `7z`/`wimlib`/`xorriso`/etc. must still be
+  installed; `doctor --install` keeps covering that, and the tool->package map ports
+  verbatim.
+- **Subtle linuxiso logic** — uid-mapping in `unshare --map-auto`, SELinux contexts,
+  appended-partition patching, casper layers. Port function-by-function with its
+  existing unit tests; don't "simplify".
+- **Install/run model change** — `run.sh` currently downloads a source tarball and
+  needs `python3`; after cutover it must fetch a prebuilt binary (release assets) or
+  build with cargo. Release flow in AGENTS.md (version bump in `pyproject.toml` +
+  `__init__.py`, tagging, `gh release create`) is updated to `Cargo.toml` + binary
+  assets in the cutover PR.
+- **Scope** — Linux-only, same as today; no Windows/macOS targets for the Rust port.

@@ -183,25 +183,22 @@ def cmd_build(args):
 
 
 def _build_argv(args):
-    cmd = ["linuxiso", "build", args.iso, "-o", args.output]
+    # --flag=value form: a value starting with "-" (say -out.iso) still parses in the inner run.
+    cmd = ["linuxiso", "build", args.iso, f"--output={args.output}"]
     for pkg in args.add_pkg or []:
-        cmd += ["--add-pkg", pkg]
+        cmd.append(f"--add-pkg={pkg}")
     for pkg in args.remove_pkg or []:
-        cmd += ["--remove-pkg", pkg]
-    if args.overlay:
-        cmd += ["--overlay", args.overlay]
-    if args.first_boot:
-        cmd += ["--first-boot", args.first_boot]
-    if args.hostname:
-        cmd += ["--hostname", args.hostname]
-    if args.label:
-        cmd += ["--label", args.label]
+        cmd.append(f"--remove-pkg={pkg}")
+    for flag, value in (("--overlay", args.overlay), ("--first-boot", args.first_boot),
+                        ("--hostname", args.hostname), ("--label", args.label)):
+        if value:
+            cmd.append(f"{flag}={value}")
     for arg in args.kernel_arg or []:
-        cmd += ["--kernel-arg", arg]
+        cmd.append(f"--kernel-arg={arg}")
     if args.default_timeout is not None:
-        cmd += ["--default-timeout", str(args.default_timeout)]
+        cmd.append(f"--default-timeout={args.default_timeout}")
     if args.compression:
-        cmd += ["--compression", args.compression]
+        cmd.append(f"--compression={args.compression}")
     return cmd
 
 
@@ -1428,7 +1425,7 @@ def _copy_tree(src, dst):
     dst.mkdir(parents=True, exist_ok=True)
     # --remove-destination replaces a file symlink instead of writing through it. cp refuses to
     # copy a folder over a folder symlink. ponytail: so overlay bin/ fails on usr-merged images.
-    run(["cp", "-a", "--remove-destination", str(src) + "/.", str(dst) + "/"])
+    run(["cp", "-a", "--remove-destination", "--", str(src) + "/.", str(dst) + "/"])
 
 
 class _Mounts:

@@ -11,7 +11,7 @@ CATALOG = Path(__file__).with_name("tweaks.json")
 
 def load():
     try:
-        catalog = CATALOG.read_text()
+        catalog = CATALOG.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise SystemExit(f"Could not read the tweak catalog {CATALOG}: {e}") from None
     try:

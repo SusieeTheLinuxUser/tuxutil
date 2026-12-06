@@ -49,10 +49,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(DATA[start:start + 50])
             return
-        if self.path == "/weird-length":
+        if self.path in ("/weird-length", "/huge-length"):
             # A body the client cannot length-check, behind a header int() would choke on.
             self.send_response(200)
-            self.send_header("Content-Length", "²")
+            self.send_header("Content-Length", "²" if self.path == "/weird-length" else " " + "9" * 5000 + " ")
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(DATA)
@@ -467,6 +467,12 @@ class IsoDownloadTests(unittest.TestCase):
             self.assertEqual(self.run_download(self.base + "/weird-length", Path(tmp),
                                                sha256=hashlib.sha256(DATA).hexdigest()), 0)
             self.assertEqual((Path(tmp) / "weird-length").read_bytes(), DATA)
+
+    def test_huge_content_length_counts_as_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_download(self.base + "/huge-length", Path(tmp),
+                                               sha256=hashlib.sha256(DATA).hexdigest()), 0)
+            self.assertEqual((Path(tmp) / "huge-length").read_bytes(), DATA)
 
     def test_no_target_at_all_is_a_clear_error(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ"):

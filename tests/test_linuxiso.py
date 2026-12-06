@@ -12,6 +12,26 @@ from tuxutil import linuxiso
 from tuxutil.cli import main
 
 
+class BuildArgvTest(unittest.TestCase):
+    def test_dash_values_survive_the_inner_parse(self):
+        import argparse
+        def parse(argv):
+            parser = argparse.ArgumentParser()
+            linuxiso.register(parser.add_subparsers())
+            return parser.parse_args(argv)
+        first = parse(["linuxiso", "build", "./-in.iso", "--output=-out.iso", "--overlay=-ov",
+                       "--label=-L", "--kernel-arg=-quiet", "--add-pkg=-p", "--default-timeout=5"])
+        second = parse(linuxiso._build_argv(first))
+        for key in ("iso", "output", "overlay", "label", "kernel_arg", "add_pkg", "default_timeout"):
+            self.assertEqual(getattr(second, key), getattr(first, key), key)
+
+    def test_copy_tree_ends_options_before_paths(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(linuxiso, "run") as run:
+            linuxiso._copy_tree(Path("-ov"), Path(tmp) / "dst")
+        argv = run.call_args[0][0]
+        self.assertLess(argv.index("--"), argv.index("-ov/."))
+
+
 class DetectTest(unittest.TestCase):
     def layout(self, *paths):
         return linuxiso.detect_layout(list(paths))

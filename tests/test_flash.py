@@ -295,6 +295,17 @@ class ZramBackingTest(unittest.TestCase):
         self.assertIn("zram writeback", by_disk["/dev/sdb"]["reason"])
         self.assertTrue(by_disk["/dev/sdc"]["safe"], by_disk["/dev/sdc"])
 
+    def test_loop_backing_blocks_every_disk(self):
+        # A loop store's file may live on a stick mounted under /mnt, which is
+        # only a data mount, so an unplaceable loop store must block every disk.
+        rows = flash.list_disks(*snap(
+            [disk("sdb", "/dev/sdb", 16_000_000_000, "usb", True, model="Ultra"),
+             {"name": "loop0", "path": "/dev/loop0", "type": "loop", "size": 10}],
+            zram=("/dev/loop0",),
+        ))
+        self.assertFalse(rows[0]["safe"], rows)
+        self.assertIn("zram writeback", rows[0]["reason"])
+
     def test_without_zram_backing_nothing_is_blocked(self):
         rows = flash.list_disks(*snap(
             [disk("sdb", "/dev/sdb", 16_000_000_000, "usb", True, model="Ultra", children=[

@@ -13,11 +13,11 @@ python -m tuxutil --version
 
 To install it from your checkout, see the README: `sh install.sh --from-local .`
 
-CI runs both commands above on Python 3.10 and 3.13 for every push and pull request. The required check for merging is `ci-ok`, which passes only if the test job succeeded. Tests must pass with no root, no ISOs, and no network.
+CI runs both commands above on Python 3.10 and 3.13 for every pull request and every push to `dev` or `main`. A push to another branch runs CI only once it has an open PR. The required check for merging is `ci-ok`, which passes only if the test job succeeded. Tests must pass with no root, no ISOs, and no network.
 
 ## Branches
 
-`dev` is the default branch. Branch from `dev` (use `feat/<name>` or `fix/<name>`) and open your PR into `dev`. `main` is prod: releases are a PR from `dev` into `main`. Don't open other PRs into `main`.
+`dev` is the default branch. Branch from `dev` (use `feat/<name>` or `fix/<name>`) and open your PR into `dev`. `main` is prod. `dev` and `main` share no history, so a release cherry-picks the dev-only commits into `main` and syncs the bump back to `dev` (see "Releasing" in [AGENTS.md](AGENTS.md)). Don't open other PRs into `main`.
 
 ## Commits
 

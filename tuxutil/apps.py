@@ -17,7 +17,7 @@ NATIVE_QUERY = {
 
 def load():
     try:
-        catalog = CATALOG.read_text()
+        catalog = CATALOG.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise SystemExit(f"Could not read the app catalog {CATALOG}: {e}") from None
     try:

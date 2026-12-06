@@ -1078,6 +1078,8 @@ if HAS_PYSIDE6:
 
         def on_retry(self):
             # The banner also reports options failures, which on_refresh_info alone cannot recover.
+            # Hide the old error first: with no ISO path on_refresh_info returns before hiding it.
+            self.banner.setVisible(False)
             if self.dynamic_form is None or self._options_failed:
                 self.load_options()
             self.on_refresh_info()

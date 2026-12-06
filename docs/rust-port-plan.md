@@ -178,8 +178,13 @@ The safety architecture is ported as-is, not redesigned:
 - **No shell except the one documented exception.** Every external command is an argv
   array via `std::process::Command`. `run` echoes `$ ...` and honors the global
   `--dry-run` (prints instead of executing); `query` (read-only probes like `lsblk`)
-  **always executes**, even under `--dry-run` — exactly like Python's `system.query`,
-  so e.g. `--dry-run flash list --json` still lists real disks (a test pins this).
+  **always executes**, even under `--dry-run` — exactly like Python's `system.query`
+  ("never dry-runs"), so e.g. `--dry-run flash list --json` still lists real disks.
+  Note on test coverage: the existing `test_dry_run_list_still_reads_disks` mocks
+  `system.query`, so it only pins that `flash.capture` forwards query output under
+  dry-run; it would not catch a `query` that started honoring dry-run. The Rust port
+  must therefore add a unit test that calls the real `query` with dry-run enabled
+  (against a stub tool on `PATH`) and asserts it still executes and returns output.
   Captures stay off stdout so `--json` stays clean. The single shell exception is
   ported verbatim: `as_root_all`'s one
   `sh -c "a && b"` wrapper under a single `pkexec`/`sudo`/`doas` escalation, because

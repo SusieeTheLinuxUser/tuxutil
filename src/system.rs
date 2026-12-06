@@ -547,9 +547,28 @@ pub fn run(cmd: &[String], check: bool, capture: bool) -> Result<Output, RunErro
         command.stdout(Stdio::piped());
     }
     // capture=false inherits every stream, so the child's progress reaches the terminal.
-    let (code, stdout, stderr) = if capture {
-        match command.output() {
-            Ok(o) => (o.status.code().unwrap_or(1), Some(o.stdout), Some(o.stderr)),
+    let (code, stdout, stderr): (i32, Option<Vec<u8>>, Option<Vec<u8>>) = if capture {
+        // Like Python's stdout=PIPE: only stdout is captured. stdin and stderr
+        // inherit (Command::output() would pipe stderr and null stdin instead).
+        use std::io::Read;
+        let spawn = command.spawn();
+        match spawn {
+            Ok(mut child) => {
+                let mut buf = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut buf);
+                }
+                let status = child.wait();
+                match status {
+                    Ok(s) => (s.code().unwrap_or(1), Some(buf), None),
+                    Err(_) => {
+                        return Err(RunError::Failed {
+                            code: 1,
+                            cmd: cmd.to_vec(),
+                        })
+                    }
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(RunError::NotFound(cmd[0].clone()));
             }
@@ -1036,6 +1055,21 @@ mod tests {
         });
         set_dry_run(false);
         assert_eq!(out.code, 127);
+    }
+
+    #[test]
+    fn run_capture_pipes_only_stdout() {
+        // capture=true must return the child's stdout while stdin/stderr stay
+        // inherited (Python's stdout=PIPE); stderr must not land in Output.stderr.
+        let _g = env_lock();
+        let tmp = TempDir::new("capture");
+        write_stub(tmp.path(), "stub-cap", "echo out; echo err >&2");
+        let out = with_path(tmp.path(), || {
+            run(&["stub-cap".to_string()], true, true).unwrap()
+        });
+        assert_eq!(out.code, 0);
+        assert_eq!(out.stdout.trim(), "out");
+        assert_eq!(out.stderr, "", "stderr must be inherited, not captured");
     }
 
     #[test]

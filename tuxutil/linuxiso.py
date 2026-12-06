@@ -1425,7 +1425,7 @@ def _copy_tree(src, dst):
     dst.mkdir(parents=True, exist_ok=True)
     # --remove-destination replaces a file symlink instead of writing through it. cp refuses to
     # copy a folder over a folder symlink. ponytail: so overlay bin/ fails on usr-merged images.
-    run(["cp", "-a", "--remove-destination", str(src) + "/.", str(dst) + "/"])
+    run(["cp", "-a", "--remove-destination", "--", str(src) + "/.", str(dst) + "/"])
 
 
 class _Mounts:

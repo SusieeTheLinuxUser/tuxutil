@@ -149,7 +149,7 @@ Cargo.toml               # version lives here after cutover (replaces pyproject 
 src/
   main.rs                # -> cli::main()
   lib.rs
-  system.rs              # distro detect, run()/query() with dry-run, as_root(), progress()
+  system.rs              # distro detect, run() with dry-run, query() always runs, as_root(), progress()
   cli.rs                 # clap tree: doctor, update, apps, tweaks, winiso, linuxiso, flash, iso, gui
   apps.rs   (+ apps.json via include_str!)
   tweaks.rs (+ tweaks.json)
@@ -176,9 +176,12 @@ worker thread and rendering the same progress events.
 The safety architecture is ported as-is, not redesigned:
 
 - **No shell except the one documented exception.** Every external command is an argv
-  array via `std::process::Command`; `run`/`query` echo `$ ...`, honor the global
-  `--dry-run` (print instead of executing), and keep captures off stdout so `--json`
-  stays clean. The single exception is ported verbatim: `as_root_all`'s one
+  array via `std::process::Command`. `run` echoes `$ ...` and honors the global
+  `--dry-run` (prints instead of executing); `query` (read-only probes like `lsblk`)
+  **always executes**, even under `--dry-run` — exactly like Python's `system.query`,
+  so e.g. `--dry-run flash list --json` still lists real disks (a test pins this).
+  Captures stay off stdout so `--json` stays clean. The single shell exception is
+  ported verbatim: `as_root_all`'s one
   `sh -c "a && b"` wrapper under a single `pkexec`/`sudo`/`doas` escalation, because
   running each command with its own escalation would prompt for the password once per
   command. Its argv comes only from the repo-controlled catalogs/update tables, each
@@ -238,17 +241,24 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
    `TUXUTIL_DOWNLOAD_URL`); egui has no web view, so the Windows 11 download becomes a
    browser handoff — the GUI opens the download page in the system browser
    (`xdg-open`, the same fallback the current code already uses when WebEngine is
-   missing) and the user pastes the ISO URL into a URL field, which feeds the existing
-   `iso download` path with checksum verification. Linux ISO downloads from the
-   catalog are unchanged.
-8. **Phase 7 — cutover, in this order.** (a) merge the Rust code and CI; (b) publish
-   the first release that carries a prebuilt binary asset; (c) only then merge the
-   `install.sh`/`run.sh` switch to fetching that binary (until asset (b) exists,
-   `run.sh` keeps a working fallback — build from the source tarball with
-   `cargo build --release --locked`, since `main` ships on merge but releases are
-   created after it). Version source becomes `Cargo.toml` only, the Python package
-   and its tests are removed in one PR, release docs in AGENTS.md updated. Done when
-   `cargo test` is the only test suite and `ci-ok` is green.
+   missing) and the user pastes the ISO URL into a URL field. A pasted URL has no
+   catalog entry, so it carries no checksum of its own: the GUI adds a SHA-256 field
+   next to the URL and keeps the download button disabled until a valid 64-hex
+   checksum is entered, passing it as `--sha256` so the download is verified like
+   every catalog one (verify by default). The CLI still allows a bare
+   `iso download URL` without `--sha256`, which is unverified — the GUI does not
+   offer that path. Linux ISO downloads from the catalog are unchanged.
+8. **Phase 7 — cutover, in this order.** (a) merge the Rust code and CI, and in the
+   same PR update the release procedure in AGENTS.md (which currently says "No binary
+   assets") to describe publishing a prebuilt binary asset with `gh release create` —
+   this must land *before* step (b), or the first binary release has no documented
+   way to attach its asset; (b) publish the first release that carries the prebuilt
+   binary asset; (c) only then merge the `install.sh`/`run.sh` switch to fetching
+   that binary (until asset (b) exists, `run.sh` keeps a working fallback — build
+   from the source tarball with `cargo build --release --locked`, since `main`
+   ships on merge but releases are created after it). Version source becomes
+   `Cargo.toml` only, the Python package and its tests are removed in one PR. Done
+   when `cargo test` is the only test suite and `ci-ok` is green.
 
 ## 7. Tests and CI carryover
 

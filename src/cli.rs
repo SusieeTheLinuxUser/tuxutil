@@ -120,7 +120,10 @@ fn cmd_update(distro: &system::Distro) -> Result<i32, CliErr> {
         }
         None => {
             // NixOS is recognized, and an unknown distro too, but neither has an update
-            // command. Exiting 0 here looked like a finished update that never ran.
+            // command. Exit contract (identical to Python's cmd_update): 1 when nothing
+            // ran at all (no family command and no flatpak); when flatpak exists it is
+            // still updated and the exit stays 0, so a bare 0 never means "system
+            // packages updated" on an unsupported family — the stderr line says so.
             eprintln!(
                 "Don't know how to update packages on family '{}'.",
                 distro.family

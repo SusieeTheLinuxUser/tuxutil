@@ -353,9 +353,13 @@ def _resolve_edition(editions: list, spec: str) -> Edition:
     for ed in editions:
         if spec_lower == ed.name.lower():
             return ed
-    for ed in editions:
-        if spec_lower in ed.name.lower():
-            return ed
+    # Whole words only, then the shortest name. "Pro" must not land on "Pro for
+    # Workstations" just because that image is listed first, and "N" must not
+    # match the "n" inside "Windows".
+    matches = [ed for ed in editions if re.search(
+        rf"(?<![\w]){re.escape(spec_lower)}(?![\w])", ed.name.lower())]
+    if matches:
+        return min(matches, key=lambda ed: (len(ed.name), ed.index))
     raise SystemExit(
         f"No edition matching '{spec}'. "
         f"Available: {', '.join(f'{e.index}: {e.name}' for e in editions)}"
@@ -364,10 +368,15 @@ def _resolve_edition(editions: list, spec: str) -> Edition:
 
 def _validate_username(name: str):
     """Windows rejects these in account names, and Setup fails late if they slip through."""
-    if len(name) > 20 or not name.strip() or name.endswith(".") or set(name) & set('/\\[]:;|=,+*?<>"@'):
+    # Windows rejects a name that starts or ends with a space, and Setup fails
+    # only after the ISO is built. "a b" is allowed; " alice" and "alice " are not.
+    if (len(name) > 20 or not name.strip() or name != name.strip() or name.endswith(".")
+            or set(name) & set('/\\[]:;|=,+*?<>"@')):
         raise SystemExit(f"Invalid Windows username: {name!r}. Use up to 20 characters without "
-                         '/ \\ [ ] : ; | = , + * ? < > " @')
-    if name.lower() in ("administrator", "guest", "defaultaccount", "system", "wdagutilityaccount"):
+                         'leading or trailing spaces, or / \\ [ ] : ; | = , + * ? < > " @')
+    reserved = {"administrator", "guest", "defaultaccount", "system", "wdagutilityaccount",
+                "con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+    if name.lower() in reserved:
         raise SystemExit(f"{name!r} is reserved by Windows. Pick another username.")
 
 
@@ -1057,9 +1066,14 @@ def _do_build(iso_path, output_path, opts, work_dir, extract_dir):
 
 
 def _flat(values):
-    """Flatten repeated flags, each of which may itself be comma-separated."""
-    parts = [part.strip() for value in values or [] for part in str(value).split(",")]
-    return [part for part in parts if part] or None
+    """Flatten repeated flags, each of which may itself be comma-separated.
+
+    None means the flag was not given; an explicitly empty value stays an empty list.
+    """
+    if values is None:
+        return None
+    parts = [part.strip() for value in values for part in str(value).split(",")]
+    return [part for part in parts if part]
 
 
 def options_from_args(args) -> BuildOptions:
@@ -1092,7 +1106,7 @@ def _option_table():
          "help": "Edition to keep (name or index). Default: Pro if present, else first.",
          "default": "", "choices": []},
         {"flag": "--remove-apps", "type": "list", "label": "Apps to Remove",
-         "help": "App package names to remove. Replaces the default bloat list when set.",
+         "help": "App package names to remove. Replaces the default bloat list when set; an empty value (--remove-apps=) removes nothing.",
          "default": [name for name, default in BLOAT_APPS if default]},
         {"flag": "--keep-apps", "type": "list", "label": "Apps to Keep",
          "help": "Apps to keep even if in the default removal list.",
@@ -1128,6 +1142,9 @@ def _option_table():
         {"flag": "--compression", "type": "choice", "label": "Image Compression",
          "help": "solid (ESD/LZMS), lzx, or none. Files over 4GB are split into install*.swm.",
          "default": "solid", "choices": ["solid", "lzx", "none"]},
+        {"flag": "--work-dir", "type": "path", "label": "Work Directory",
+         "help": "Directory for the build's temporary files. Default: a new folder next to the output ISO.",
+         "default": "", "choices": []},
     ]
 
 

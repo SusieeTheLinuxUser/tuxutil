@@ -16,7 +16,17 @@ NATIVE_QUERY = {
 
 
 def load():
-    return json.loads(CATALOG.read_text())
+    try:
+        catalog = CATALOG.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise SystemExit(f"Could not read the app catalog {CATALOG}: {e}") from None
+    try:
+        data = json.loads(catalog)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"The app catalog {CATALOG} is not valid JSON: {e}") from None
+    if not isinstance(data, list) or not all(isinstance(it, dict) for it in data):
+        raise SystemExit(f"The app catalog {CATALOG} should be a JSON list of objects.")
+    return data
 
 
 def _names(cmd, strict=False):

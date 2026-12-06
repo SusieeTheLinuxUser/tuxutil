@@ -145,6 +145,9 @@ def cmd_build(args):
         raise SystemExit("Volume label must be at most 32 bytes (ISO 9660).")
     if args.hostname and not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?", args.hostname):
         raise SystemExit("Hostname must be a single DNS label (letters, digits, hyphen).")
+    for value in [args.label] + list(args.kernel_arg or []):
+        if any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise SystemExit(f"--label and --kernel-arg must not contain control characters: {value!r}")
     if args.default_timeout is not None and args.default_timeout < 0:
         raise SystemExit("--default-timeout must be zero or a positive number of seconds.")
     if args.overlay and not Path(args.overlay).is_dir():
@@ -180,25 +183,22 @@ def cmd_build(args):
 
 
 def _build_argv(args):
-    cmd = ["linuxiso", "build", args.iso, "-o", args.output]
+    # --flag=value form: a value starting with "-" (say -out.iso) still parses in the inner run.
+    cmd = ["linuxiso", "build", args.iso, f"--output={args.output}"]
     for pkg in args.add_pkg or []:
-        cmd += ["--add-pkg", pkg]
+        cmd.append(f"--add-pkg={pkg}")
     for pkg in args.remove_pkg or []:
-        cmd += ["--remove-pkg", pkg]
-    if args.overlay:
-        cmd += ["--overlay", args.overlay]
-    if args.first_boot:
-        cmd += ["--first-boot", args.first_boot]
-    if args.hostname:
-        cmd += ["--hostname", args.hostname]
-    if args.label:
-        cmd += ["--label", args.label]
+        cmd.append(f"--remove-pkg={pkg}")
+    for flag, value in (("--overlay", args.overlay), ("--first-boot", args.first_boot),
+                        ("--hostname", args.hostname), ("--label", args.label)):
+        if value:
+            cmd.append(f"{flag}={value}")
     for arg in args.kernel_arg or []:
-        cmd += ["--kernel-arg", arg]
+        cmd.append(f"--kernel-arg={arg}")
     if args.default_timeout is not None:
-        cmd += ["--default-timeout", str(args.default_timeout)]
+        cmd.append(f"--default-timeout={args.default_timeout}")
     if args.compression:
-        cmd += ["--compression", args.compression]
+        cmd.append(f"--compression={args.compression}")
     return cmd
 
 
@@ -480,7 +480,6 @@ def _add_kernel_args(text, args, kind):
         if "memtest" in (prefix + body).lower():
             return match.group(0)
         updated = _append_cmdline(body, args)
-        spacer = "" if kind == "grub" and match.group(2) is None else ""
         if kind == "grub":
             return prefix + (" " + updated if updated else "")
         return prefix + updated
@@ -536,6 +535,24 @@ def device_pseudo(listing):
     return "\n".join(kept) + "\n" if kept else ""
 
 
+def render_md5sum(text, updates):
+    """md5sum.txt body. A line naming the file itself is left out.
+
+    That digest covers the line it is written on, so it never matches
+    `md5sum -c`. Replacing it with a hash of the previous text fails the
+    same way once the line changes.
+    """
+    updates = {key: value for key, value in updates.items() if key != "/md5sum.txt"}
+    rendered = update_md5sum(text, updates)
+    lines = []
+    for line in rendered.splitlines():
+        fields = line.split(None, 1)
+        if len(fields) == 2 and _md5_key(fields[1]) == "/md5sum.txt":
+            continue
+        lines.append(line)
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
 def update_md5sum(text, updates):
     """Replace or add md5 lines. ``updates`` maps ISO paths ('/casper/x') to hex digests."""
     lines = []
@@ -543,7 +560,10 @@ def update_md5sum(text, updates):
     for line in text.splitlines():
         if not line.strip():
             continue
-        digest, rel = line.split(None, 1)
+        fields = line.split(None, 1)
+        if len(fields) != 2:
+            continue  # a digest with no file name cannot be updated
+        digest, rel = fields
         key = _md5_key(rel)
         if key in updates:
             lines.append(f"{updates[key]}  {rel.strip()}")
@@ -563,12 +583,16 @@ def format_checksum(digest, basename):
 
 
 def stale_signature_paths(paths, changed):
+    """Signatures that no longer match: exactly each changed file's own detached sigs.
+
+    Exact match only. A prefix match would take signatures of files that did not
+    change with it: /boot/vmlinuz would also delete /boot/vmlinuz-lts.sig.
+    """
     stale = []
     for path in paths:
         for source in changed:
-            if path == source + ".gpg" or path == source + ".sig" or path == source + ".cms.sig":
-                stale.append(path)
-            elif path.startswith(source) and path.endswith(".sig"):
+            # .ipxe.sig: archiso signs the same file again for iPXE netboot.
+            if path in (source + ".gpg", source + ".sig", source + ".cms.sig", source + ".ipxe.sig"):
                 stale.append(path)
         if path.endswith("/md5sum.txt.gpg"):
             stale.append(path)
@@ -1028,6 +1052,8 @@ def _apply_identity(root, args):
                     names = [f for f in fields[1:] if f != args.hostname]
                     if names:
                         rows.append("\t".join([fields[0], " ".join(names)]))
+                    else:
+                        rows.append(f"{fields[0]}\tlocalhost")
                 else:
                     rows.append(line)
             if not replaced:
@@ -1322,14 +1348,9 @@ def _metadata_and_boot(iso, paths, scratch, info, label, args, root, changed):
         for iso_path, host in iso_to_host.items():
             if Path(host).is_file():
                 updates[iso_path] = _hash_file(host, "md5")
-        rendered = update_md5sum(old, updates)
         md5_host = work / "md5sum.txt"
-        md5_host.write_text(rendered)
+        md5_host.write_text(render_md5sum(old, updates))
         iso_to_host["/md5sum.txt"] = md5_host
-        # The md5sum file itself is not usually listed inside itself. Re-hash if it is.
-        if "/md5sum.txt" in {_md5_key(line.split(None, 1)[1]) for line in old.splitlines() if line.strip() and len(line.split(None, 1)) == 2}:
-            updates["/md5sum.txt"] = _hash_file(md5_host, "md5")
-            md5_host.write_text(update_md5sum(old, updates))
 
     deletes = stale_signature_paths(paths, set(iso_to_host) | {primary})
     # Don't delete a file we are also mapping.
@@ -1404,7 +1425,7 @@ def _copy_tree(src, dst):
     dst.mkdir(parents=True, exist_ok=True)
     # --remove-destination replaces a file symlink instead of writing through it. cp refuses to
     # copy a folder over a folder symlink. ponytail: so overlay bin/ fails on usr-merged images.
-    run(["cp", "-a", "--remove-destination", str(src) + "/.", str(dst) + "/"])
+    run(["cp", "-a", "--remove-destination", "--", str(src) + "/.", str(dst) + "/"])
 
 
 class _Mounts:

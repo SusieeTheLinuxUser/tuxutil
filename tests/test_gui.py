@@ -1,4 +1,5 @@
 """Unit and integration tests for PySide6 desktop GUI."""
+import argparse
 import io
 import json
 import os
@@ -8,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from tuxutil import gui
+from tuxutil import flash, gui, linuxiso, winiso
 
 try:
     import PySide6
@@ -106,6 +107,33 @@ class TestGuiNoPySide6(unittest.TestCase):
         self.assertIn("MB", gui.format_size(1024 * 1024 * 5))
         self.assertIn("GB", gui.format_size(32010928128))
 
+    def test_split_password_takes_every_flag_shape_out_of_argv(self):
+        self.assertEqual(gui.split_password(["winiso", "build", "--password", "hunter2"]),
+                         (["winiso", "build"], "hunter2"))
+        # The =-form must leave argv too, or the password sits in /proc.
+        self.assertEqual(gui.split_password(["build", "--password=secret", "-o", "x.iso"]),
+                         (["build", "-o", "x.iso"], "secret"))
+        # A flag left without a value must not crash and must not eat anything.
+        self.assertEqual(gui.split_password(["build", "--password"]), (["build"], ""))
+        self.assertEqual(gui.split_password(["build", "--password="]), (["build"], ""))
+        # Given twice: every occurrence leaves argv, the last value wins (as argparse reads it).
+        self.assertEqual(gui.split_password(["build", "--password", "a", "--password", "b"]), (["build"], "b"))
+        self.assertEqual(gui.split_password(["build", "--password", "a", "--password"]), (["build"], ""))
+        self.assertEqual(gui.split_password(["build", "--password=a", "--password=b"]), (["build"], "b"))
+        self.assertEqual(gui.split_password(["build", "-o", "x.iso"]), (["build", "-o", "x.iso"], ""))
+
+    def test_mask_handles_a_password_flag_twice_at_the_end_and_bare(self):
+        self.assertEqual(
+            gui.mask_command_for_log(["x", "--password", "a", "--password", "b", "-o", "y.iso"]),
+            shlex.join(["x", "--password", "******", "--password", "******", "-o", "y.iso"]),
+        )
+        self.assertEqual(gui.mask_command_for_log(["x", "--password=s3cret"]),
+                         shlex.join(["x", "--password=******"]))
+        self.assertEqual(gui.mask_command_for_log(["x", "--password"]), shlex.join(["x", "--password"]))
+
+    def test_format_size_huge_value_does_not_crash(self):
+        self.assertEqual(gui.format_size(10**400), f"{10**400} B")
+
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed; skipping GUI tests")
 class TestTuxUtilGui(unittest.TestCase):
@@ -174,6 +202,34 @@ class TestTuxUtilGui(unittest.TestCase):
         self.assertEqual(form.collect_args(), ["--mode", "b"])
         form.fields["--compression"][1].setCurrentText("xz")
         self.assertEqual(form.collect_args(), ["--compression", "xz", "--mode", "b"])
+
+    def test_an_emptied_list_with_a_non_empty_default_sends_an_explicit_empty_value(self):
+        # "Remove no apps" has to reach the CLI as --remove-apps=, not as no flag at all.
+        form = gui.DynamicFormWidget([
+            {"flag": "--remove-apps", "type": "list", "label": "R", "default": ["BloatA"], "choices": []},
+            {"flag": "--keep-apps", "type": "list", "label": "K", "default": [], "choices": []},
+        ])
+        self.assertEqual(form.collect_args(), ["--remove-apps", "BloatA"])
+        lw = form.fields["--remove-apps"][1]
+        while lw.count():
+            lw.takeItem(0)
+        self.assertEqual(form.collect_args(), ["--remove-apps="])
+
+    def test_an_emptied_list_with_an_empty_default_still_sends_nothing(self):
+        form = gui.DynamicFormWidget([
+            {"flag": "--keep-apps", "type": "list", "label": "K", "default": [], "choices": []},
+        ])
+        self.assertEqual(form.collect_args(), [])
+        form.fields["--keep-apps"][1].addItem("X")
+        self.assertEqual(form.collect_args(), ["--keep-apps", "X"])
+        form.fields["--keep-apps"][1].takeItem(0)
+        self.assertEqual(form.collect_args(), [])
+
+    def test_a_password_reaches_the_cli_exactly_as_typed(self):
+        # Other fields lose stray whitespace; a password must not be silently altered.
+        form = gui.DynamicFormWidget([{"flag": "--password", "type": "str", "label": "Local Password"}])
+        form.fields["--password"][1].setText("  hunt er2  ")
+        self.assertEqual(form.collect_args(), ["--password", "  hunt er2  "])
 
     def test_clicking_an_edition_fills_the_edition_option(self):
         tab = self.win.tab_winiso
@@ -671,6 +727,49 @@ class ProcessFailureTest(unittest.TestCase):
         self.assertFalse(self.win.btn_cancel_job.isEnabled())
         self.assertIn("failed", self.win.lbl_job_status.text())
 
+    def test_a_query_that_cannot_start_answers_exactly_once(self):
+        # on_error synthesizes one on_finish for FailedToStart; Qt must not deliver a second one.
+        calls = []
+        with patch.dict(os.environ, {"TUXUTIL_CLI": "/nonexistent/tuxutil"}):
+            self.win.run_cli_query(["doctor"], lambda code, out, err: calls.append((code, err)))
+            self.assertTrue(wait_until(lambda: bool(calls)))
+            pump_events(150)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], -1)
+        self.assertTrue(calls[0][1])
+
+    def test_a_killed_query_answers_once_and_a_killed_job_reports_failed(self):
+        code = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
+        with patch.dict(os.environ, {"TUXUTIL_CLI": shlex.join([sys.executable, "-c", code])}):
+            calls = []
+            self.win.run_cli_query(["x"], lambda *a: calls.append(a))
+            self.assertTrue(wait_until(lambda: bool(calls)))
+            pump_events(100)
+            self.assertEqual(len(calls), 1)  # CrashExit still delivers finished, exactly once
+            self.win.run_cli_job(["x"], "Killed Job")
+            self.assertTrue(wait_until(lambda: self.win.active_process is None))
+            pump_events(100)
+        self.assertIn("failed", self.win.lbl_job_status.text())
+        self.assertFalse(self.win.btn_cancel_job.isEnabled())
+
+    def test_a_progress_line_split_across_reads_never_reaches_the_log(self):
+        # One @progress line written a character at a time: the line buffer must reassemble it.
+        # chr(64) keeps the literal '@progress' out of the echoed command line in the log.
+        code = (
+            "import sys, time\n"
+            "line = chr(64) + 'progress 50 half-way\\n'\n"
+            "for ch in line:\n"
+            "    sys.stdout.write(ch); sys.stdout.flush(); time.sleep(0.002)\n"
+            "sys.stdout.write('all done\\n'); sys.stdout.flush()\n"
+        )
+        with patch.dict(os.environ, {"TUXUTIL_CLI": shlex.join([sys.executable, "-c", code])}):
+            self.win.run_cli_job(["x"], "Chunked Job")
+            self.assertTrue(wait_until(lambda: self.win.active_process is None))
+            pump_events(100)
+        self.assertEqual(self.win.progress_bar.value(), 50)
+        self.assertNotIn("@progress", self.win.log_text.toPlainText())
+        self.assertIn("all done", self.win.log_text.toPlainText())
+
     def test_rejected_flash_does_not_mark_a_flash_as_running(self):
         with patch.dict(os.environ, {"TUXUTIL_CLI": f"{sys.executable} -c"}), \
                 patch("PySide6.QtWidgets.QMessageBox.warning") as warned:
@@ -751,6 +850,15 @@ class ProcessFailureTest(unittest.TestCase):
         log = self.win.log_text.toPlainText()
         self.assertIn("ARGV ['winiso', 'build', '--username', 'tux'] ENV hunter2", log)
 
+    def test_a_password_given_twice_leaves_argv_once_with_the_last_value(self):
+        code = "import os, sys; print('ARGV', sys.argv[1:], 'ENV', os.environ.get('TUXUTIL_PASSWORD'))"
+        with patch.dict(os.environ, {"TUXUTIL_CLI": shlex.join([sys.executable, "-c", code])}):
+            self.win.run_cli_job(["winiso", "build", "--password", "a", "--password", "b"], "Build")
+            self.assertTrue(wait_until(lambda: self.win.active_process is None))
+        log = self.win.log_text.toPlainText()
+        self.assertIn("ARGV ['winiso', 'build'] ENV b", log)
+        self.assertNotIn("'a'", log)
+
     def test_stale_linux_info_cannot_enable_build(self):
         tab = self.win.tab_linuxiso
         tab.iso_path_edit.setText("/fake/path/archlinux-live.iso")
@@ -774,6 +882,484 @@ class DryRunTest(unittest.TestCase):
         with patch.dict(os.environ) as env, patch("tuxutil.system.DRY_RUN", False):
             env.pop("TUXUTIL_CLI", None)
             self.assertNotIn("--dry-run", gui.get_cli_base_cmd())
+
+
+@unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
+class GuiCallbackShapeTests(unittest.TestCase):
+    """Wrong-shaped CLI answers show the screen's error banner instead of half-filling it.
+
+    Each test drives an on_done callback directly with a crafted (exit_code, stdout, stderr),
+    the way run_cli_query would deliver it.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        os.environ["TUXUTIL_CLI"] = f"{sys.executable} {FAKE_CLI_PATH}"
+        cls.app = get_qapp()
+
+    def setUp(self):
+        self.win = gui.TuxUtilWindow()
+        self.win.show()
+        pump_events(50)
+        self.captured = []
+        self.win.run_cli_query = lambda args, cb: self.captured.append(cb)
+
+    def tearDown(self):
+        self.win.close()
+        pump_events(30)
+
+    def drive(self, starter, exit_code=0, stdout="", stderr=""):
+        """Start one query and answer its callback with a crafted CLI result."""
+        del self.captured[:]
+        starter()
+        self.assertEqual(len(self.captured), 1, "expected exactly one CLI query")
+        self.captured[0](exit_code, stdout, stderr)
+
+    # --- Doctor tab (load_doctor_info)
+    def test_doctor_with_a_list_instead_of_an_object_shows_the_banner(self):
+        self.drive(self.win.load_doctor_info, 0, "[]")
+        self.assertFalse(self.win.doctor_banner.isHidden())
+
+    def test_doctor_with_null_shows_the_banner(self):
+        self.drive(self.win.load_doctor_info, 0, "null")
+        self.assertFalse(self.win.doctor_banner.isHidden())
+
+    def test_doctor_missing_as_a_string_is_not_split_into_letters(self):
+        self.win.tools_list.clear()
+        self.drive(self.win.load_doctor_info, 0, '{"name": "X", "missing": "git"}')
+        self.assertFalse(self.win.doctor_banner.isHidden())
+        self.assertEqual(self.win.tools_list.count(), 0)
+
+    def test_doctor_labels_survive_non_string_values(self):
+        self.drive(self.win.load_doctor_info, 0, '{"name": 42, "family": null, "missing": []}')
+        self.assertEqual(self.win.lbl_distro_name.text(), "42")
+        self.assertEqual(self.win.lbl_distro_family.text(), "Unknown")
+
+    def test_doctor_tuxutil_that_is_not_an_object_is_ignored(self):
+        self.drive(self.win.load_doctor_info, 0, '{"name": "X", "tuxutil": "nope", "missing": []}')
+        self.assertTrue(self.win.lbl_update.isHidden())
+
+    def test_doctor_update_url_cannot_inject_html(self):
+        # The update label renders rich text, so a crafted update_url must not break out of the href.
+        payload = {"name": "X", "missing": [],
+                   "tuxutil": {"update_available": True, "latest": "1.0",
+                               "update_url": "https://x.test/'><b>hi</b>"}}
+        self.drive(self.win.load_doctor_info, 0, json.dumps(payload))
+        self.assertNotIn("<b>", self.win.lbl_update.text())
+        self.assertIn("release page", self.win.lbl_update.text())
+
+    # --- Apps/Tweaks catalog (load_catalog / populate_tree)
+    def test_catalog_with_a_dict_instead_of_a_list_shows_the_banner(self):
+        self.drive(self.win.tab_apps.load_catalog, 0, '{"a": 1}')
+        self.assertFalse(self.win.tab_apps.banner.isHidden())
+
+    def test_catalog_with_null_shows_the_banner(self):
+        self.drive(self.win.tab_apps.load_catalog, 0, "null")
+        self.assertFalse(self.win.tab_apps.banner.isHidden())
+
+    def test_catalog_items_that_are_not_objects_show_the_banner(self):
+        self.drive(self.win.tab_apps.load_catalog, 0, '["git"]')
+        self.assertFalse(self.win.tab_apps.banner.isHidden())
+
+    def test_catalog_fields_of_the_wrong_type_do_not_crash_the_tree(self):
+        items = [
+            {"id": "a", "name": "A", "category": None, "description": 42, "installed": False, "available": True},
+            {"id": "b", "name": None, "category": "c", "description": "", "installed": False, "available": True},
+        ]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        self.assertEqual(self.win.tab_apps.tree.topLevelItemCount(), 2)  # General (null) and C ("c")
+        for i in range(2):
+            self.assertEqual(self.win.tab_apps.tree.topLevelItem(i).childCount(), 1)
+
+    def test_tweak_fields_of_the_wrong_type_do_not_crash_the_tree(self):
+        items = [{"id": "t", "name": "T", "category": "C", "description": 42,
+                  "risk": 5, "applied": None, "available": True}]
+        self.drive(self.win.tab_tweaks.load_catalog, 0, json.dumps(items))
+        cat = self.win.tab_tweaks.tree.topLevelItem(0)
+        self.assertEqual(cat.childCount(), 1)
+        self.assertEqual(cat.child(0).text(4), "42")  # description str()-ed into the cell
+        self.assertEqual(cat.child(0).text(1), "5")   # risk str()-ed, not crashed
+
+    # --- ISO tab download catalog (load_download_catalog)
+    def test_download_catalog_with_a_wrong_shape_leaves_a_usable_empty_picker(self):
+        iso = self.win.tab_linuxiso
+        self.drive(iso.load_download_catalog, 0, '{"a": 1}')
+        self.assertFalse(iso.download_row.isHidden())  # the picker must still appear
+        self.assertEqual(iso.download_combo.count(), 0)
+
+    def test_download_catalog_skips_entries_that_are_not_objects(self):
+        iso = self.win.tab_linuxiso
+        entries = [{"id": "arch", "name": "Arch", "kind": "linux", "direct": True, "page": "", "notes": ""}, "junk"]
+        self.drive(iso.load_download_catalog, 0, json.dumps(entries))
+        self.assertEqual(iso.download_combo.count(), 1)
+
+    # --- ISO tab options form (load_options)
+    def test_options_with_a_dict_instead_of_a_list_shows_the_banner(self):
+        tab = self.win.tab_linuxiso
+        tab.download_combo.addItem("seed")  # skip the download-catalog load an empty combo would trigger
+        self.drive(tab.load_options, 0, '{"a": 1}')
+        self.assertFalse(tab.banner.isHidden())
+        self.assertIsNone(tab.dynamic_form)
+
+    def test_options_with_a_wrong_shape_keeps_the_previous_form(self):
+        tab = self.win.tab_linuxiso
+        tab.download_combo.addItem("seed")
+        form = gui.DynamicFormWidget([{"flag": "--pkg", "type": "str", "label": "P"}])
+        tab.options_layout.addWidget(form)  # as load_options does for the form it builds
+        tab.dynamic_form = form
+        self.drive(tab.load_options, 0, '{"a": 1}')
+        self.assertFalse(tab.banner.isHidden())
+        self.assertIs(tab.dynamic_form, form)
+        self.assertGreaterEqual(tab.options_layout.indexOf(form), 0)  # the old form survives
+
+    def test_options_entries_that_are_not_objects_show_the_banner(self):
+        tab = self.win.tab_linuxiso
+        tab.download_combo.addItem("seed")
+        self.drive(tab.load_options, 0, '["git"]')
+        self.assertFalse(tab.banner.isHidden())
+        self.assertIsNone(tab.dynamic_form)
+
+    def test_options_whose_form_cannot_be_built_keep_the_old_form_and_retry_reloads(self):
+        tab = self.win.tab_linuxiso
+        tab.download_combo.addItem("seed")
+        self.drive(tab.load_options, 0, json.dumps([{"flag": "--pkg", "type": "str", "label": "P"}]))
+        form = tab.dynamic_form
+        self.assertIsNotNone(form)
+        self.drive(tab.load_options, 0, json.dumps([{"flag": "--overlay", "type": "path", "help": 42}]))
+        self.assertFalse(tab.banner.isHidden())
+        self.assertIs(tab.dynamic_form, form)
+        self.assertGreaterEqual(tab.options_layout.indexOf(form), 0)
+        with patch.object(tab, "load_options") as reload:
+            tab.on_retry()
+        reload.assert_called_once()  # the banner was an options failure, so Retry reloads them
+
+    def test_a_schema_row_without_a_flag_is_skipped(self):
+        form = gui.DynamicFormWidget(
+            [{"type": "str", "label": "No Flag"}, {"flag": "--pkg", "type": "str", "label": "P"}])
+        self.assertEqual(form.collect_args(), [])
+        form.fields["--pkg"][1].setText("x")
+        self.assertEqual(form.collect_args(), ["--pkg", "x"])
+
+    # --- ISO tab info (on_refresh_info)
+    def test_iso_info_with_a_list_instead_of_an_object_shows_the_banner(self):
+        tab = self.win.tab_winiso
+        tab.iso_path_edit.setText("/fake/path/win11.iso")  # fires its own query; drive() clears it
+        self.drive(tab.on_refresh_info, 0, "[]")
+        self.assertFalse(tab.banner.isHidden())
+        self.assertTrue(tab.info_group.isHidden())  # nothing half-filled
+
+    def test_linuxiso_info_labels_survive_non_string_values(self):
+        tab = self.win.tab_linuxiso
+        tab.iso_path_edit.setText("/fake/path/archlinux-live.iso")
+        payload = {"family": 42, "arch": None, "notes": 7, "supported": True}
+        self.drive(tab.on_refresh_info, 0, json.dumps(payload))
+        self.assertEqual(tab.lbl_family.text(), "42")
+        self.assertEqual(tab.lbl_arch.text(), "Unknown")
+        self.assertEqual(tab.lbl_notes.text(), "7")
+        self.assertTrue(tab.btn_build.isEnabled())
+
+    def test_winiso_editions_that_are_not_a_list_show_the_banner(self):
+        tab = self.win.tab_winiso
+        tab.iso_path_edit.setText("/fake/path/win11.iso")
+        self.drive(tab.on_refresh_info, 0, '{"editions": "nope"}')
+        self.assertFalse(tab.banner.isHidden())
+
+    def test_winiso_bad_editions_for_a_new_iso_keep_the_old_rows_hidden(self):
+        tab = self.win.tab_winiso
+        tab.iso_path_edit.setText("/fake/path/a.iso")
+        self.drive(tab.on_refresh_info, 0, json.dumps({"editions": [{"index": 1, "name": "A"}]}))
+        tab.info_group.setVisible(False)  # what changing the source does
+        tab.iso_path_edit.setText("/fake/path/b.iso")
+        self.drive(tab.on_refresh_info, 0, '{"editions": "bad"}')
+        self.assertFalse(tab.banner.isHidden())
+        self.assertTrue(tab.info_group.isHidden())  # A's rows must not show for B
+
+    def test_winiso_editions_skip_non_object_rows_and_bad_sizes(self):
+        tab = self.win.tab_winiso
+        tab.iso_path_edit.setText("/fake/path/win11.iso")
+        payload = {"editions": [{"index": 1, "name": "X", "arch": "x64", "size_bytes": "big", "build": "1"}, "junk"]}
+        self.drive(tab.on_refresh_info, 0, json.dumps(payload))
+        self.assertEqual(tab.editions_tree.topLevelItemCount(), 1)
+        self.assertEqual(tab.editions_tree.topLevelItem(0).text(4), "big B")
+
+    def test_format_size_with_a_non_numeric_value_does_not_crash(self):
+        self.assertEqual(gui.format_size("abc"), "abc B")
+        self.assertEqual(gui.format_size(None), "0 B")
+        self.assertEqual(gui.format_size(""), "0 B")
+        self.assertEqual(gui.format_size(False), "0 B")
+        self.assertEqual(gui.format_size(10**400), f"{10**400} B")
+
+    # --- Flash tab device list (load_flash_devices)
+    def test_flash_list_with_a_dict_instead_of_a_list_shows_the_banner(self):
+        self.drive(self.win.load_flash_devices, 0, '{"a": 1}')
+        self.assertFalse(self.win.flash_banner.isHidden())
+        self.assertEqual(self.win.raw_devices, [])  # the old list is not corrupted
+
+    def test_flash_device_path_that_is_not_text_keeps_the_old_list(self):
+        good = [{"path": "/dev/sdz", "model": "Stick", "size_bytes": 1000, "safe": True, "reason": ""}]
+        self.drive(self.win.load_flash_devices, 0, json.dumps(good))
+        self.drive(self.win.load_flash_devices, 0, json.dumps([{"path": 42, "safe": True}]))
+        self.assertFalse(self.win.flash_banner.isHidden())
+        self.assertEqual(self.win.raw_devices, good)
+
+    def test_flash_devices_that_are_not_objects_show_the_banner(self):
+        self.drive(self.win.load_flash_devices, 0, '["sda"]')
+        self.assertFalse(self.win.flash_banner.isHidden())
+        self.assertEqual(self.win.raw_devices, [])
+
+    def test_flash_device_fields_of_the_wrong_type_do_not_crash_the_list(self):
+        devices = [{"path": None, "model": None, "size_bytes": None, "safe": True, "reason": None}]
+        self.drive(self.win.load_flash_devices, 0, json.dumps(devices))
+        self.assertEqual(len(self.win.raw_devices), 1)
+        self.assertIn("Drive", self.win.device_combo.itemText(0))
+        self.win.device_combo.setCurrentIndex(0)
+        pump_events(20)
+        # a device without a usable path can never pass the typed confirmation
+        self.assertFalse(self.win.btn_flash_write.isEnabled())
+
+    # --- Part C: catalog screens
+    def test_an_empty_catalog_leaves_an_empty_usable_tree(self):
+        self.drive(self.win.tab_apps.load_catalog, 0, "[]")
+        self.assertEqual(self.win.tab_apps.tree.topLevelItemCount(), 0)
+        self.assertEqual(self.win.tab_apps.cat_combo.count(), 1)  # just "All Categories"
+        self.win.tab_apps.set_all_checked(True)
+        self.assertEqual(self.win.tab_apps.get_selected_ids(), [])
+
+    def test_catalog_items_missing_category_or_name_still_render(self):
+        items = [{"id": "no-cat", "name": "No Cat", "description": "", "installed": False, "available": True},
+                 {"id": "no-name", "category": "C", "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        texts = []
+        for i in range(self.win.tab_apps.tree.topLevelItemCount()):
+            cat = self.win.tab_apps.tree.topLevelItem(i)
+            for j in range(cat.childCount()):
+                texts.append(cat.child(j).text(0))
+        joined = " ".join(texts)
+        self.assertEqual(len(texts), 2)
+        self.assertIn("no-cat", joined)
+        self.assertIn("no-name", joined)
+
+    def test_duplicate_ids_are_sent_once_even_when_two_rows_are_checked(self):
+        items = [{"id": "dup", "name": "First", "category": "C", "description": "", "installed": False, "available": True},
+                 {"id": "dup", "name": "Second", "category": "D", "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        self.win.tab_apps.set_all_checked(True)
+        self.assertEqual(self.win.tab_apps.get_selected_ids(), ["dup"])
+
+    def test_a_non_string_id_is_skipped_not_crashing_the_batch(self):
+        items = [{"id": ["git"], "name": "Bad", "category": "C", "description": "", "installed": False, "available": True},
+                 {"id": "ok", "name": "Good", "category": "C", "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        self.win.tab_apps.set_all_checked(True)
+        self.assertEqual(self.win.tab_apps.get_selected_ids(), ["ok"])
+
+    def test_a_category_that_disappears_after_a_reload_drops_the_stale_selection(self):
+        first = [{"id": "a", "name": "A", "category": "Graphics", "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(first))
+        self.win.tab_apps.cat_combo.setCurrentText("Graphics")
+        second = [{"id": "b", "name": "B", "category": "Sound", "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(second))
+        self.assertEqual(self.win.tab_apps.cat_combo.currentText(), "All Categories")
+        self.assertEqual(self.win.tab_apps.tree.topLevelItemCount(), 1)  # Sound with its item, nothing hidden away
+
+    def test_names_with_ampersand_or_markup_are_stored_verbatim(self):
+        items = [{"id": "a&b", "name": "Fish & Chips <b>bold</b>", "category": "Media",
+                  "description": "", "installed": False, "available": True}]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        cat = self.win.tab_apps.tree.topLevelItem(0)
+        self.assertEqual(cat.text(0), "Media")  # category is capitalize()d on purpose
+        node = cat.child(0)
+        self.assertEqual(node.text(0), "Fish & Chips <b>bold</b> (a&b)")
+        self.win.tab_apps.search_edit.setText("a&b")  # the filter still finds it
+        pump_events(30)
+        self.assertFalse(node.isHidden())
+
+    def test_two_thousand_items_load_and_select(self):
+        items = [{"id": f"app-{i}", "name": f"App {i}", "category": f"Cat {i % 40}",
+                  "description": "", "installed": False, "available": True} for i in range(2000)]
+        self.drive(self.win.tab_apps.load_catalog, 0, json.dumps(items))
+        total = sum(self.win.tab_apps.tree.topLevelItem(i).childCount()
+                    for i in range(self.win.tab_apps.tree.topLevelItemCount()))
+        self.assertEqual(total, 2000)
+        self.win.tab_apps.set_all_checked(True)
+        self.assertEqual(len(self.win.tab_apps.get_selected_ids()), 2000)
+
+    # --- Part D: how option values become CLI arguments
+    def test_collect_args_sends_dash_leading_values_in_equals_form(self):
+        # argparse reads a space-separated value starting with '-' as a flag ('expected one argument');
+        # the =-form binds it. Everything else keeps the plain two-token form.
+        form = gui.DynamicFormWidget([
+            {"flag": "--work-dir", "type": "path", "label": "W"},
+            {"flag": "--username", "type": "str", "label": "U"},
+            {"flag": "--drivers", "type": "list", "label": "D"},
+        ])
+        form.fields["--work-dir"][1].setText("-weird dir")
+        form.fields["--username"][1].setText("-bob")
+        form.fields["--drivers"][1].addItem("-x")
+        self.assertEqual(form.collect_args(), ["--work-dir=-weird dir", "--username=-bob", "--drivers=-x"])
+        form.fields["--work-dir"][1].setText("/work dir")
+        form.fields["--username"][1].setText("ad=min")
+        form.fields["--drivers"][1].clear()
+        form.fields["--drivers"][1].addItem("/x")
+        self.assertEqual(form.collect_args(), ["--work-dir", "/work dir", "--username", "ad=min", "--drivers", "/x"])
+
+    def test_empty_optional_fields_send_nothing(self):
+        form = gui.DynamicFormWidget([
+            {"flag": "--work-dir", "type": "path", "label": "W"},
+            {"flag": "--username", "type": "str", "label": "U"},
+            {"flag": "--drivers", "type": "list", "label": "D"},
+            {"flag": "--compression", "type": "choice", "label": "C", "default": [], "choices": ["gzip"]},
+        ])
+        self.assertEqual(form.collect_args(), [])
+
+    def test_the_real_cli_parser_accepts_the_forms_the_gui_sends(self):
+        parser = argparse.ArgumentParser(prog="tuxutil")
+        parser.add_argument("--dry-run", action="store_true")
+        sub = parser.add_subparsers(dest="command")
+        winiso.register(sub)
+        linuxiso.register(sub)
+        form = gui.DynamicFormWidget([
+            {"flag": "--work-dir", "type": "path", "label": "W"},
+            {"flag": "--username", "type": "str", "label": "U"},
+            {"flag": "--drivers", "type": "list", "label": "D"},
+        ])
+        form.fields["--work-dir"][1].setText("-weird dir")
+        form.fields["--username"][1].setText("ad=min")
+        form.fields["--drivers"][1].addItem("-x")
+        argv = ["winiso", "build", "./-a.iso", "-o=-out.iso", *form.collect_args()]
+        ns = parser.parse_args(argv)  # parse only; nothing runs
+        self.assertEqual(ns.work_dir, "-weird dir")
+        self.assertEqual(ns.username, "ad=min")
+        self.assertEqual(ns.drivers, ["-x"])
+        self.assertEqual(ns.output, "-out.iso")
+
+    def test_build_command_survives_dash_leading_paths(self):
+        tab = self.win.tab_winiso
+        tab.dynamic_form = None
+        with patch.object(self.win, "run_cli_job") as job:
+            tab.iso_path_edit.setText("-x.iso")
+            tab.out_path_edit.setText("-out.iso")
+            tab.on_build_clicked()
+        self.assertEqual(job.call_args[0][0][:4], ["winiso", "build", "./-x.iso", "-o=-out.iso"])
+
+    def test_flash_write_names_the_selected_disk_and_survives_a_dash_leading_iso(self):
+        dev = {"path": "/dev/sdb", "model": "Stick", "size_bytes": 1000, "safe": True,
+               "reason": "", "id": "1000:Stick:ABC"}
+        self.win.raw_devices = [dev]
+        self.win.device_combo.addItem("Stick — /dev/sdb (1000 B)", dev)
+        self.win.flash_iso_edit.setText("-x.iso")
+        self.win.confirm_input.setText("/dev/sdb")
+        self.assertTrue(self.win.btn_flash_write.isEnabled())
+        with patch.object(self.win, "run_cli_job") as job:
+            self.win.on_flash_write()
+        cmd = job.call_args[0][0]
+        self.assertEqual(cmd, ["flash", "write", "./-x.iso", "/dev/sdb", "--confirm", "/dev/sdb",
+                               "--cancel-on-eof", "--expect-id", "1000:Stick:ABC"])
+        parser = argparse.ArgumentParser(prog="tuxutil")
+        sub = parser.add_subparsers(dest="command")
+        flash.register(sub)
+        ns = parser.parse_args(cmd)  # parse only; nothing runs
+        self.assertEqual((ns.iso, ns.device, ns.confirm, ns.expect_id),
+                         ("./-x.iso", "/dev/sdb", "/dev/sdb", "1000:Stick:ABC"))
+
+
+SLOW_FAKE_CLI = shlex.join([sys.executable, "-c",
+    "import os, sys, time; time.sleep(float(os.environ.get('R4_DELAY', '0'))); "
+    "sys.stdout.write(os.environ.get('R4_OUT', '')); "
+    "sys.exit(int(os.environ.get('R4_EXIT', '0')))"])
+
+
+@unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")
+class StaleQueryOverwriteTests(unittest.TestCase):
+    """Two queries started on one screen: the newer must win even if the older answers later.
+
+    The fake CLI answers whatever R4_OUT holds, after R4_DELAY seconds; the test
+    rewrites those between the two query starts, so the children see different answers.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        os.environ["TUXUTIL_CLI"] = SLOW_FAKE_CLI
+        cls.app = get_qapp()
+
+    def setUp(self):
+        self.win = gui.TuxUtilWindow()
+        self.win.show()
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=5000))
+        pump_events(30)
+
+    def tearDown(self):
+        for key in ("R4_DELAY", "R4_OUT", "R4_EXIT"):
+            os.environ.pop(key, None)
+        self.win.close()
+        pump_events(30)
+
+    def answer(self, out, delay="0", exit_code="0"):
+        os.environ["R4_OUT"] = out
+        os.environ["R4_DELAY"] = delay
+        os.environ["R4_EXIT"] = exit_code
+
+    def test_an_older_flash_list_answer_cannot_overwrite_a_newer_one(self):
+        list_a = json.dumps([{"path": "/dev/sdA", "model": "Stick A", "size_bytes": 1000,
+                              "transport": "usb", "removable": True, "safe": True, "reason": ""}])
+        list_b = json.dumps([{"path": "/dev/sdB", "model": "Stick B", "size_bytes": 2000,
+                              "transport": "usb", "removable": True, "safe": True, "reason": ""}])
+        self.answer(list_a, delay="0.35")
+        self.win.load_flash_devices()
+        self.answer(list_b)
+        self.win.load_flash_devices()
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=4000))
+        pump_events(50)
+        texts = [self.win.device_combo.itemText(i) for i in range(self.win.device_combo.count())]
+        self.assertTrue(any("/dev/sdB" in t for t in texts), texts)
+        self.assertFalse(any("/dev/sdA" in t for t in texts), texts)
+
+    def test_a_late_failed_flash_refresh_cannot_show_a_stale_error_banner(self):
+        good = json.dumps([{"path": "/dev/sdB", "model": "Stick B", "size_bytes": 2000,
+                            "transport": "usb", "removable": True, "safe": True, "reason": ""}])
+        self.answer("", exit_code="1", delay="0.35")
+        self.win.load_flash_devices()  # slow failing refresh starts
+        self.answer(good)
+        self.win.load_flash_devices()  # fast successful refresh
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=4000))
+        pump_events(50)
+        self.assertTrue(self.win.flash_banner.isHidden())  # the late failure is not shown
+        self.assertGreater(self.win.device_combo.count(), 0)  # the newer good answer survived
+
+    def test_an_older_apps_list_answer_cannot_overwrite_a_newer_one(self):
+        list_a = json.dumps([{"id": "app-a", "name": "Old App", "category": "C",
+                              "description": "", "installed": False, "available": True}])
+        list_b = json.dumps([{"id": "app-b", "name": "New App", "category": "C",
+                              "description": "", "installed": False, "available": True}])
+        self.answer(list_a, delay="0.35")
+        self.win.tab_apps.load_catalog()
+        self.answer(list_b)
+        self.win.tab_apps.load_catalog()
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=4000))
+        pump_events(50)
+        self.assertEqual([it["id"] for it in self.win.tab_apps.raw_data], ["app-b"])
+
+    def test_a_late_failed_apps_refresh_cannot_show_a_stale_error_banner(self):
+        good = json.dumps([{"id": "app-b", "name": "New App", "category": "C",
+                            "description": "", "installed": False, "available": True}])
+        self.answer("boom", delay="0.35", exit_code="1")
+        self.win.tab_apps.load_catalog()
+        self.answer(good)
+        self.win.tab_apps.load_catalog()
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=4000))
+        pump_events(50)
+        self.assertTrue(self.win.tab_apps.banner.isHidden())
+
+    def test_an_older_doctor_answer_cannot_overwrite_a_newer_one(self):
+        self.answer(json.dumps({"name": "OldName", "family": "x", "missing": []}), delay="0.35")
+        self.win.load_doctor_info()
+        self.answer(json.dumps({"name": "NewName", "family": "x", "missing": []}))
+        self.win.load_doctor_info()
+        self.assertTrue(wait_until(lambda: not self.win._active_queries, timeout_ms=4000))
+        pump_events(50)
+        self.assertEqual(self.win.lbl_distro_name.text(), "NewName")
 
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 not installed")

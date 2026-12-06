@@ -40,6 +40,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(self.sums)
             return
+        if self.path == "/unknown-total":
+            # 206 with an unknown total and a body cut short; HTTP/1.0 closes after the response.
+            start = int(self.headers["Range"].split("=", 1)[1].split("-", 1)[0])
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(DATA)-1}/*")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(DATA[start:start + 50])
+            return
+        if self.path in ("/weird-length", "/huge-length"):
+            # A body the client cannot length-check, behind a header int() would choke on.
+            self.send_response(200)
+            self.send_header("Content-Length", "²" if self.path == "/weird-length" else " " + "9" * 5000 + " ")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(DATA)
+            self.close_connection = True
+            return
         if self.path == "/disposition":
             name = '../unsafe\\folder.iso'
         else:
@@ -78,6 +96,21 @@ class IsoDownloadTests(unittest.TestCase):
         with patch.object(isodl, "_request") as request:
             request.return_value.__enter__.return_value = lines
             self.assertEqual(isodl._from_sums("https://x.test/sums", pattern), (names[2], f"{2:064x}"))
+
+    def test_checksum_list_shapes_real_mirrors_serve(self):
+        """Uppercase hex, the * binary marker, pathed names, CRLF and stray spaces all resolve."""
+        lines = ["ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  *sub/dir.iso\r\n",
+                 "ab" * 32 + "   d-2.iso  \n"]
+        with patch.object(isodl, "_request") as request:
+            request.return_value.__enter__.return_value = [line.encode() for line in lines]
+            self.assertEqual(isodl._from_sums("https://x.test/sums", r"d-2\.iso"),
+                             ("d-2.iso", "ab" * 32))
+
+    def test_a_sums_file_with_only_a_bare_hash_names_nothing(self):
+        """Some sites publish just the digest; with no file name there is no verified download."""
+        with patch.object(isodl, "_request") as request:
+            request.return_value.__enter__.return_value = [("ab" * 32 + "\n").encode()]
+            self.assertIsNone(isodl._from_sums("https://x.test/sums", r".*"))
 
     @classmethod
     def setUpClass(cls):
@@ -121,6 +154,17 @@ class IsoDownloadTests(unittest.TestCase):
             self.assertEqual(self.run_download(self.base + "/stale.iso", folder,
                                                sha256=hashlib.sha256(DATA).hexdigest()), 0)
             self.assertEqual((folder / "stale.iso").read_bytes(), DATA)
+
+    def test_unknown_range_total_still_refuses_a_truncated_body(self):
+        """A 206 with `Content-Range: bytes N-M/*` names its last byte; a short body is not whole."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "unknown-total.part").write_bytes(DATA[:20])
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(self.run_download(self.base + "/unknown-total", folder), 1)
+            self.assertIn("incomplete", err.getvalue())
+            self.assertFalse((folder / "unknown-total.iso").exists())
 
     def test_catalog_download_uses_the_newest_listed_file_and_its_checksum(self):
         sums = (f"{'1' * 64} *distro-1.0.iso\n{hashlib.sha256(DATA).hexdigest()} *distro-1.1.iso\n"
@@ -218,6 +262,15 @@ class IsoDownloadTests(unittest.TestCase):
         self.assertEqual(calls, ["https://x.test/18/SUMS"])
         self.assertEqual(result[0], "https://x.test/18/d-18.iso")
 
+    def test_index_listing_skips_folders_with_odd_digit_characters(self):
+        """'²'.isdigit() is True but int('²') raises: such folders are skipped like any other odd name."""
+        matches = {"https://x.test/18/SUMS": ("d-18.iso", "d" * 64)}
+        listing = '<a href="²/"></a><a href="18/"></a>'
+        result, calls = self.latest_with_index(
+            {"index_url": "https://x.test/", "sums": "SUMS", "pattern": r"d-\d+\.iso"}, listing, matches)
+        self.assertEqual(calls, ["https://x.test/18/SUMS"])
+        self.assertEqual(result[0], "https://x.test/18/d-18.iso")
+
     def test_fedora_style_list_picks_the_newest_stable_x86_iso(self):
         good, old, beta = "a" * 64, "b" * 64, "c" * 64
         rows = [{"version": "9", "arch": "x86_64", "variant": "KDE", "link": "https://x.test/old.iso", "sha256": old},
@@ -226,6 +279,14 @@ class IsoDownloadTests(unittest.TestCase):
                 {"version": "11", "arch": "aarch64", "variant": "KDE", "link": "https://x.test/arm.iso", "sha256": beta},
                 {"version": "11", "arch": "x86_64", "variant": "Labs", "link": "https://x.test/labs.iso", "sha256": beta},
                 {"version": "11", "arch": "x86_64", "variant": "KDE", "link": "https://x.test/disk.raw.xz", "sha256": beta}]
+        entry = {"releases_url": self.base + "/SUMS", "variant": "KDE"}
+        self.assertEqual(self.latest_with_body(entry, json.dumps(rows)), ("https://x.test/new.iso", "new.iso", good))
+
+    def test_fedora_style_list_skips_versions_int_cannot_read(self):
+        """² passes str.isdigit but int() rejects it: the row is skipped like "11 Beta", not fatal."""
+        good = "a" * 64
+        rows = [{"version": "²", "arch": "x86_64", "variant": "KDE", "link": "https://x.test/weird.iso", "sha256": "b" * 64},
+                {"version": "10", "arch": "x86_64", "variant": "KDE", "link": "https://x.test/new.iso", "sha256": good}]
         entry = {"releases_url": self.base + "/SUMS", "variant": "KDE"}
         self.assertEqual(self.latest_with_body(entry, json.dumps(rows)), ("https://x.test/new.iso", "new.iso", good))
 
@@ -341,6 +402,30 @@ class IsoDownloadTests(unittest.TestCase):
                 self.assertEqual((folder / "keep.txt").read_text(), "keep this")
                 self.assertFalse((folder / "a.iso").exists())
 
+    def test_part_swapped_mid_download_is_never_saved(self):
+        """A .part swapped for a symlink after the write fd was opened is not hashed or renamed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "keep.txt").write_text("keep this")
+            part = folder / "a.iso.part"
+            real_progress = isodl.system.progress
+            swapped = []
+
+            def swap_part(percent, message):
+                if not swapped:
+                    swapped.append(percent)
+                    part.unlink()
+                    part.symlink_to(folder / "keep.txt")
+                real_progress(percent, message)
+
+            err = io.StringIO()
+            with patch.object(isodl.system, "progress", swap_part), contextlib.redirect_stderr(err):
+                self.assertEqual(self.run_download(self.base + "/a.iso", folder), 1)
+            self.assertIn("replaced", err.getvalue())
+            self.assertFalse((folder / "a.iso").exists())
+            self.assertTrue(part.is_symlink())
+            self.assertEqual((folder / "keep.txt").read_text(), "keep this")
+
     def test_second_download_of_the_same_file_is_refused(self):
         err = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(err):
@@ -376,6 +461,19 @@ class IsoDownloadTests(unittest.TestCase):
             self.assertEqual((Path(tmp) / "a.iso").read_bytes(), DATA)
         self.assertIn("was resumed", out.getvalue())
 
+    def test_a_garbage_content_length_does_not_kill_the_download(self):
+        """Content-Length ² is no length: the body is read to EOF and the checksum decides."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_download(self.base + "/weird-length", Path(tmp),
+                                               sha256=hashlib.sha256(DATA).hexdigest()), 0)
+            self.assertEqual((Path(tmp) / "weird-length").read_bytes(), DATA)
+
+    def test_huge_content_length_counts_as_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_download(self.base + "/huge-length", Path(tmp),
+                                               sha256=hashlib.sha256(DATA).hexdigest()), 0)
+            self.assertEqual((Path(tmp) / "huge-length").read_bytes(), DATA)
+
     def test_no_target_at_all_is_a_clear_error(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ"):
             os.environ.pop("TUXUTIL_DOWNLOAD_URL", None)
@@ -390,6 +488,21 @@ class IsoDownloadTests(unittest.TestCase):
             folder = Path(tmp)
             self.assertEqual(self.run_download(self.base + "/dry.iso", folder), 0)
             self.assertEqual(list(folder.iterdir()), [])
+
+    def test_sha256_with_pasted_whitespace_is_accepted(self):
+        """A checksum pasted from a terminal or a web page often ends with a space or newline."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.assertEqual(self.run_download(self.base + "/a.iso", folder,
+                                               sha256=f"  {hashlib.sha256(DATA).hexdigest()}\n"), 0)
+            self.assertEqual((folder / "a.iso").read_bytes(), DATA)
+
+    def test_sha256_of_only_whitespace_is_refused(self):
+        """Stripping must not turn a blank --sha256 into "no checksum" and save an unverified file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.assertEqual(self.run_download(self.base + "/a.iso", folder, sha256="   "), 1)
+            self.assertFalse((folder / "a.iso").exists())
 
     def test_existing_file_requires_matching_checksum(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -410,6 +523,42 @@ class IsoDownloadTests(unittest.TestCase):
         self.assertTrue(all(set(row) == {"id", "name", "kind", "direct", "page", "notes"} for row in values))
         windows = next(row for row in values if row["kind"] == "windows")
         self.assertFalse(windows["direct"])
+
+
+class SafeNameTest(unittest.TestCase):
+    """The server-chosen file name must reduce to a bare, harmless name."""
+
+    def test_paths_and_backslashes_reduce_to_a_bare_name(self):
+        self.assertEqual(isodl._safe_name("dir/file.iso"), "file.iso")
+        self.assertEqual(isodl._safe_name("a\\b\\c.iso"), "c.iso")
+        self.assertEqual(isodl._safe_name("x%2Fname.iso"), "name.iso")
+
+    def test_control_characters_are_stripped(self):
+        self.assertEqual(isodl._safe_name("a\x00b\x7fc.iso"), "abc.iso")
+
+    def test_unusable_names_are_refused(self):
+        for bad in ("", ".", "..", "%2E%2E", "/"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                isodl._safe_name(bad)
+
+
+class TargetTest(unittest.TestCase):
+    def test_catalog_id_resolves_to_its_entry(self):
+        url, entry = isodl._target("arch")
+        self.assertIsNone(url)
+        self.assertEqual(entry["id"], "arch")
+
+    def test_a_non_direct_catalog_entry_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "no direct download"):
+            isodl._target("windows-11")
+
+    def test_a_plain_http_url_passes_through(self):
+        self.assertEqual(isodl._target("https://example.com/x.iso"), ("https://example.com/x.iso", None))
+
+    def test_other_schemes_and_bare_words_are_refused(self):
+        for bad in ("ftp://example.com/x.iso", "file:///etc/passwd", "just-a-name"):
+            with self.assertRaisesRegex(ValueError, "http", msg=bad):
+                isodl._target(bad)
 
 
 if __name__ == "__main__":

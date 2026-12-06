@@ -1,9 +1,9 @@
 """Write an ISO to a USB stick, safely.
 
 Whole disks only. The target must be removable or USB, and must not hold a
-system mount or swap. `flash write` checks again immediately before writing.
-The root re-exec (`flash _write`) repeats those checks, so they cannot be
-skipped by calling the writer directly.
+system mount, swap, or a zram writeback store. `flash write` checks again
+immediately before writing. The root re-exec (`flash _write`) repeats those
+checks, so they cannot be skipped by calling the writer directly.
 """
 import argparse
 import fcntl
@@ -84,7 +84,7 @@ def capture(cmd):
 
 
 def load_snapshot():
-    """Live lsblk (normal and inverse), findmnt, and swap devices.
+    """Live lsblk (normal and inverse), findmnt, swap devices, and zram writeback stores.
 
     Parent links come from both trees. ``lsblk -s`` is what resolves a mount
     on a LUKS/LVM/md/btrfs child back to the disk that holds it.
@@ -96,7 +96,42 @@ def load_snapshot():
         swaps = Path("/proc/swaps").read_text()
     except OSError as err:
         refuse(f"cannot read /proc/swaps: {err}")
-    return normal, inverse, mounts, swaps
+    return normal, inverse, mounts, swaps, zram_backing_devs()
+
+
+UNREADABLE_ZRAM = "unreadable zram backing_dev"
+
+
+def zram_backing_devs(root="/sys/block"):
+    """Device paths zram uses as writeback stores, one per configured zram device.
+
+    The kernel holds a backing device open: it shows no mount and no swap, so
+    nothing else in the snapshot places it on a disk. Missing, empty and
+    'none' entries mean no store; real paths are placed like any other device,
+    so a path under /dev/disk/by-id resolves through canon(). An entry we
+    cannot read could hide a store, so it comes back as UNREADABLE_ZRAM, which
+    places on no disk and therefore blocks them all.
+    """
+    found = []
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return found
+    except OSError:
+        return [UNREADABLE_ZRAM]
+    for name in names:
+        if not name.startswith("zram"):
+            continue
+        try:
+            value = (Path(root) / name / "backing_dev").read_text().strip()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            found.append(UNREADABLE_ZRAM)
+            continue
+        if value and value != "none":
+            found.append(value)
+    return found
 
 
 def walk(node):
@@ -205,12 +240,12 @@ def mount_labels(node):
     return labels
 
 
-def mounts_by_disk(devices, parents, findmnt_doc, swaps_text):
+def mounts_by_disk(devices, parents, findmnt_doc, swaps_text, zram_backing=()):
     """Map each whole disk to the mount targets that resolve onto it."""
     result = {}
     unresolved = set()
 
-    def add(dev, label):
+    def add(dev, label, loop_ok=True):
         if not dev or not label:
             return
         disks = ancestor_disks(dev, devices, parents)
@@ -218,7 +253,7 @@ def mounts_by_disk(devices, parents, findmnt_doc, swaps_text):
             result.setdefault(disk, set()).add(label)
         node = node_for(canon(dev), devices)
         # Loop and optical devices really have no disk under them.
-        if not disks and (node is None or node.get("type") not in ("loop", "rom")):
+        if not disks and (not loop_ok or node is None or node.get("type") not in ("loop", "rom")):
             unresolved.add(label)
 
     for mount in flatten_findmnt(findmnt_doc):
@@ -228,6 +263,11 @@ def mounts_by_disk(devices, parents, findmnt_doc, swaps_text):
             add(node.get("path"), label)
     for dev in parse_swaps(swaps_text):
         add(dev, "swap")
+    # A zram writeback store holds live data on a disk no mount or swap shows.
+    # One we cannot place blocks every disk, like any other unknown holder. A loop
+    # store counts too: its backing file may sit on a stick mounted under /mnt.
+    for dev in zram_backing or ():
+        add(dev, "zram writeback", loop_ok=False)
     # A mount we cannot place (say /dev/root) could be on any disk, so it blocks all of them.
     if unresolved:
         for path, node in devices.items():
@@ -309,9 +349,9 @@ def disk_id(node):
     return f"{size}:{model}:{serial}"
 
 
-def list_disks(normal, inverse, findmnt_doc, swaps_text):
+def list_disks(normal, inverse, findmnt_doc, swaps_text, zram_backing=()):
     devices, parents = build_topology(normal, inverse)
-    mounts = mounts_by_disk(devices, parents, findmnt_doc, swaps_text)
+    mounts = mounts_by_disk(devices, parents, findmnt_doc, swaps_text, zram_backing)
     rows = []
     seen = set()
     for node in walk_doc(normal):
@@ -356,14 +396,14 @@ def disks_holding_path(path, devices, parents, findmnt_doc):
     return ancestor_disks(best.get("source"), devices, parents)
 
 
-def reason_for(path, normal, inverse, findmnt_doc, swaps_text, iso=None):
+def reason_for(path, normal, inverse, findmnt_doc, swaps_text, zram_backing=(), iso=None):
     devices, parents = build_topology(normal, inverse)
     node = node_for(path, devices)
     if node is None:
         return "not a known disk"
     if node.get("type") != "disk":
         return "not a whole disk"
-    reason = disk_reason(node, mounts_by_disk(devices, parents, findmnt_doc, swaps_text).get(canon(path), set()))
+    reason = disk_reason(node, mounts_by_disk(devices, parents, findmnt_doc, swaps_text, zram_backing).get(canon(path), set()))
     if reason:
         return reason
     if iso and canon(path) in disks_holding_path(iso, devices, parents, findmnt_doc):
@@ -430,10 +470,7 @@ def prepare(iso, device, confirm, snapshot=None, expect_id=None):
     return {
         "iso": iso_real,
         "device": real,
-        "device_arg": device,
-        "confirm": confirm,
         "size": size,
-        "iso_size": iso_size,
         "block": block,
     }
 
@@ -754,13 +791,28 @@ def partition_and_format(target, block):
     if len(parts) != 1:
         refuse(f"expected one partition, sfdisk produced {len(parts)}")
     sector = int(table.get("sectorsize") or 512)
-    offset = int(parts[0]["start"]) * sector
+    mkfs_offset, offset = vfat_offset_arg(parts[0]["start"], sector)
     length = int(parts[0]["size"]) * sector
     # -I: the kernel still lists the old partitions (--no-tell-kernel), and mkfs would
     # refuse a disk with children. We already checked this target ourselves.
-    system.run(["mkfs.vfat", "-I", "-F", "32", "-n", "TUXUTIL", f"--offset={parts[0]['start']}",
+    system.run(["mkfs.vfat", "-I", "-F", "32", "-n", "TUXUTIL", f"--offset={mkfs_offset}",
                 target, str(length // 1024)])
     return offset, length
+
+
+def vfat_offset_arg(start, sector_size):
+    """Return (mkfs.vfat --offset, byte offset).
+
+    sfdisk's start and mkfs.vfat --offset both count the disk's logical
+    sectors. --offset is not a count of 512-byte sectors: mkfs multiplies it
+    by the sector size, so on a 4096-byte disk that conversion formats 56 MiB
+    past the partition. mtools still needs the byte offset.
+    """
+    sector_size = int(sector_size or 512)
+    start = int(start)
+    if sector_size < 512 or sector_size % 512:
+        refuse(f"unexpected sector size {sector_size}")
+    return start, start * sector_size
 
 
 def image_spec(target, offset):

@@ -12,6 +12,26 @@ from tuxutil import linuxiso
 from tuxutil.cli import main
 
 
+class BuildArgvTest(unittest.TestCase):
+    def test_dash_values_survive_the_inner_parse(self):
+        import argparse
+        def parse(argv):
+            parser = argparse.ArgumentParser()
+            linuxiso.register(parser.add_subparsers())
+            return parser.parse_args(argv)
+        first = parse(["linuxiso", "build", "./-in.iso", "--output=-out.iso", "--overlay=-ov",
+                       "--label=-L", "--kernel-arg=-quiet", "--add-pkg=-p", "--default-timeout=5"])
+        second = parse(linuxiso._build_argv(first))
+        for key in ("iso", "output", "overlay", "label", "kernel_arg", "add_pkg", "default_timeout"):
+            self.assertEqual(getattr(second, key), getattr(first, key), key)
+
+    def test_copy_tree_ends_options_before_paths(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(linuxiso, "run") as run:
+            linuxiso._copy_tree(Path("-ov"), Path(tmp) / "dst")
+        argv = run.call_args[0][0]
+        self.assertLess(argv.index("--"), argv.index("-ov/."))
+
+
 class DetectTest(unittest.TestCase):
     def layout(self, *paths):
         return linuxiso.detect_layout(list(paths))
@@ -265,16 +285,49 @@ class IsoMetadataTest(unittest.TestCase):
                   "-append_partition 2 0xef --interval:local_fs:2048d-4095d::'a.iso'\n")
         self.assertEqual(linuxiso.appended_partitions(report), [(2, "0xef", 2048 * 512, 2048 * 512)])
 
+    def test_md5sum_drops_a_line_that_names_itself(self):
+        # The stored digest covered the previous text, so md5sum -c failed the
+        # moment that line was rewritten.
+        old = "aaa  ./md5sum.txt\nbbb  ./casper/filesystem.squashfs\n"
+        new = linuxiso.render_md5sum(old, {"/casper/filesystem.squashfs": "ccc", "/md5sum.txt": "ddd"})
+        self.assertEqual(new, "ccc  ./casper/filesystem.squashfs\n")
+
     def test_md5sum_updates_only_changed_lines(self):
         old = "aaa  ./casper/filesystem.squashfs\nbbb  ./boot/grub/grub.cfg\n"
         new = linuxiso.update_md5sum(old, {"/casper/filesystem.squashfs": "ccc"})
         self.assertEqual(new, "ccc  ./casper/filesystem.squashfs\nbbb  ./boot/grub/grub.cfg\n")
+
+    def test_md5sum_line_without_a_filename_is_skipped(self):
+        # A truncated md5sum.txt (a digest with no file name) must not crash the build.
+        old = "aaa  ./casper/filesystem.squashfs\nbbb\n"
+        new = linuxiso.update_md5sum(old, {"/casper/filesystem.squashfs": "ccc"})
+        self.assertEqual(new, "ccc  ./casper/filesystem.squashfs\n")
 
     def test_signatures_of_changed_files_are_dropped(self):
         stale = linuxiso.stale_signature_paths(
             ["/arch/x86_64/airootfs.sfs.cms.sig", "/arch/x86_64/airootfs.sfs", "/other.sig"],
             {"/arch/x86_64/airootfs.sfs"})
         self.assertEqual(stale, ["/arch/x86_64/airootfs.sfs.cms.sig"])
+
+    def test_a_similar_kernel_s_sig_is_kept(self):
+        # /boot/vmlinuz changed; /boot/vmlinuz-lts.sig signs the unchanged -lts kernel.
+        stale = linuxiso.stale_signature_paths(
+            ["/boot/vmlinuz.sig", "/boot/vmlinuz-lts.sig", "/boot/vmlinuz-lts"],
+            {"/boot/vmlinuz"})
+        self.assertEqual(stale, ["/boot/vmlinuz.sig"])
+
+    def test_the_lz_initrd_s_sig_is_kept(self):
+        # /casper/initrd changed; /casper/initrd.lz.sig signs the unchanged initrd.lz.
+        stale = linuxiso.stale_signature_paths(
+            ["/casper/initrd", "/casper/initrd.lz.sig"],
+            {"/casper/initrd"})
+        self.assertEqual(stale, [])
+
+    def test_a_changed_file_s_ipxe_sig_is_dropped(self):
+        stale = linuxiso.stale_signature_paths(
+            ["/arch/x86_64/airootfs.sfs", "/arch/x86_64/airootfs.sfs.ipxe.sig"],
+            {"/arch/x86_64/airootfs.sfs"})
+        self.assertEqual(stale, ["/arch/x86_64/airootfs.sfs.ipxe.sig"])
 
     def test_options_json_shape(self):
         out = StringIO()
@@ -285,6 +338,19 @@ class IsoMetadataTest(unittest.TestCase):
         self.assertNotIn("-o", [spec["flag"] for spec in specs])
         for spec in specs:
             self.assertLessEqual({"flag", "type", "label", "help", "default", "choices"}, set(spec))
+
+    def test_options_list_every_build_flag(self):
+        """options --json describes every build option, so the GUI never misses one."""
+        import argparse
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        linuxiso.register(sub)
+        build = sub.choices["linuxiso"]._subparsers._group_actions[0].choices["build"]
+        accepted = {arg for action in build._actions for arg in action.option_strings
+                    if arg.startswith("--")} - {"--help", "--output"}
+        listed = {spec["flag"] for spec in linuxiso.option_specs()}
+        self.assertEqual(accepted - listed, set())
+        self.assertEqual(listed - accepted, set())
 
 
 class ImageSymlinkTest(unittest.TestCase):
@@ -372,7 +438,7 @@ class IdentityHostsTest(unittest.TestCase):
         linuxiso._apply_identity(root, SimpleNamespace(overlay=None, hostname="mint", first_boot=None))
         self.assertEqual(hosts.read_text(), "127.0.0.1\tlocalhost\n127.0.1.10 printer.lan\n127.0.1.1\tmint\n")
 
-    def test_a_loopback_line_with_only_the_hostname_is_dropped(self):
+    def test_a_loopback_line_with_only_the_hostname_keeps_localhost(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name) / "root"
@@ -380,7 +446,7 @@ class IdentityHostsTest(unittest.TestCase):
         hosts = root / "etc/hosts"
         hosts.write_text("127.0.0.1\tmint\n::1\tlocalhost\n")
         linuxiso._apply_identity(root, SimpleNamespace(overlay=None, hostname="mint", first_boot=None))
-        self.assertEqual(hosts.read_text(), "::1\tlocalhost\n127.0.1.1\tmint\n")
+        self.assertEqual(hosts.read_text(), "127.0.0.1\tlocalhost\n::1\tlocalhost\n127.0.1.1\tmint\n")
 
     def test_hostname_localhost_keeps_the_loopback_line(self):
         tmp = tempfile.TemporaryDirectory()
@@ -394,6 +460,93 @@ class IdentityHostsTest(unittest.TestCase):
 
     def test_guess_arch_arm64(self):
         self.assertEqual(linuxiso.guess_arch(["/EFI/boot/bootaa64.efi", "/casper/vmlinuz"]), "aarch64")
+
+
+class SniffImageTest(unittest.TestCase):
+    """The live-root image kind comes from its first bytes, before any tool runs."""
+
+    def test_magics(self):
+        self.assertEqual(linuxiso.sniff_image(b""), "unknown")
+        self.assertEqual(linuxiso.sniff_image(b"random garbage"), "unknown")
+        self.assertEqual(linuxiso.sniff_image(linuxiso.SQUASH_MAGIC + b"\0" * 100), "squashfs")
+        head = bytearray(1028)
+        head[1024:1028] = linuxiso.EROFS_MAGIC
+        self.assertEqual(linuxiso.sniff_image(bytes(head)), "erofs")
+        # The erofs magic only counts at offset 1024 of a superblock-sized head.
+        self.assertEqual(linuxiso.sniff_image(linuxiso.EROFS_MAGIC), "unknown")
+        head = bytearray(linuxiso.EXT4_MAGIC_OFF + 2)
+        head[linuxiso.EXT4_MAGIC_OFF:linuxiso.EXT4_MAGIC_OFF + 2] = b"\x53\xef"
+        self.assertEqual(linuxiso.sniff_image(bytes(head)), "ext4")
+
+
+class CasperLayersTest(unittest.TestCase):
+    def test_full_chain_is_bottom_to_top(self):
+        paths = ["/casper/minimal.standard.live.squashfs", "/casper/minimal.squashfs",
+                 "/casper/minimal.standard.squashfs", "/casper/other.squashfs"]
+        self.assertEqual(linuxiso.casper_layers(paths), [
+            "/casper/minimal.squashfs",
+            "/casper/minimal.standard.squashfs",
+            "/casper/minimal.standard.live.squashfs",
+        ])
+
+    def test_an_incomplete_chain_falls_back_to_a_shorter_one(self):
+        paths = ["/casper/minimal.standard.live.squashfs", "/casper/minimal.squashfs"]
+        self.assertEqual(linuxiso.casper_layers(paths), ["/casper/minimal.squashfs"])
+
+    def test_only_the_top_layer_means_no_chain(self):
+        self.assertEqual(linuxiso.casper_layers(["/casper/minimal.standard.live.squashfs"]), [])
+
+    def test_squashfs_outside_casper_is_ignored(self):
+        self.assertEqual(linuxiso.casper_layers(["/live/filesystem.squashfs"]), [])
+
+
+class LabelCarrierTest(unittest.TestCase):
+    """Only small boot files may carry the volume label rewrite."""
+
+    def test_boot_configs_and_efi_images_are_carriers(self):
+        for path in ("/boot/grub/grub.cfg", "/boot/isolinux/isolinux.cfg",
+                     "/boot/syslinux/syslinux.cfg", "/boot/loader/loader.conf",
+                     "/boot/loader/entries/boot.conf", "/boot/x86_64-efi/grub.cfg",
+                     "/EFI/BOOT/efi.img", "/boot/eltorito.img", "/EFI/BOOT/bootx64.efi"):
+            self.assertTrue(linuxiso.is_label_carrier(path), path)
+
+    def test_kernels_images_and_plain_files_are_not(self):
+        for path in ("/boot/vmlinuz-6.1", "/boot/initrd.img", "/casper/filesystem.squashfs",
+                     "/boot/module.ko", "/docs/readme.txt"):
+            self.assertFalse(linuxiso.is_label_carrier(path), path)
+
+
+class CmdBuildValidationTest(unittest.TestCase):
+    """cmd_build rejects control characters in --label and --kernel-arg, but not spaces."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.iso = Path(tmp.name) / "in.iso"
+        self.iso.write_bytes(b"x")
+        self.out = Path(tmp.name) / "out.iso"
+
+    def args(self, **kw):
+        return SimpleNamespace(**{"iso": str(self.iso), "output": str(self.out), "label": "",
+                                  "hostname": "", "kernel_arg": None, "default_timeout": None,
+                                  "overlay": None, "first_boot": None, **kw})
+
+    def test_label_with_a_control_character_is_rejected(self):
+        with self.assertRaises(SystemExit) as ctx:
+            linuxiso.cmd_build(self.args(label="bad\x07label"))
+        self.assertIn("control character", str(ctx.exception))
+
+    def test_kernel_arg_with_del_is_rejected(self):
+        with self.assertRaises(SystemExit) as ctx:
+            linuxiso.cmd_build(self.args(kernel_arg=["quiet splash\x7f"]))
+        self.assertIn("control character", str(ctx.exception))
+
+    def test_spaces_are_allowed(self):
+        # Past the control-character check the build stops at the (patched) tool check.
+        with patch.object(linuxiso.system, "require_tools", side_effect=SystemExit("stop-here")):
+            with self.assertRaises(SystemExit) as ctx:
+                linuxiso.cmd_build(self.args(label="my iso", kernel_arg=["console=ttyS0 quiet splash"]))
+        self.assertEqual(str(ctx.exception), "stop-here")
 
 
 if __name__ == "__main__":

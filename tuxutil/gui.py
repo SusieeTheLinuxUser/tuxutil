@@ -2,6 +2,7 @@
 
 A frontend over the CLI: runs tuxutil's CLI via QProcess and reads stdout.
 """
+import html
 import json
 import os
 import shlex
@@ -61,11 +62,31 @@ def get_cli_base_cmd():
 
 
 def split_password(args):
-    """Take --password's value out of argv, where other processes can read it in /proc."""
-    if "--password" not in args:
-        return args, ""
-    i = args.index("--password")
-    return args[:i] + args[i + 2:], args[i + 1]
+    """Take --password's value out of argv, where other processes can read it in /proc.
+
+    Covers --password VALUE and --password=VALUE, a flag left without a value,
+    and repeats: every occurrence leaves argv, and the last value wins, which
+    is how argparse would have read it.
+    """
+    password = ""
+    kept = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--password":
+            if i + 1 < len(args):
+                password = args[i + 1]
+                i += 2
+            else:
+                password = ""  # a bare flag at the end has no value, like argparse sees it
+                i += 1
+        elif isinstance(arg, str) and arg.startswith("--password="):
+            password = arg.split("=", 1)[1]
+            i += 1
+        else:
+            kept.append(arg)
+            i += 1
+    return kept, password
 
 
 def mask_command_for_log(cmd):
@@ -107,15 +128,26 @@ def mask_command_for_log(cmd):
 
 def format_size(size_bytes):
     """Format bytes into human-readable string (e.g. 29.8 GB)."""
-    if not size_bytes or size_bytes <= 0:
+    if not size_bytes:
         return "0 B"
     units = ["B", "KB", "MB", "GB", "TB", "PB"]
-    size = float(size_bytes)
+    try:
+        size = float(size_bytes)
+    except (TypeError, ValueError, OverflowError):
+        # ponytail: not a number at all (or past float's range), so show the raw value.
+        return f"{size_bytes} B"
+    if size <= 0:
+        return "0 B"
     for unit in units:
         if size < 1024.0 or unit == "PB":
             return f"{int(size)} {unit}" if unit in ("B", "KB") else f"{size:.1f} {unit}"
         size /= 1024.0
     return f"{size_bytes} B"
+
+
+def positional(path):
+    """Make a hand-typed path safe as an argparse positional: '-x.iso' reads as a flag, './-x.iso' does not."""
+    return f"./{path}" if path.startswith("-") else path
 
 
 THEMES = {
@@ -326,6 +358,8 @@ if HAS_PYSIDE6:
 
             for opt in self.schema:
                 flag = opt.get("flag", "")
+                if not flag:
+                    continue  # a schema row without a flag has nothing to collect
                 otype = opt.get("type", "str")
                 label_txt = opt.get("label", flag)
                 help_txt = opt.get("help", "")
@@ -383,6 +417,8 @@ if HAS_PYSIDE6:
                     lw = QListWidget()
                     lw.setFixedHeight(92)
                     lw.setAccessibleName(label_txt)
+                    # Cleared list with a non-empty default means "explicitly empty", sent as flag=.
+                    lw.default_had_items = isinstance(default_val, list) and bool(default_val)
                     if isinstance(default_val, list):
                         for item in default_val:
                             lw.addItem(str(item))
@@ -437,16 +473,30 @@ if HAS_PYSIDE6:
                 elif ftype == "choice":
                     val = widget.currentText().strip()
                     if val:
-                        args.extend([flag, val])
+                        if val.startswith("-"):
+                            args.append(f"{flag}={val}")  # space form would read as a flag
+                        else:
+                            args.extend([flag, val])
                 elif ftype in ("str", "path"):
-                    val = widget.text().strip()
+                    val = widget.text()
+                    # A password must reach the CLI exactly as typed; other fields lose stray whitespace.
+                    if "password" not in flag.lower():
+                        val = val.strip()
                     if val:
-                        args.extend([flag, val])
+                        if val.startswith("-"):
+                            args.append(f"{flag}={val}")  # space form would read as a flag
+                        else:
+                            args.extend([flag, val])
                 elif ftype == "list":
                     for i in range(widget.count()):
                         val = widget.item(i).text().strip()
                         if val:
-                            args.extend([flag, val])
+                            if val.startswith("-"):
+                                args.append(f"{flag}={val}")
+                            else:
+                                args.extend([flag, val])
+                    if not widget.count() and getattr(widget, "default_had_items", False):
+                        args.append(f"{flag}=")
             return args
 
     class CatalogTab(QWidget):
@@ -457,6 +507,7 @@ if HAS_PYSIDE6:
             self.main_win = main_win
             self.catalog_type = catalog_type  # "apps" or "tweaks"
             self.raw_data = []
+            self._catalog_seq = 0  # bumped per load; an older answer arriving late is dropped
 
             layout = QVBoxLayout(self)
             layout.setContentsMargins(24, 20, 24, 16)
@@ -545,8 +596,12 @@ if HAS_PYSIDE6:
 
         def load_catalog(self):
             self.banner.setVisible(False)
+            self._catalog_seq += 1
+            seq = self._catalog_seq
 
             def on_done(exit_code, stdout, stderr):
+                if seq != self._catalog_seq:
+                    return  # a newer refresh superseded this answer
                 if exit_code != 0:
                     self.banner.show_error(
                         f"{self.catalog_type.capitalize()} Backend Error",
@@ -561,6 +616,12 @@ if HAS_PYSIDE6:
                         f"Failed to parse backend output: {e}\nRaw output: {stdout[:250]}",
                     )
                     return
+                if not isinstance(data, list) or not all(isinstance(it, dict) for it in data):
+                    self.banner.show_error(
+                        f"{self.catalog_type.capitalize()} Backend Error",
+                        f"{self.catalog_type} list --json should return a JSON list of items, got {type(data).__name__}.",
+                    )
+                    return
                 self.raw_data = data
                 self.populate_tree(data)
 
@@ -573,7 +634,7 @@ if HAS_PYSIDE6:
             self.cat_combo.clear()
             self.cat_combo.addItem("All Categories")
 
-            categories = sorted({it.get("category", "General").capitalize() for it in items})
+            categories = sorted({str(it.get("category") or "General").capitalize() for it in items})
             for cat in categories:
                 self.cat_combo.addItem(cat)
             if current_cat in categories:
@@ -592,14 +653,15 @@ if HAS_PYSIDE6:
                 cat_nodes[cat] = c_item
 
             for it in items:
-                parent = cat_nodes.get(it.get("category", "General").capitalize())
+                parent = cat_nodes.get(str(it.get("category") or "General").capitalize())
                 if not parent:
                     continue
 
                 node = QTreeWidgetItem()
-                node.setText(0, f"{it.get('name', '')} ({it.get('id', '')})")
+                node.setText(0, f"{it.get('name') or ''} ({it.get('id') or ''})")
                 node.setToolTip(0, node.text(0))
                 node.setData(0, Qt.UserRole, it)
+                desc = str(it.get("description") or "")
 
                 available = it.get("available", True)
 
@@ -607,19 +669,19 @@ if HAS_PYSIDE6:
                     inst = it.get("installed", False)
                     node.setText(1, "Yes" if inst else "No")
                     node.setText(2, "Yes" if available else "No (Distro)")
-                    node.setText(3, it.get("description", ""))
+                    node.setText(3, desc)
                     if inst:
                         node.setForeground(1, QColor(C["ok"]))
-                    node.setToolTip(3, it.get("description", ""))
+                    node.setToolTip(3, desc)
                 else:
-                    risk = (it.get("risk") or "low").upper()
+                    risk = str(it.get("risk") or "low").upper()
                     node.setText(1, risk)
                     applied = it.get("applied")
                     node.setText(2, "Yes" if applied is True else ("No" if applied is False else "Unknown"))
                     node.setText(3, "Yes" if available else f"No ({it.get('reason') or 'Unsupported'})")
-                    node.setText(4, it.get("description", ""))
+                    node.setText(4, desc)
 
-                    node.setToolTip(4, it.get("description", ""))
+                    node.setToolTip(4, desc)
                     node.setForeground(1, QColor(C[{"HIGH": "err", "MEDIUM": "warn"}.get(risk, "ok")]))
 
                     if applied is True:
@@ -665,14 +727,16 @@ if HAS_PYSIDE6:
                         child.setCheckState(0, state)
 
         def get_selected_ids(self):
-            ids = []
+            ids, seen = [], set()
             for i in range(self.tree.topLevelItemCount()):
                 cat_item = self.tree.topLevelItem(i)
                 for j in range(cat_item.childCount()):
                     child = cat_item.child(j)
                     if child.checkState(0) == Qt.Checked:
                         d = child.data(0, Qt.UserRole)
-                        if d and d.get("id"):
+                        # a catalog with a duplicated id must not send that id twice
+                        if d and isinstance(d.get("id"), str) and d["id"] and d["id"] not in seen:
+                            seen.add(d["id"])
                             ids.append(d["id"])
             return ids
 
@@ -700,6 +764,7 @@ if HAS_PYSIDE6:
             self.main_win = main_win
             self.flavor = flavor  # "winiso" or "linuxiso"
             self.dynamic_form = None
+            self._options_failed = False
 
             outer = QVBoxLayout(self)
             outer.setContentsMargins(0, 0, 0, 0)
@@ -831,6 +896,11 @@ if HAS_PYSIDE6:
                     entries = json.loads(stdout) if exit_code == 0 else []
                 except ValueError:
                     entries = []
+                # This picker degrades quietly like the exit/parse paths above: a wrong
+                # shape or non-object entry shows an empty combo, never a crash.
+                if not isinstance(entries, list):
+                    entries = []
+                entries = [e for e in entries if isinstance(e, dict) and e.get("id")]
                 kind = "windows" if self.flavor == "winiso" else "linux"
                 self.download_combo.clear()
                 for entry in entries:
@@ -939,6 +1009,7 @@ if HAS_PYSIDE6:
                 self.load_download_catalog()
 
             def on_done(exit_code, stdout, stderr):
+                self._options_failed = True  # until a new form is in place; Retry reloads options
                 if exit_code != 0:
                     self.banner.show_error(
                         f"{self.flavor} Options Error",
@@ -950,13 +1021,26 @@ if HAS_PYSIDE6:
                 except Exception as e:
                     self.banner.show_error("Invalid Options JSON", f"{e}\n{stdout[:200]}")
                     return
+                if not isinstance(options, list) or not all(isinstance(o, dict) for o in options):
+                    self.banner.show_error(
+                        "Invalid Options JSON",
+                        f"options --json should return a JSON list of option objects, got {type(options).__name__}.",
+                    )
+                    return
 
+                # Build the new form first: the old one is torn down only once it exists.
+                try:
+                    form = DynamicFormWidget(options)
+                except Exception as e:
+                    self.banner.show_error("Invalid Options JSON", f"Could not build the options form: {e}")
+                    return
                 if self.dynamic_form:
                     self.options_layout.removeWidget(self.dynamic_form)
                     self.dynamic_form.deleteLater()
 
-                self.dynamic_form = DynamicFormWidget(options)
+                self.dynamic_form = form
                 self.options_layout.addWidget(self.dynamic_form)
+                self._options_failed = False
 
             self.main_win.run_cli_query([self.flavor, "options", "--json"], on_done)
 
@@ -994,7 +1078,9 @@ if HAS_PYSIDE6:
 
         def on_retry(self):
             # The banner also reports options failures, which on_refresh_info alone cannot recover.
-            if self.dynamic_form is None:
+            # Hide the old error first: with no ISO path on_refresh_info returns before hiding it.
+            self.banner.setVisible(False)
+            if self.dynamic_form is None or self._options_failed:
                 self.load_options()
             self.on_refresh_info()
 
@@ -1022,24 +1108,43 @@ if HAS_PYSIDE6:
                     if self.flavor == "linuxiso":
                         self.btn_build.setEnabled(False)
                     return
+                if not isinstance(data, dict):
+                    self.banner.show_error(
+                        "Invalid ISO Info JSON",
+                        f"info --json should return a JSON object, got {type(data).__name__}.",
+                    )
+                    if self.flavor == "linuxiso":
+                        self.btn_build.setEnabled(False)
+                    return
+
+                editions = data.get("editions", [])
+                if self.flavor == "winiso" and not isinstance(editions, list):
+                    # checked before the group shows: the old ISO's rows must not appear for this one
+                    self.banner.show_error(
+                        "Invalid ISO Info JSON",
+                        f"'editions' should be a JSON list, got {type(editions).__name__}.",
+                    )
+                    return
 
                 self.info_group.setVisible(True)
                 if self.flavor == "winiso":
                     self.editions_tree.clear()
-                    for ed in data.get("editions", []):
+                    for ed in editions:
+                        if not isinstance(ed, dict):
+                            continue
                         item = QTreeWidgetItem([
                             str(ed.get("index", "")),
-                            ed.get("name", "Unknown"),
-                            ed.get("arch", ""),
-                            ed.get("build", ""),
+                            str(ed.get("name") or "Unknown"),
+                            str(ed.get("arch") or ""),
+                            str(ed.get("build") or ""),
                             format_size(ed.get("size_bytes", 0)),
                         ])
                         self.editions_tree.addTopLevelItem(item)
                 else:
-                    self.lbl_family.setText(data.get("family", "Unknown"))
-                    self.lbl_arch.setText(data.get("arch", "Unknown"))
+                    self.lbl_family.setText(str(data.get("family") or "Unknown"))
+                    self.lbl_arch.setText(str(data.get("arch") or "Unknown"))
                     notes = data.get("notes", "")
-                    self.lbl_notes.setText(notes or "No notes provided.")
+                    self.lbl_notes.setText(str(notes) if notes else "No notes provided.")
                     supported = bool(data.get("supported", False))
 
                     # Hard rule: Show notes and block Build when supported is false
@@ -1053,7 +1158,7 @@ if HAS_PYSIDE6:
                         self.btn_build.setEnabled(False)
                         self.banner.show_error("ISO Not Supported", f"This Linux ISO cannot be customized.\nNotes: {notes}")
 
-            self.main_win.run_cli_query([self.flavor, "info", path, "--json"], on_done)
+            self.main_win.run_cli_query([self.flavor, "info", positional(path), "--json"], on_done)
 
         def on_build_clicked(self):
             iso_path = self.iso_path_edit.text().strip()
@@ -1066,10 +1171,12 @@ if HAS_PYSIDE6:
                 return
 
             opts = self.dynamic_form.collect_args() if self.dynamic_form else []
-            cmd = [self.flavor, "build", iso_path, "-o", out_path, *opts]
+            if out_path.startswith("-"):  # '-o -out.iso' would read as a flag; the =-form binds it
+                cmd = [self.flavor, "build", positional(iso_path), f"-o={out_path}", *opts]
+            else:
+                cmd = [self.flavor, "build", positional(iso_path), "-o", out_path, *opts]
 
             def on_success():
-                self.main_win.last_built_iso = out_path
                 self.main_win.flash_iso_edit.setText(out_path)
 
             title = "Building Windows ISO" if self.flavor == "winiso" else "Building Linux ISO"
@@ -1082,10 +1189,12 @@ if HAS_PYSIDE6:
             super().__init__()
             self.active_process = None
             self.active_job_is_flash = False
-            self.last_built_iso = ""
             self.last_saved_path = ""
             self._active_queries = set()
             self._closing = False
+            # bumped per load; an older answer arriving late is dropped
+            self._doctor_seq = 0
+            self._flash_list_seq = 0
 
             self.setWindowTitle("TuxUtil")
             self.resize(1000, 720)
@@ -1266,8 +1375,12 @@ if HAS_PYSIDE6:
 
         def load_doctor_info(self):
             self.doctor_banner.setVisible(False)
+            self._doctor_seq += 1
+            seq = self._doctor_seq
 
             def on_done(exit_code, stdout, stderr):
+                if seq != self._doctor_seq:
+                    return  # a newer refresh superseded this answer
                 if exit_code != 0:
                     self.doctor_banner.show_error(
                         "Doctor Command Failed",
@@ -1279,22 +1392,38 @@ if HAS_PYSIDE6:
                 except Exception as e:
                     self.doctor_banner.show_error("Invalid JSON", f"{e}\n{stdout[:200]}")
                     return
+                if not isinstance(data, dict):
+                    self.doctor_banner.show_error(
+                        "Unexpected doctor output",
+                        f"doctor --json should return a JSON object, got {type(data).__name__}.",
+                    )
+                    return
+                missing = data.get("missing", [])
+                if not isinstance(missing, list) or not all(isinstance(t, str) for t in missing):
+                    self.doctor_banner.show_error(
+                        "Unexpected doctor output",
+                        f"doctor --json should return 'missing' as a list of tool names, got {missing!r}.",
+                    )
+                    return
 
-                self.lbl_distro_name.setText(data.get("name", "Unknown"))
-                self.lbl_distro_family.setText(data.get("family", "Unknown"))
-                self.lbl_distro_id.setText(data.get("id", "Unknown"))
-                self.lbl_sidebar_distro.setText(data.get("name", ""))
+                self.lbl_distro_name.setText(str(data.get("name") or "Unknown"))
+                self.lbl_distro_family.setText(str(data.get("family") or "Unknown"))
+                self.lbl_distro_id.setText(str(data.get("id") or "Unknown"))
+                self.lbl_sidebar_distro.setText(str(data.get("name") or ""))
 
-                tux = data.get("tuxutil") or {}
+                tux = data.get("tuxutil")
+                if not isinstance(tux, dict):
+                    tux = {}
                 if tux.get("update_available"):
+                    latest = html.escape(str(tux.get("latest") or ""))
+                    url = html.escape(str(tux.get("update_url") or ""))
                     self.lbl_update.setText(
-                        f"tuxutil {tux.get('latest')} is out — "
-                        f"<a href='{tux.get('update_url')}'>release page</a>")
+                        f"tuxutil {latest} is out — "
+                        f"<a href='{url}'>release page</a>")
                     self.lbl_update.setVisible(True)
                 else:
                     self.lbl_update.setVisible(False)
 
-                missing = data.get("missing", [])
                 self.tools_list.clear()
                 if not missing:
                     self.lbl_tools_status.setText("All required tools are installed.")
@@ -1409,8 +1538,12 @@ if HAS_PYSIDE6:
         def load_flash_devices(self):
             self.flash_banner.setVisible(False)
             self.confirm_input.clear()
+            self._flash_list_seq += 1
+            seq = self._flash_list_seq
 
             def on_done(exit_code, stdout, stderr):
+                if seq != self._flash_list_seq:
+                    return  # a newer refresh superseded this answer
                 # stale refresh: the flash owns the window, the list reloads on the next refresh
                 if self.active_process is not None and self.active_job_is_flash:
                     return
@@ -1425,6 +1558,18 @@ if HAS_PYSIDE6:
                 except Exception as e:
                     self.flash_banner.show_error("Invalid Device List JSON", f"{e}\n{stdout[:200]}")
                     return
+                if not isinstance(devices, list) or not all(isinstance(d, dict) for d in devices):
+                    self.flash_banner.show_error(
+                        "Invalid Device List JSON",
+                        f"flash list --json should return a JSON list of devices, got {type(devices).__name__}.",
+                    )
+                    return
+                if any(d.get("path") is not None and not isinstance(d.get("path"), str) for d in devices):
+                    self.flash_banner.show_error(
+                        "Invalid Device List JSON",
+                        "flash list --json gave a device whose path is not text.",
+                    )
+                    return
 
                 self.raw_devices = devices
                 self.device_combo.blockSignals(True)
@@ -1432,11 +1577,11 @@ if HAS_PYSIDE6:
 
                 first_safe = -1
                 for idx, dev in enumerate(devices):
-                    path = dev.get("path", "")
-                    model = dev.get("model", "Drive")
+                    path = dev.get("path") or ""
+                    model = dev.get("model") or "Drive"
                     size = format_size(dev.get("size_bytes", 0))
                     safe = dev.get("safe", False)
-                    reason = dev.get("reason", "")
+                    reason = dev.get("reason") or ""
 
                     if safe:
                         self.device_combo.addItem(f"{model} — {path} ({size})", dev)
@@ -1468,12 +1613,12 @@ if HAS_PYSIDE6:
 
             dev = self.raw_devices[idx]
             safe = dev.get("safe", False)
-            path = dev.get("path", "")
-            model = dev.get("model", "Drive")
+            path = dev.get("path") or ""
+            model = dev.get("model") or "Drive"
             size = format_size(dev.get("size_bytes", 0))
 
             if not safe:
-                reason = dev.get("reason", "Drive is protected or unsafe")
+                reason = dev.get("reason") or "Drive is protected or unsafe"
                 self.lbl_selected_device.setText(f"{path} can't be used: {reason}.")
                 self.lbl_confirm_prompt.setText("Plug in a USB drive and click Refresh Devices.")
                 self.confirm_input.setEnabled(False)
@@ -1503,7 +1648,7 @@ if HAS_PYSIDE6:
                 self.btn_flash_write.setEnabled(False)
                 return False
 
-            expected_path = dev.get("path", "").strip()
+            expected_path = (dev.get("path") or "").strip()
             typed = self.confirm_input.text().strip()
 
             # Hard rule: Flash button MUST stay disabled until an ISO exists on disk,
@@ -1523,14 +1668,14 @@ if HAS_PYSIDE6:
                 return
 
             iso_path = self.flash_iso_edit.text().strip()
-            device_path = dev.get("path", "").strip()
+            device_path = (dev.get("path") or "").strip()
             typed = self.confirm_input.text().strip()
             if typed != device_path:
                 QMessageBox.critical(self, "Confirmation Mismatch", f"Confirmation must exactly match {device_path}.")
                 return
 
             # Hard rule: Passing `--confirm` is only ever done after that typed confirmation.
-            cmd = ["flash", "write", iso_path, device_path, "--confirm", device_path, "--cancel-on-eof"]
+            cmd = ["flash", "write", positional(iso_path), device_path, "--confirm", device_path, "--cancel-on-eof"]
             # The disk picked, not just its path: a stick swapped since the list was read is refused.
             if dev.get("id"):
                 cmd += ["--expect-id", dev["id"]]

@@ -1,0 +1,963 @@
+//! Distro detection, command running, privilege escalation, external tool checks.
+//! Port of `tuxutil/system.py` — keep behavior identical (docs/rust-port-plan.md §5).
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+// Global --dry-run: run() prints commands instead of executing them.
+static DRY_RUN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_dry_run(value: bool) {
+    DRY_RUN.store(value, Ordering::SeqCst);
+}
+
+pub fn dry_run() -> bool {
+    DRY_RUN.load(Ordering::SeqCst)
+}
+
+/// family -> command prefix that installs packages non-interactively.
+pub fn install_cmd(family: &str) -> Option<&'static [&'static str]> {
+    Some(match family {
+        "arch" => &["pacman", "-S", "--needed", "--noconfirm"],
+        "debian" => &["apt-get", "install", "-y"],
+        "fedora" => &["dnf", "install", "-y"],
+        "suse" => &["zypper", "-n", "install"],
+        "void" => &["xbps-install", "-y"],
+        "alpine" => &["apk", "add"],
+        "solus" => &["eopkg", "install", "-y"],
+        "gentoo" => &["emerge", "--noreplace"],
+        _ => return None,
+    })
+}
+
+pub fn remove_cmd(family: &str) -> Option<&'static [&'static str]> {
+    Some(match family {
+        "arch" => &["pacman", "-Rns", "--noconfirm"],
+        "debian" => &["apt-get", "remove", "-y"],
+        "fedora" => &["dnf", "remove", "-y"],
+        "suse" => &["zypper", "-n", "remove"],
+        "void" => &["xbps-remove", "-y"],
+        "alpine" => &["apk", "del"],
+        "solus" => &["eopkg", "remove", "-y"],
+        "gentoo" => &["emerge", "--depclean"],
+        _ => return None,
+    })
+}
+
+/// family -> update commands, one argv each.
+pub fn update_cmds(family: &str) -> Option<&'static [&'static [&'static str]]> {
+    Some(match family {
+        "arch" => &[&["pacman", "-Syu", "--noconfirm"]],
+        "debian" => &[&["apt-get", "update"], &["apt-get", "dist-upgrade", "-y"]],
+        "fedora" => &[&["dnf", "upgrade", "-y"]],
+        "suse" => &[&["zypper", "-n", "dup"]],
+        "void" => &[&["xbps-install", "-Syu"]],
+        "alpine" => &[&["apk", "upgrade", "-U"]],
+        "solus" => &[&["eopkg", "upgrade", "-y"]],
+        "gentoo" => &[&["emerge", "--sync"], &["emerge", "-uDN", "@world"]],
+        _ => return None,
+    })
+}
+
+/// Every family that has an install command also has remove and update ones.
+pub const FAMILIES: &[&str] = &[
+    "arch", "debian", "fedora", "suse", "void", "alpine", "solus", "gentoo",
+];
+
+/// ID / ID_LIKE tokens -> family. Anything derived names its parent in ID_LIKE.
+pub fn family_of_token(token: &str) -> Option<&'static str> {
+    Some(match token {
+        "arch" | "archlinux" | "cachyos" | "manjaro" | "endeavouros" | "garuda" => "arch",
+        "debian" | "ubuntu" | "linuxmint" | "pop" | "zorin" | "kali" => "debian",
+        "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "nobara" => "fedora",
+        "suse" | "opensuse" | "opensuse-tumbleweed" | "opensuse-leap" | "sles" => "suse",
+        "void" => "void",
+        "alpine" => "alpine",
+        "solus" => "solus",
+        "gentoo" => "gentoo",
+        "nixos" => "nixos",
+        _ => return None,
+    })
+}
+
+/// Probed when os-release is missing or names nothing we know.
+pub const PKG_BINARIES: &[(&str, &str)] = &[
+    ("pacman", "arch"),
+    ("apt-get", "debian"),
+    ("dnf", "fedora"),
+    ("zypper", "suse"),
+    ("xbps-install", "void"),
+    ("apk", "alpine"),
+    ("eopkg", "solus"),
+    ("emerge", "gentoo"),
+];
+
+/// External tool -> package per family (no override/default = the tool's own name).
+/// (family-specific overrides, default package) for each tool in TOOL_PACKAGES.
+fn tool_spec(
+    tool: &str,
+) -> (
+    &'static [(&'static str, &'static str)],
+    Option<&'static str>,
+) {
+    match tool {
+        // 7z reads UDF. xorriso only sees the ISO9660 bridge on Microsoft ISOs.
+        "7z" => (
+            &[
+                ("arch", "7zip"),
+                ("debian", "p7zip-full"),
+                ("fedora", "p7zip-plugins"),
+                ("suse", "7zip"),
+                ("alpine", "7zip"),
+                ("void", "7zip"),
+            ],
+            None,
+        ),
+        "wimlib-imagex" => (
+            &[
+                ("arch", "wimlib"),
+                ("debian", "wimtools"),
+                ("fedora", "wimlib-utils"),
+                ("suse", "wimtools"),
+                ("alpine", "wimlib"),
+                ("void", "wimlib"),
+            ],
+            None,
+        ),
+        "mksquashfs" | "unsquashfs" => (&[], Some("squashfs-tools")),
+        "sfdisk" => (&[("debian", "fdisk")], Some("util-linux")),
+        "mkfs.vfat" => (&[], Some("dosfstools")),
+        "mcopy" | "mdir" => (&[], Some("mtools")),
+        "lsblk" | "unshare" => (&[], Some("util-linux")),
+        "newuidmap" | "newgidmap" => (
+            &[
+                ("debian", "uidmap"),
+                ("fedora", "shadow-utils"),
+                ("alpine", "shadow-subids"),
+            ],
+            Some("shadow"),
+        ),
+        "qemu-system-x86_64" => (
+            &[
+                ("arch", "qemu-full"),
+                ("debian", "qemu-system-x86"),
+                ("fedora", "qemu-system-x86"),
+                ("suse", "qemu-x86"),
+            ],
+            None,
+        ),
+        _ => (&[], None), // xorriso, flatpak: {}
+    }
+}
+
+/// The package that provides `tool` on `family` (missing family = tool name).
+pub fn tool_package(tool: &str, family: &str) -> String {
+    let (overrides, default) = tool_spec(tool);
+    overrides
+        .iter()
+        .find(|(f, _)| *f == family)
+        .map(|(_, p)| *p)
+        .or(default)
+        .unwrap_or(tool)
+        .to_string()
+}
+
+/// Every external tool `doctor` checks (the keys of TOOL_PACKAGES).
+pub fn known_tools() -> &'static [&'static str] {
+    &[
+        "xorriso",
+        "wimlib-imagex",
+        "mksquashfs",
+        "unsquashfs",
+        "sfdisk",
+        "mkfs.vfat",
+        "mcopy",
+        "mdir",
+        "lsblk",
+        "unshare",
+        "newuidmap",
+        "newgidmap",
+        "flatpak",
+        "qemu-system-x86_64",
+        "7z",
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Distro {
+    pub id: String,
+    pub name: String,
+    pub family: String, // key of install_cmd(), "nixos", or "unknown"
+}
+
+/// POSIX-shell word splitting like Python's shlex.split: quotes group, a
+/// backslash escapes outside single quotes. None on an unbalanced quote.
+fn shlex_split(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut chars = text.chars();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_word = false;
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                word.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            match c {
+                '"' => in_double = false,
+                '\\' => match chars.next() {
+                    // Inside double quotes a backslash only escapes " and \ (POSIX shell).
+                    Some(e @ ('"' | '\\')) => word.push(e),
+                    Some(other) => {
+                        word.push('\\');
+                        word.push(other);
+                    }
+                    None => return None,
+                },
+                _ => word.push(c),
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                has_word = true;
+            }
+            '"' => {
+                in_double = true;
+                has_word = true;
+            }
+            // A trailing backslash is a broken line (shlex raises; caller skips it).
+            '\\' => {
+                let escaped = chars.next()?;
+                word.push(escaped);
+                has_word = true;
+            }
+            c if c.is_whitespace() => {
+                if has_word {
+                    words.push(std::mem::take(&mut word));
+                    has_word = false;
+                }
+            }
+            _ => {
+                word.push(c);
+                has_word = true;
+            }
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    if has_word {
+        words.push(word);
+    }
+    Some(words)
+}
+
+pub fn parse_os_release(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || !line.contains('=') {
+            continue;
+        }
+        let (key, val) = line.split_once('=').unwrap();
+        // An unbalanced quote skips the broken line instead of failing detection.
+        if let Some(parts) = shlex_split(val) {
+            out.insert(
+                key.to_string(),
+                parts.into_iter().next().unwrap_or_default(),
+            );
+        }
+    }
+    out
+}
+
+/// Look up a binary on PATH, like shutil.which.
+pub fn which(binary: &str) -> Option<PathBuf> {
+    which_in(binary, std::env::var_os("PATH")?)
+}
+
+pub fn which_in(binary: &str, path: std::ffi::OsString) -> Option<PathBuf> {
+    if binary.contains('/') {
+        let p = PathBuf::from(binary);
+        return is_executable(&p).then_some(p);
+    }
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(binary);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Read os-release, map ID then ID_LIKE to a family, then probe package managers.
+pub fn detect_from(os_release: &str) -> Distro {
+    let info = std::fs::read_to_string(os_release)
+        .map(|text| parse_os_release(&text))
+        .unwrap_or_default();
+    detect_with(&info, |binary| which(binary).is_some())
+}
+
+pub fn detect() -> Distro {
+    // TUXUTIL_OS_RELEASE is a test hook (the Python tests mock detect() instead).
+    let path = std::env::var("TUXUTIL_OS_RELEASE").unwrap_or_else(|_| "/etc/os-release".into());
+    detect_from(&path)
+}
+
+fn detect_with(info: &HashMap<String, String>, has_binary: impl Fn(&str) -> bool) -> Distro {
+    let ident = info
+        .get("ID")
+        .map(|s| s.to_lowercase())
+        .unwrap_or_else(|| "unknown".into());
+    let name = info
+        .get("PRETTY_NAME")
+        .cloned()
+        .unwrap_or_else(|| ident.clone());
+    let mut tokens = vec![ident.clone()];
+    tokens.extend(
+        info.get("ID_LIKE")
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|s| s.to_string()),
+    );
+    for token in &tokens {
+        if let Some(family) = family_of_token(token) {
+            return Distro {
+                id: ident,
+                name,
+                family: family.to_string(),
+            };
+        }
+    }
+    for (binary, family) in PKG_BINARIES {
+        if has_binary(binary) {
+            return Distro {
+                id: ident,
+                name,
+                family: family.to_string(),
+            };
+        }
+    }
+    Distro {
+        id: ident,
+        name,
+        family: "unknown".into(),
+    }
+}
+
+pub fn missing_tools(tools: &[&str]) -> Vec<String> {
+    tools
+        .iter()
+        .filter(|t| which(t).is_none())
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Err(message) when external tools are absent, like Python's SystemExit.
+pub fn require_tools(tools: &[&str]) -> Result<(), String> {
+    let missing = missing_tools(tools);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let family = detect().family;
+    let mut pkgs: Vec<String> = missing.iter().map(|t| tool_package(t, &family)).collect();
+    pkgs.sort();
+    pkgs.dedup();
+    Err(format!(
+        "Missing tools: {}. Install packages: {} (or run: tuxutil doctor --install)",
+        missing.join(", "),
+        pkgs.join(" ")
+    ))
+}
+
+fn euid() -> u32 {
+    #[cfg(unix)]
+    unsafe {
+        libc::geteuid()
+    }
+    #[cfg(not(unix))]
+    {
+        1000
+    }
+}
+
+/// Prefix cmd so it runs as root: nothing if root, pkexec on a desktop, else sudo/doas.
+pub fn as_root(cmd: Vec<String>) -> Result<Vec<String>, String> {
+    let desktop = std::env::var_os("DISPLAY").or_else(|| std::env::var_os("WAYLAND_DISPLAY"));
+    as_root_impl(cmd, euid(), desktop.is_some(), dry_run(), |b| {
+        which(b).is_some()
+    })
+}
+
+fn as_root_impl(
+    cmd: Vec<String>,
+    euid: u32,
+    desktop: bool,
+    dry_run: bool,
+    has: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, String> {
+    if euid == 0 {
+        return Ok(cmd);
+    }
+    let mut out = Vec::new();
+    if desktop && has("pkexec") {
+        out.push("pkexec".to_string());
+    } else if has("sudo") {
+        out.push("sudo".to_string());
+    } else if has("doas") {
+        out.push("doas".to_string());
+    } else if dry_run {
+        // Dry-run prints the command as it would run; no escalation needed to print it.
+        return Ok(cmd);
+    } else {
+        return Err("Need root but found no pkexec, sudo or doas.".to_string());
+    }
+    out.extend(cmd);
+    Ok(out)
+}
+
+/// POSIX single-quote one word, like shlex.quote.
+pub fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+    {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Join an argv into one shell-quoted string, like shlex.join.
+pub fn shell_join(cmd: &[String]) -> String {
+    cmd.iter()
+        .map(|a| shell_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One escalation for every command in cmds, joined with && (the one shell exception).
+pub fn as_root_all(cmds: &[Vec<String>]) -> Result<Vec<String>, String> {
+    let script = cmds
+        .iter()
+        .map(|c| shell_join(c))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    as_root(vec!["sh".to_string(), "-c".to_string(), script])
+}
+
+/// What a finished command looks like.
+#[derive(Debug, Clone)]
+pub struct Output {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Output {
+    fn empty() -> Self {
+        Output {
+            code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+    fn not_found() -> Self {
+        Output {
+            code: 127,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum RunError {
+    /// The binary is not on PATH (Python's FileNotFoundError).
+    NotFound(String),
+    /// check=true and the command exited non-zero (Python's CalledProcessError).
+    Failed { code: i32, cmd: Vec<String> },
+}
+
+/// Run an external command, echoing it. Honors DRY_RUN. Never uses a shell.
+pub fn run(cmd: &[String], check: bool, capture: bool) -> Result<Output, RunError> {
+    // Captured commands feed --json listings, so their echo must stay off stdout.
+    let line = format!("$ {}", shell_join(cmd));
+    if capture {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    } else {
+        let _ = writeln!(std::io::stdout(), "{line}");
+        let _ = std::io::stdout().flush();
+    }
+    if dry_run() {
+        return Ok(Output::empty());
+    }
+    let mut command = Command::new(&cmd[0]);
+    command.args(&cmd[1..]);
+    if capture {
+        command.stdout(Stdio::piped());
+    }
+    let output = match command.output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(RunError::NotFound(cmd[0].clone()));
+        }
+        Err(_) => return Ok(Output::not_found()),
+    };
+    let code = output.status.code().unwrap_or(1);
+    let out = Output {
+        code,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    };
+    if check && code != 0 {
+        return Err(RunError::Failed {
+            code,
+            cmd: cmd.to_vec(),
+        });
+    }
+    Ok(out)
+}
+
+/// Run a read-only command and return its result. Never dry-runs and never raises.
+pub fn query(cmd: &[String], timeout: Duration) -> Output {
+    let mut command = Command::new(&cmd[0]);
+    command
+        .args(&cmd[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = match command.spawn() {
+        Ok(c) => c,
+        Err(_) => return Output::not_found(),
+    };
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(output)) => Output {
+            code: output.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        },
+        // Timed out or the wait failed: same answer Python gives (127).
+        _ => {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+            Output::not_found()
+        }
+    }
+}
+
+/// Write a temporary path beside `path`; commit() replaces path only on success.
+/// Like Python's atomic_output(): the old file survives a failed block.
+pub struct AtomicOutput {
+    path: PathBuf,
+    partial: PathBuf,
+    committed: bool,
+}
+
+impl AtomicOutput {
+    pub fn new(path: &Path) -> std::io::Result<Self> {
+        let partial = format!("{}.{}.partial", path.display(), std::process::id());
+        let partial = PathBuf::from(partial);
+        let _ = std::fs::remove_file(&partial);
+        Ok(AtomicOutput {
+            path: path.to_path_buf(),
+            partial,
+            committed: false,
+        })
+    }
+
+    pub fn partial(&self) -> &Path {
+        &self.partial
+    }
+
+    pub fn commit(mut self) -> std::io::Result<()> {
+        std::fs::rename(&self.partial, &self.path)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicOutput {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.partial);
+        }
+    }
+}
+
+/// The machine-readable progress line, clamped to the 0-100 the GUI expects.
+pub fn progress_line(percent: i64, message: &str) -> String {
+    let clamped = percent.clamp(0, 100);
+    format!("@progress {clamped} {message}")
+}
+
+pub fn progress(percent: i64, message: &str) {
+    println!("{}", progress_line(percent, message));
+    let _ = std::io::stdout().flush();
+}
+
+/// Argv prefix that re-invokes this binary, e.g. under pkexec. The Rust binary
+/// is self-contained, so unlike Python's `python -I -c ...` no path is needed.
+pub fn self_cmd() -> Vec<String> {
+    vec![std::env::current_exe()
+        .expect("current_exe")
+        .to_string_lossy()
+        .into_owned()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Env-mutating tests (PATH, DISPLAY, DRY_RUN) must not run concurrently.
+    /// A poisoned lock is fine: the panicking test already reported its failure.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tuxutil-sys-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Run f with PATH replaced by just the stub dir, so probes see only stubs.
+    fn with_path<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+        let old = std::env::var_os("PATH").unwrap_or_default();
+        std::env::set_var("PATH", dir.as_os_str());
+        let out = f();
+        std::env::set_var("PATH", old);
+        out
+    }
+
+    #[test]
+    fn parse_os_release_quoted_values_and_comments() {
+        let got = parse_os_release("# c\nNAME=\"Foo Bar\"\nID=foo\nEMPTY=\n");
+        assert_eq!(got.get("NAME").unwrap(), "Foo Bar");
+        assert_eq!(got.get("ID").unwrap(), "foo");
+        assert_eq!(got.get("EMPTY").unwrap(), "");
+    }
+
+    #[test]
+    fn parse_os_release_skips_unbalanced_quote() {
+        let got = parse_os_release("ID=arch\nPRETTY_NAME=\"Foo\n");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got.get("ID").unwrap(), "arch");
+    }
+
+    #[test]
+    fn detect_maps_families() {
+        let cases = [
+            ("ID=cachyos\nID_LIKE=arch\n", "arch"),
+            ("ID=ubuntu\nID_LIKE=debian\n", "debian"),
+            ("ID=somederivative\nID_LIKE=\"ubuntu debian\"\n", "debian"),
+            ("ID=nobara\nID_LIKE=\"rhel fedora\"\n", "fedora"),
+            (
+                "ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n",
+                "suse",
+            ),
+            ("ID=nixos\n", "nixos"),
+        ];
+        let tmp = TempDir::new("detect");
+        for (i, (text, family)) in cases.iter().enumerate() {
+            let f = tmp.path().join(format!("os-release-{i}"));
+            std::fs::write(&f, text).unwrap();
+            assert_eq!(detect_from(f.to_str().unwrap()).family, *family, "{text}");
+        }
+    }
+
+    #[test]
+    fn detect_falls_back_to_probed_package_manager() {
+        let _g = env_lock();
+        let tmp = TempDir::new("probe");
+        write_stub(tmp.path(), "apt-get", "exit 0");
+        let f = tmp.path().join("os-release");
+        std::fs::write(&f, "ID=weirddistro\nPRETTY_NAME=\"Weird Linux\"\n").unwrap();
+        let got = with_path(tmp.path(), || detect_from(f.to_str().unwrap()));
+        assert_eq!(
+            (got.id.as_str(), got.name.as_str(), got.family.as_str()),
+            ("weirddistro", "Weird Linux", "debian")
+        );
+    }
+
+    #[test]
+    fn detect_missing_file_and_no_manager_is_unknown() {
+        let _g = env_lock();
+        let tmp = TempDir::new("empty");
+        let got = with_path(tmp.path(), || detect_from("/nonexistent-os-release"));
+        assert_eq!(
+            (got.id.as_str(), got.family.as_str()),
+            ("unknown", "unknown")
+        );
+    }
+
+    #[test]
+    fn tool_package_lookup() {
+        assert_eq!(tool_package("wimlib-imagex", "debian"), "wimtools");
+        assert_eq!(tool_package("mksquashfs", "arch"), "squashfs-tools");
+        assert_eq!(tool_package("xorriso", "fedora"), "xorriso");
+        assert_eq!(tool_package("sfdisk", "debian"), "fdisk");
+        assert_eq!(tool_package("sfdisk", "arch"), "util-linux");
+    }
+
+    #[test]
+    fn every_family_can_update_install_remove() {
+        for family in FAMILIES {
+            assert!(install_cmd(family).is_some(), "{family} install");
+            assert!(remove_cmd(family).is_some(), "{family} remove");
+            assert!(update_cmds(family).is_some(), "{family} update");
+        }
+        assert!(install_cmd("nixos").is_none());
+        assert!(update_cmds("unknown").is_none());
+    }
+
+    #[test]
+    fn shell_join_quotes_like_shlex() {
+        let cmd: Vec<String> = ["sh", "-c", "apt-get update && apt-get dist-upgrade -y"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            shell_join(&cmd),
+            "sh -c 'apt-get update && apt-get dist-upgrade -y'"
+        );
+        let cmd: Vec<String> = ["ufw", "allow", "22/tcp"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(shell_join(&cmd), "ufw allow 22/tcp");
+        let cmd: Vec<String> = vec!["echo".into(), "it's".into()];
+        assert_eq!(shell_join(&cmd), "echo 'it'\\''s'");
+    }
+
+    #[test]
+    fn as_root_all_joins_commands_under_one_escalation() {
+        let cmds = vec![
+            vec!["ufw".to_string(), "allow".to_string(), "22/tcp".to_string()],
+            vec![
+                "ufw".to_string(),
+                "--force".to_string(),
+                "enable".to_string(),
+            ],
+        ];
+        let got = as_root_all_impl(&cmds, 1000, false, true, |b| b == "sudo").unwrap();
+        assert_eq!(
+            got,
+            vec!["sudo", "sh", "-c", "ufw allow 22/tcp && ufw --force enable"]
+        );
+    }
+
+    fn as_root_all_impl(
+        cmds: &[Vec<String>],
+        euid: u32,
+        desktop: bool,
+        dry_run: bool,
+        has: impl Fn(&str) -> bool + Clone,
+    ) -> Result<Vec<String>, String> {
+        let script = cmds
+            .iter()
+            .map(|c| shell_join(c))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        as_root_impl(
+            vec!["sh".into(), "-c".into(), script],
+            euid,
+            desktop,
+            dry_run,
+            has,
+        )
+    }
+
+    #[test]
+    fn as_root_picks_escalation() {
+        let cmd = vec!["cmd".to_string(), "--flag".to_string()];
+        // root needs no prefix
+        assert_eq!(
+            as_root_impl(cmd.clone(), 0, false, false, |_| false).unwrap(),
+            cmd
+        );
+        // desktop with pkexec prefers pkexec over sudo
+        let got = as_root_impl(cmd.clone(), 1000, true, false, |b| {
+            b == "pkexec" || b == "sudo"
+        })
+        .unwrap();
+        assert_eq!(got, vec!["pkexec", "cmd", "--flag"]);
+        // headless falls back to sudo then doas
+        assert_eq!(
+            as_root_impl(cmd.clone(), 1000, false, false, |b| b == "sudo").unwrap(),
+            vec!["sudo", "cmd", "--flag"]
+        );
+        assert_eq!(
+            as_root_impl(cmd.clone(), 1000, false, false, |b| b == "doas").unwrap(),
+            vec!["doas", "cmd", "--flag"]
+        );
+        // none available: error unless dry-run
+        assert!(as_root_impl(cmd.clone(), 1000, false, false, |_| false).is_err());
+        assert_eq!(
+            as_root_impl(cmd.clone(), 1000, false, true, |_| false).unwrap(),
+            vec!["cmd", "--flag"]
+        );
+    }
+
+    #[test]
+    fn dry_run_run_prints_and_does_not_execute() {
+        let _g = env_lock();
+        set_dry_run(true);
+        // A binary that does not exist is fine under dry-run: nothing runs.
+        let cmd = vec!["no-such-binary-xyz".to_string(), "arg".to_string()];
+        let out = run(&cmd, true, false).unwrap();
+        assert_eq!(out.code, 0);
+        set_dry_run(false);
+    }
+
+    #[test]
+    fn run_executes_and_reports_failures() {
+        let _g = env_lock();
+        let tmp = TempDir::new("run");
+        write_stub(tmp.path(), "stub-ok", "echo hi; exit 0");
+        write_stub(tmp.path(), "stub-bad", "exit 3");
+        let ok = vec!["stub-ok".to_string()];
+        let bad = vec!["stub-bad".to_string()];
+        with_path(tmp.path(), || {
+            let out = run(&ok, true, true).unwrap();
+            assert_eq!(out.code, 0);
+            assert_eq!(out.stdout.trim(), "hi");
+            // check=false reports the code instead of failing
+            let out = run(&bad, false, false).unwrap();
+            assert_eq!(out.code, 3);
+            // check=true maps to RunError::Failed
+            match run(&bad, true, false) {
+                Err(RunError::Failed { code, cmd }) => {
+                    assert_eq!(code, 3);
+                    assert_eq!(cmd, bad);
+                }
+                other => panic!("expected Failed, got {other:?}"),
+            }
+            // a missing binary is NotFound, not a zero exit
+            match run(&["no-such-binary-xyz".to_string()], true, false) {
+                Err(RunError::NotFound(name)) => assert_eq!(name, "no-such-binary-xyz"),
+                other => panic!("expected NotFound, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn query_always_runs_even_under_dry_run() {
+        // The plan requires this: query must execute with dry-run enabled
+        // (a stub tool on PATH proves it ran), so --dry-run listings still read disks.
+        let _g = env_lock();
+        let tmp = TempDir::new("query");
+        write_stub(tmp.path(), "stub-query", "echo q-out");
+        write_stub(tmp.path(), "stub-slow", "sleep 5");
+        set_dry_run(true);
+        let out = with_path(tmp.path(), || {
+            let out = query(&["stub-query".to_string()], Duration::from_secs(5));
+            assert_eq!(out.code, 0);
+            assert_eq!(out.stdout.trim(), "q-out");
+            // missing binary: 127, never an error
+            let out = query(&["no-such-binary-xyz".to_string()], Duration::from_secs(5));
+            assert_eq!(out.code, 127);
+            // timeout: killed, 127
+            let out = query(&["stub-slow".to_string()], Duration::from_millis(200));
+            assert_eq!(out.code, 127);
+            out
+        });
+        set_dry_run(false);
+        assert_eq!(out.code, 127);
+    }
+
+    #[test]
+    fn progress_line_is_clamped_to_the_contract_range() {
+        assert_eq!(progress_line(150, "high"), "@progress 100 high");
+        assert_eq!(progress_line(-5, "low"), "@progress 0 low");
+        assert_eq!(progress_line(42, "mid"), "@progress 42 mid");
+    }
+
+    #[test]
+    fn atomic_output_keeps_old_file_until_commit() {
+        let tmp = TempDir::new("atomic");
+        let out = tmp.path().join("out.iso");
+        std::fs::write(&out, "old").unwrap();
+        {
+            let ao = AtomicOutput::new(&out).unwrap();
+            std::fs::write(ao.partial(), "half").unwrap();
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "old");
+            drop(ao); // failed block: partial removed, old file kept
+        }
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        {
+            let ao = AtomicOutput::new(&out).unwrap();
+            std::fs::write(ao.partial(), "new").unwrap();
+            ao.commit().unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+}

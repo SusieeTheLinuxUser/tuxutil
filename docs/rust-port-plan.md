@@ -1,6 +1,8 @@
 # Rust port plan for TuxUtil
 
-Status: plan only. Nothing here is implemented yet. The Python app stays the shipping
+Status: phases 0-1 (crate skeleton, CI Rust job, `system.rs`, CLI, doctor/update,
+read-only listings, dry-run plans) land as stacked PRs from `feat/rust-port-*`
+branches; later phases are not implemented yet. The Python app stays the shipping
 app until the phases below are done and cut over.
 
 Why: TuxUtil is the only Python app left, and the rule for this user's apps is

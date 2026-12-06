@@ -1,0 +1,41 @@
+//! Integration tests for the phase-0 binary: same assertions the Python
+//! tests make, driven through the compiled binary (CARGO_BIN_EXE_tuxutil).
+
+use std::process::Command;
+
+fn tuxutil(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_tuxutil"))
+        .args(args)
+        .output()
+        .expect("run tuxutil")
+}
+
+#[test]
+fn version_is_bare_like_argparse() {
+    let out = tuxutil(&["--version"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "0.2.7\n");
+}
+
+#[test]
+fn version_works_with_dry_run() {
+    let out = tuxutil(&["--dry-run", "--version"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "0.2.7\n");
+}
+
+#[test]
+fn no_arguments_prints_help_and_exits_2() {
+    // Python opens the GUI with no arguments; the Rust GUI is phase 6.
+    let out = tuxutil(&[]);
+    assert_eq!(out.status.code(), Some(2));
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("--dry-run"), "{help}");
+}
+
+#[test]
+fn unknown_subcommand_is_a_usage_error() {
+    let out = tuxutil(&["frobnicate"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected argument"));
+}

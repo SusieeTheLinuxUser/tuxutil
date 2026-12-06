@@ -40,6 +40,11 @@ winiso options --json, linuxiso options --json:
 ```
 `options --json` describes every `build` option, so the GUI generates its forms from data and new options never need GUI changes.
 
+## Rust port
+- The Rust crate at the repo root (`Cargo.toml`, `src/`, `tests/*.rs`) is the port described in [docs/rust-port-plan.md](docs/rust-port-plan.md). Until the cutover PR the Python package above stays the shipping app and both live side by side; `apps.json`/`tweaks.json` are shared data files read by both.
+- CI runs both suites (`python -m unittest ...` and `cargo test` + clippy + fmt); `ci-ok` requires both jobs. Locally: `nice -n 19 env -u LD_LIBRARY_PATH CARGO_BUILD_JOBS=4 cargo test` and `cargo clippy --all-targets -- -D warnings`.
+- Rust integration tests in `tests/test_*.rs` drive the compiled binary (`env!("CARGO_BIN_EXE_tuxutil")`); pure logic gets unit tests in the modules. Same constraint: no root, no ISOs, no network, stub executables on `PATH` only. `TUXUTIL_OS_RELEASE` points `system::detect` at a fixture file (the Python tests mock `detect()` instead).
+
 ## Code style
 Smallest thing that works. No unrequested abstractions, no new dependencies, no scaffolding for later. Mark deliberate shortcuts with a `ponytail:` comment naming the limit. Non-trivial logic gets a small `unittest` in `tests/test_<module>.py`. Tests must pass in CI with no root, no ISOs and no network.
 

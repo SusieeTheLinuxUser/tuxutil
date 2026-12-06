@@ -306,10 +306,16 @@ pub fn which_in(binary: &str, path: std::ffi::OsString) -> Option<PathBuf> {
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::ffi::OsStrExt;
+        // access(X_OK) checks the *current user's* execute permission, like
+        // shutil.which; the raw mode bits would pass for any x bit at all.
+        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
         std::fs::metadata(path)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .map(|m| m.is_file())
             .unwrap_or(false)
+            && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
     }
     #[cfg(not(unix))]
     {
@@ -675,10 +681,13 @@ pub fn progress(percent: i64, message: &str) {
 /// Argv prefix that re-invokes this binary, e.g. under pkexec. The Rust binary
 /// is self-contained, so unlike Python's `python -I -c ...` no path is needed.
 pub fn self_cmd() -> Vec<String> {
-    vec![std::env::current_exe()
-        .expect("current_exe")
-        .to_string_lossy()
-        .into_owned()]
+    let exe = std::env::current_exe().expect("current_exe");
+    match exe.to_str() {
+        Some(s) => vec![s.to_string()],
+        // A non-UTF-8 binary path cannot go into a String argv; /proc/self/exe
+        // always names the real executable in the re-invoked (root) process.
+        None => vec!["/proc/self/exe".to_string()],
+    }
 }
 
 #[cfg(test)]

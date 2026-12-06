@@ -3,6 +3,7 @@
 
 use clap::{CommandFactory, Parser, Subcommand};
 
+use crate::selfupdate;
 use crate::system::{self, RunError};
 
 #[derive(Parser)]
@@ -23,7 +24,30 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
-enum Commands {}
+enum Commands {
+    /// show distro and missing external tools
+    Doctor {
+        #[arg(long)]
+        json: bool,
+        /// install missing tools
+        #[arg(long)]
+        install: bool,
+    },
+    /// update the system and flatpaks
+    Update,
+}
+
+/// A handler error: a plain message (Python's SystemExit, exit 1) or a failed command.
+pub enum CliErr {
+    Msg(String),
+    Run(RunError),
+}
+
+impl From<RunError> for CliErr {
+    fn from(e: RunError) -> Self {
+        CliErr::Run(e)
+    }
+}
 
 /// Map a command failure to the one stderr line and exit code Python prints.
 pub fn map_run_error(err: &RunError) -> (i32, String) {
@@ -39,16 +63,85 @@ pub fn map_run_error(err: &RunError) -> (i32, String) {
     }
 }
 
-/// Run a command handler, mapping errors exactly like Python's cli.main().
-pub fn dispatch(result: Result<i32, RunError>) -> i32 {
-    match result {
-        Ok(code) => code,
-        Err(ref e) => {
-            let (code, msg) = map_run_error(e);
-            eprintln!("{msg}");
-            code
+fn cmd_doctor(distro: &system::Distro, json: bool, install: bool) -> Result<i32, CliErr> {
+    let missing = system::missing_tools(system::known_tools());
+    let tux = selfupdate::status();
+    if json {
+        let value = serde_json::json!({
+            "id": distro.id,
+            "name": distro.name,
+            "family": distro.family,
+            "missing": missing,
+            "tuxutil": tux,
+        });
+        println!("{}", serde_json::to_string(&value).unwrap());
+        return Ok(0);
+    }
+    println!("Distro: {} (family: {})", distro.name, distro.family);
+    println!(
+        "Missing tools: {}",
+        if missing.is_empty() {
+            "none".into()
+        } else {
+            missing.join(", ")
+        }
+    );
+    println!("{}", selfupdate::describe(&tux));
+    if install && !missing.is_empty() {
+        let install_cmd = system::install_cmd(&distro.family).ok_or_else(|| {
+            CliErr::Msg(format!(
+                "Don't know how to install packages on family '{}'.",
+                distro.family
+            ))
+        })?;
+        let mut pkgs: Vec<String> = missing
+            .iter()
+            .map(|t| system::tool_package(t, &distro.family))
+            .collect();
+        pkgs.sort();
+        pkgs.dedup();
+        let mut cmd: Vec<String> = install_cmd.iter().map(|s| s.to_string()).collect();
+        cmd.extend(pkgs);
+        let root = system::as_root(cmd).map_err(CliErr::Msg)?;
+        system::run(&root, true, false)?;
+    }
+    Ok(0)
+}
+
+fn cmd_update(distro: &system::Distro) -> Result<i32, CliErr> {
+    match system::update_cmds(&distro.family) {
+        Some(cmds) => {
+            let cmds: Vec<Vec<String>> = cmds
+                .iter()
+                .map(|c| c.iter().map(|s| s.to_string()).collect())
+                .collect();
+            let joined = system::as_root_all(&cmds).map_err(CliErr::Msg)?;
+            system::run(&joined, true, false)?;
+        }
+        None => {
+            // NixOS is recognized, and an unknown distro too, but neither has an update
+            // command. Exiting 0 here looked like a finished update that never ran.
+            eprintln!(
+                "Don't know how to update packages on family '{}'.",
+                distro.family
+            );
+            if system::which("flatpak").is_none() {
+                return Ok(1);
+            }
         }
     }
+    if system::which("flatpak").is_some() {
+        system::run(
+            &[
+                "flatpak".to_string(),
+                "update".to_string(),
+                "-y".to_string(),
+            ],
+            true,
+            false,
+        )?;
+    }
+    Ok(0)
 }
 
 pub fn main() -> i32 {
@@ -58,15 +151,60 @@ pub fn main() -> i32 {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    match cli.command {
-        // Phase 0: no subcommands yet. Python opens the GUI here; the Rust GUI
-        // is phase 6, so for now no arguments prints the help.
-        None => {
-            let mut cmd = Cli::command();
-            let _ = cmd.print_help();
-            eprintln!();
-            2
+    let Some(command) = cli.command else {
+        // Python opens the GUI with no arguments; the Rust GUI is phase 6.
+        let mut cmd = Cli::command();
+        let _ = cmd.print_help();
+        eprintln!();
+        return 2;
+    };
+    let result = match command {
+        Commands::Doctor { json, install } => cmd_doctor(&system::detect(), json, install),
+        Commands::Update => cmd_update(&system::detect()),
+    };
+    match result {
+        Ok(code) => code,
+        Err(CliErr::Msg(msg)) => {
+            eprintln!("{msg}");
+            1
         }
-        Some(_) => unreachable!("no subcommands in phase 0"),
+        Err(CliErr::Run(ref e)) => {
+            let (code, msg) = map_run_error(e);
+            eprintln!("{msg}");
+            code
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_failure_is_one_line() {
+        let err = RunError::Failed {
+            code: 2,
+            cmd: vec!["ufw".into(), "allow".into(), "22/tcp".into()],
+        };
+        let (code, msg) = map_run_error(&err);
+        assert_eq!(code, 2);
+        assert_eq!(msg, "Command failed (exit 2): ufw allow 22/tcp");
+    }
+
+    #[test]
+    fn missing_command_is_one_line() {
+        let (code, msg) = map_run_error(&RunError::NotFound("ufw".into()));
+        assert_eq!(code, 127);
+        assert_eq!(msg, "Command not found (exit 127): ufw");
+    }
+
+    #[test]
+    fn signal_exit_maps_to_1() {
+        let err = RunError::Failed {
+            code: -15,
+            cmd: vec!["x".into()],
+        };
+        let (code, _) = map_run_error(&err);
+        assert_eq!(code, 1);
     }
 }

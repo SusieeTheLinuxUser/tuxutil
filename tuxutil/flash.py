@@ -245,7 +245,7 @@ def mounts_by_disk(devices, parents, findmnt_doc, swaps_text, zram_backing=()):
     result = {}
     unresolved = set()
 
-    def add(dev, label):
+    def add(dev, label, loop_ok=True):
         if not dev or not label:
             return
         disks = ancestor_disks(dev, devices, parents)
@@ -253,7 +253,7 @@ def mounts_by_disk(devices, parents, findmnt_doc, swaps_text, zram_backing=()):
             result.setdefault(disk, set()).add(label)
         node = node_for(canon(dev), devices)
         # Loop and optical devices really have no disk under them.
-        if not disks and (node is None or node.get("type") not in ("loop", "rom")):
+        if not disks and (not loop_ok or node is None or node.get("type") not in ("loop", "rom")):
             unresolved.add(label)
 
     for mount in flatten_findmnt(findmnt_doc):
@@ -264,9 +264,10 @@ def mounts_by_disk(devices, parents, findmnt_doc, swaps_text, zram_backing=()):
     for dev in parse_swaps(swaps_text):
         add(dev, "swap")
     # A zram writeback store holds live data on a disk no mount or swap shows.
-    # One we cannot place blocks every disk, like any other unknown holder.
+    # One we cannot place blocks every disk, like any other unknown holder. A loop
+    # store counts too: its backing file may sit on a stick mounted under /mnt.
     for dev in zram_backing or ():
-        add(dev, "zram writeback")
+        add(dev, "zram writeback", loop_ok=False)
     # A mount we cannot place (say /dev/root) could be on any disk, so it blocks all of them.
     if unresolved:
         for path, node in devices.items():

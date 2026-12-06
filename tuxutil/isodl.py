@@ -302,7 +302,8 @@ def cmd_download(args):
                     length = response.headers.get("Content-Length")
                     # isdecimal, not isdigit: "²" passes isdigit but int() would crash the run;
                     # a length we cannot read counts as no length (http.client then reads to EOF).
-                    total = int(length) if length and length.isdecimal() else None
+                    length = (length or "").strip()
+                    total = int(length) if length.isdecimal() else None
                 if total is not None:
                     free = shutil.disk_usage(folder).free
                     needed = max(0, total - offset)

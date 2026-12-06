@@ -411,7 +411,15 @@ fn euid() -> u32 {
 
 /// Prefix cmd so it runs as root: nothing if root, pkexec on a desktop, else sudo/doas.
 pub fn as_root(cmd: Vec<String>) -> Result<Vec<String>, String> {
-    let desktop = std::env::var_os("DISPLAY").or_else(|| std::env::var_os("WAYLAND_DISPLAY"));
+    // An empty DISPLAY="" is not a desktop session (Python's `or` treats it as unset).
+    let desktop = std::env::var("DISPLAY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("WAYLAND_DISPLAY")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
     as_root_impl(cmd, euid(), desktop.is_some(), dry_run(), |b| {
         which(b).is_some()
     })
@@ -524,20 +532,46 @@ pub fn run(cmd: &[String], check: bool, capture: bool) -> Result<Output, RunErro
     let mut command = Command::new(&cmd[0]);
     command.args(&cmd[1..]);
     if capture {
+        // Like Python's stdout=PIPE: only stdout is captured; stdin/stderr inherit.
         command.stdout(Stdio::piped());
     }
-    let output = match command.output() {
-        Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(RunError::NotFound(cmd[0].clone()));
+    // capture=false inherits every stream, so the child's progress reaches the terminal.
+    let (code, stdout, stderr) = if capture {
+        match command.output() {
+            Ok(o) => (o.status.code().unwrap_or(1), Some(o.stdout), Some(o.stderr)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RunError::NotFound(cmd[0].clone()));
+            }
+            // e.g. no execute permission: Python raises and exits 1; do the same, one line.
+            Err(_) => {
+                return Err(RunError::Failed {
+                    code: 1,
+                    cmd: cmd.to_vec(),
+                })
+            }
         }
-        Err(_) => return Ok(Output::not_found()),
+    } else {
+        match command.status() {
+            Ok(s) => (s.code().unwrap_or(1), None, None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RunError::NotFound(cmd[0].clone()));
+            }
+            Err(_) => {
+                return Err(RunError::Failed {
+                    code: 1,
+                    cmd: cmd.to_vec(),
+                })
+            }
+        }
     };
-    let code = output.status.code().unwrap_or(1);
     let out = Output {
         code,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        stdout: stdout
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default(),
+        stderr: stderr
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default(),
     };
     if check && code != 0 {
         return Err(RunError::Failed {
@@ -591,7 +625,9 @@ pub struct AtomicOutput {
 
 impl AtomicOutput {
     pub fn new(path: &Path) -> std::io::Result<Self> {
-        let partial = format!("{}.{}.partial", path.display(), std::process::id());
+        // Append the suffix to the OsString, not path.display(): non-UTF-8 path bytes survive.
+        let mut partial = path.as_os_str().to_os_string();
+        partial.push(format!(".{}.partial", std::process::id()));
         let partial = PathBuf::from(partial);
         let _ = std::fs::remove_file(&partial);
         Ok(AtomicOutput {
@@ -866,6 +902,29 @@ mod tests {
     }
 
     #[test]
+    fn as_root_ignores_an_empty_display_variable() {
+        // Python's `os.environ.get("DISPLAY") or ...` treats DISPLAY="" as unset.
+        let _g = env_lock();
+        let tmp = TempDir::new("display");
+        write_stub(tmp.path(), "pkexec", "exit 0");
+        write_stub(tmp.path(), "sudo", "exit 0");
+        let old_display = std::env::var_os("DISPLAY");
+        let old_wayland = std::env::var_os("WAYLAND_DISPLAY");
+        std::env::set_var("DISPLAY", "");
+        std::env::remove_var("WAYLAND_DISPLAY");
+        let got = with_path(tmp.path(), || as_root(vec!["cmd".to_string()]));
+        match old_display {
+            Some(v) => std::env::set_var("DISPLAY", v),
+            None => std::env::remove_var("DISPLAY"),
+        }
+        match old_wayland {
+            Some(v) => std::env::set_var("WAYLAND_DISPLAY", v),
+            None => std::env::remove_var("WAYLAND_DISPLAY"),
+        }
+        assert_eq!(got.unwrap(), vec!["sudo", "cmd"]);
+    }
+
+    #[test]
     fn dry_run_run_prints_and_does_not_execute() {
         let _g = env_lock();
         set_dry_run(true);
@@ -914,7 +973,13 @@ mod tests {
         let _g = env_lock();
         let tmp = TempDir::new("query");
         write_stub(tmp.path(), "stub-query", "echo q-out");
-        write_stub(tmp.path(), "stub-slow", "sleep 5");
+        // PATH holds only the stubs, so `sleep` is not available: burn CPU with a
+        // shell-builtin loop instead, long enough to actually hit the timeout.
+        write_stub(
+            tmp.path(),
+            "stub-slow",
+            "i=0; while [ $i -lt 3000000 ]; do i=$((i+1)); done",
+        );
         set_dry_run(true);
         let out = with_path(tmp.path(), || {
             let out = query(&["stub-query".to_string()], Duration::from_secs(5));
@@ -923,9 +988,15 @@ mod tests {
             // missing binary: 127, never an error
             let out = query(&["no-such-binary-xyz".to_string()], Duration::from_secs(5));
             assert_eq!(out.code, 127);
-            // timeout: killed, 127
-            let out = query(&["stub-slow".to_string()], Duration::from_millis(200));
+            // timeout: killed, 127 — and it really took the timeout, not an instant 127
+            let start = std::time::Instant::now();
+            let out = query(&["stub-slow".to_string()], Duration::from_millis(300));
             assert_eq!(out.code, 127);
+            assert!(
+                start.elapsed() >= Duration::from_millis(250),
+                "returned after {:?}",
+                start.elapsed()
+            );
             out
         });
         set_dry_run(false);

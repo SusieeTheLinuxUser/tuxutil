@@ -1,0 +1,391 @@
+//! `winiso info/options/build` through the compiled binary.
+//! External tools are stub executables on PATH. No root, no real ISO, no network.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+struct Fixture {
+    dir: PathBuf,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "tuxutil-winiso-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Fixture { dir }
+    }
+
+    fn stub(&self, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `system_path` keeps /usr/bin visible so a stub can call mkdir and head.
+    /// The stub directory stays first, so `7z` is still our fake.
+    fn run_with(&self, args: &[&str], extra: &[(&str, &str)], system_path: bool) -> Output {
+        let path = if system_path {
+            let mut path = self.dir.as_os_str().to_os_string();
+            path.push(":");
+            if let Some(rest) = std::env::var_os("PATH") {
+                path.push(rest);
+            }
+            path
+        } else {
+            self.dir.as_os_str().to_os_string()
+        };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuxutil"));
+        cmd.args(args)
+            .env("PATH", path)
+            .env("XDG_CACHE_HOME", &self.dir)
+            .env("TUXUTIL_STUB_DIR", &self.dir)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("TUXUTIL_PASSWORD");
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("run tuxutil")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_with(args, &[], false)
+    }
+
+    fn run_tools(&self, args: &[&str]) -> Output {
+        self.run_with(args, &[], true)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn tool_stubs(fx: &Fixture) {
+    fx.stub(
+        "7z",
+        r#"
+if [ -n "$TUXUTIL_STUB_DIR" ]; then
+  env > "$TUXUTIL_STUB_DIR/child-env.txt"
+fi
+cmd=$1
+shift
+if [ "$cmd" = l ]; then
+  printf '%s\n' 'sources/install.wim'
+  exit 0
+fi
+dest=
+img=
+for a in "$@"; do
+  case $a in
+    -o*) dest=${a#-o} ;;
+    sources/*) img=$a ;;
+  esac
+done
+mkdir -p "$dest/sources" "$dest/boot" "$dest/efi/microsoft/boot"
+if [ "$cmd" = e ]; then
+  base=$(basename "$img")
+  head -c 1048577 /dev/zero > "$dest/$base"
+elif [ "$cmd" = x ]; then
+  head -c 1048577 /dev/zero > "$dest/sources/install.wim"
+  : > "$dest/boot/etfsboot.com"
+  : > "$dest/efi/microsoft/boot/efisys.bin"
+else
+  exit 1
+fi
+"#,
+    );
+    fx.stub(
+        "wimlib-imagex",
+        r#"
+cmd=$1
+if [ "$cmd" = info ]; then
+  cat <<'EOF'
+Index:                  1
+Name:                   Windows 11 Pro
+Architecture:           x86_64
+Total Bytes:            2048
+Build:                  26100
+Service Pack Build:     1742
+Edition ID:             Professional
+Default Language:       en-US
+EOF
+  exit 0
+fi
+if [ "$cmd" = export ]; then
+  head -c 4096 /dev/zero > "$4"
+  exit 0
+fi
+if [ "$cmd" = update ]; then
+  cat > "$TUXUTIL_STUB_DIR/update.txt"
+  ps1=$(awk '/^add / && /tuxutil-setup\.ps1/ {print $2; exit}' "$TUXUTIL_STUB_DIR/update.txt")
+  ps1=$(printf '%s' "$ps1" | tr -d '"')
+  cp "$ps1" "$TUXUTIL_STUB_DIR/setup.ps1"
+  exit 0
+fi
+if [ "$cmd" = extract ] || [ "$cmd" = split ]; then
+  exit 0
+fi
+exit 1
+"#,
+    );
+    fx.stub(
+        "xorriso",
+        r#"
+prev=
+out=
+extract=
+for a in "$@"; do
+  if [ "$prev" = -o ]; then
+    out=$a
+  fi
+  prev=$a
+  extract=$a
+done
+printf 'iso\n' > "$out"
+cp "$extract/autounattend.xml" "$TUXUTIL_STUB_DIR/autounattend.xml"
+exit 0
+"#,
+    );
+}
+
+#[test]
+fn options_json_lists_build_flags() {
+    let fx = Fixture::new("options");
+    let out = fx.run(&["winiso", "options", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    for flag in [
+        "--edition",
+        "--username",
+        "--compression",
+        "--locale",
+        "--drivers",
+        "--compact-os",
+        "--wipe-disk",
+        "--work-dir",
+    ] {
+        assert!(
+            text.contains(&format!("\"flag\": \"{flag}\"")),
+            "{flag}\n{text}"
+        );
+    }
+    assert!(text.contains("\"type\": \"path\""));
+    assert!(text.contains("Directory for the build's temporary files"));
+    assert!(text.contains("\"default\": \"solid\""));
+}
+
+#[test]
+fn info_reads_the_iso_even_when_dry_run() {
+    let fx = Fixture::new("info");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"not a real iso").unwrap();
+    let iso = iso.to_str().unwrap();
+    for args in [
+        vec!["winiso", "info", iso, "--json"],
+        vec!["--dry-run", "winiso", "info", iso, "--json"],
+    ] {
+        let out = fx.run_tools(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let text = stdout(&out);
+        assert!(text.contains("\"name\": \"Windows 11 Pro\""), "{text}");
+        assert!(text.contains("\"index\": 1"), "{text}");
+        assert!(text.contains("\"arch\": \"x86_64\""), "{text}");
+        assert!(text.contains("\"build\": \"26100.1742\""), "{text}");
+        assert!(text.contains("\"size_bytes\": 2048"), "{text}");
+    }
+}
+
+#[test]
+fn dry_run_build_prints_the_plan_and_rejects_a_bad_username() {
+    let fx = Fixture::new("dry");
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    std::fs::write(&iso, b"x").unwrap();
+    let out = fx.run(&[
+        "--dry-run",
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Would build"));
+    assert!(text.contains("xorriso"));
+    assert!(!out_iso.exists());
+
+    let bad = fx.run(&[
+        "--dry-run",
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+        "--username",
+        "con",
+    ]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(stderr(&bad).contains("is reserved by Windows"));
+
+    let same = fx.run(&[
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        iso.to_str().unwrap(),
+    ]);
+    assert_eq!(same.status.code(), Some(1));
+    assert!(stderr(&same).contains("different from input"));
+}
+
+#[test]
+fn build_with_stubs_writes_an_iso_and_keeps_the_password_out_of_commands() {
+    let fx = Fixture::new("build");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    std::fs::write(&iso, b"windows").unwrap();
+    let secret = "p<q>&secret";
+    let out = fx.run_with(
+        &[
+            "winiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            out_iso.to_str().unwrap(),
+            "--password",
+            secret,
+            "--username",
+            "Alice",
+        ],
+        &[("TUXUTIL_PASSWORD", "from-env-should-not-survive")],
+        true,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("@progress 0 Extracting ISO contents..."),
+        "{text}"
+    );
+    assert!(text.contains("@progress 100 "), "{text}");
+    assert!(text.contains("Selected edition: Windows 11 Pro"));
+    assert!(text.contains("Build complete:"));
+    assert!(!text.contains(secret), "{text}");
+    assert!(!text.contains("from-env-should-not-survive"), "{text}");
+    assert_eq!(std::fs::read(&out_iso).unwrap(), b"iso\n");
+    let xml = std::fs::read_to_string(fx.dir.join("autounattend.xml")).unwrap();
+    assert!(xml.contains("Alice"));
+    assert!(xml.contains("p&lt;q&gt;&amp;secret"));
+    assert!(!xml.contains("from-env-should-not-survive"));
+    assert!(xml.contains("BypassTPMCheck"));
+    let update = std::fs::read_to_string(fx.dir.join("update.txt")).unwrap();
+    assert!(update.contains("delete --force /Windows/System32/OneDriveSetup.exe"));
+    assert!(update.contains("tuxutil-setup.ps1"));
+    assert!(!update.contains(secret));
+    let script = std::fs::read(fx.dir.join("setup.ps1")).unwrap();
+    assert!(script.starts_with(&[0xEF, 0xBB, 0xBF]));
+    let script = String::from_utf8_lossy(&script);
+    assert!(script.contains("Remove-AppxProvisionedPackage"));
+    assert!(script.contains("\r\n"));
+    let child_env = std::fs::read_to_string(fx.dir.join("child-env.txt")).unwrap();
+    assert!(!child_env.contains("TUXUTIL_PASSWORD="));
+    let leftovers: Vec<_> = std::fs::read_dir(&fx.dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("tuxutil-winiso-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn disk_space_failure_removes_the_work_dir() {
+    let fx = Fixture::new("space");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    let file = std::fs::File::create(&iso).unwrap();
+    let avail = free_bytes(&fx.dir);
+    let logical = avail / 3 + 1024 * 1024;
+    file.set_len(logical).expect("sparse iso");
+    let out = fx.run_tools(&[
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+    ]);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("Not enough disk space"),
+        "{}",
+        stderr(&out)
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&fx.dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("tuxutil-winiso-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+fn free_bytes(dir: &Path) -> u64 {
+    let out = Command::new("df")
+        .args(["-B1", "-P"])
+        .arg(dir)
+        .output()
+        .expect("df");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1).expect("df output");
+    line.split_whitespace()
+        .nth(3)
+        .unwrap()
+        .parse()
+        .expect("available bytes")
+}
+
+#[test]
+fn missing_tools_are_named() {
+    let fx = Fixture::new("missing");
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"x").unwrap();
+    let out = fx.run(&["winiso", "info", iso.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("Missing tools: 7z, wimlib-imagex"), "{err}");
+}

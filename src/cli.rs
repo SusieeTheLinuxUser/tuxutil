@@ -23,6 +23,8 @@ struct Cli {
     command: Option<Commands>,
 }
 
+// The winiso build variant carries every flag. Clap owns that shape.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
     /// show distro and missing external tools
@@ -45,6 +47,11 @@ enum Commands {
         #[command(subcommand)]
         command: TweaksCommands,
     },
+    /// build a custom Windows 11 ISO
+    Winiso {
+        #[command(subcommand)]
+        command: Option<WinisoCommands>,
+    },
     /// write an ISO to a USB stick
     Flash {
         #[command(subcommand)]
@@ -54,6 +61,87 @@ enum Commands {
     Iso {
         #[command(subcommand)]
         command: IsoCommands,
+    },
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+enum WinisoCommands {
+    /// list editions in a Windows ISO
+    Info {
+        /// path to Windows ISO
+        iso: String,
+        /// output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// describe build options
+    Options {
+        /// output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// build a custom Windows ISO
+    Build {
+        /// path to source Windows ISO
+        iso: String,
+        /// output ISO path
+        #[arg(short, long)]
+        output: String,
+        /// edition name or index
+        #[arg(long, default_value = "")]
+        edition: String,
+        /// app name to remove; repeatable
+        #[arg(long = "remove-apps", action = clap::ArgAction::Append)]
+        remove_apps: Option<Vec<String>>,
+        /// app name to keep; repeatable
+        #[arg(long = "keep-apps", action = clap::ArgAction::Append)]
+        keep_apps: Option<Vec<String>>,
+        /// keep OneDrive
+        #[arg(long = "no-remove-onedrive")]
+        no_remove_onedrive: bool,
+        /// remove Microsoft Edge
+        #[arg(long = "remove-edge")]
+        remove_edge: bool,
+        /// skip registry tweaks
+        #[arg(long = "no-tweaks")]
+        no_tweaks: bool,
+        /// don't bypass TPM/Secure Boot/RAM/CPU checks
+        #[arg(long = "no-bypass")]
+        no_bypass: bool,
+        /// local account username
+        #[arg(long, default_value = "User")]
+        username: String,
+        /// local account password. Other processes can read this flag, so prefer the TUXUTIL_PASSWORD environment variable
+        #[arg(long, default_value = "")]
+        password: String,
+        /// system locale (e.g. en-US)
+        #[arg(long, default_value = "")]
+        locale: String,
+        /// keyboard layout
+        #[arg(long, default_value = "")]
+        keyboard: String,
+        /// Windows timezone name
+        #[arg(long, default_value = "")]
+        timezone: String,
+        /// driver directory; repeatable
+        #[arg(long = "drivers", action = clap::ArgAction::Append)]
+        drivers: Option<Vec<String>>,
+        /// keep hibernation enabled
+        #[arg(long = "no-disable-hibernation")]
+        no_disable_hibernation: bool,
+        /// enable OS compaction
+        #[arg(long = "compact-os")]
+        compact_os: bool,
+        /// DANGER: erase disk 0 with no prompt on any PC that boots this media
+        #[arg(long = "wipe-disk")]
+        wipe_disk: bool,
+        /// image compression method
+        #[arg(long, default_value = "solid", value_parser = ["solid", "lzx", "none"])]
+        compression: String,
+        /// working directory for temp files
+        #[arg(long = "work-dir")]
+        work_dir: Option<String>,
     },
 }
 
@@ -172,6 +260,7 @@ enum AppsCommands {
 }
 
 /// A handler error: a plain message (Python's SystemExit, exit 1) or a failed command.
+#[derive(Debug)]
 pub enum CliErr {
     Msg(String),
     Run(RunError),
@@ -314,6 +403,61 @@ pub fn main() -> i32 {
                 TweaksCommands::Undo { ids } => crate::tweaks::run_actions(&distro, &ids, "undo"),
             }
         }
+        Commands::Winiso { command } => match command {
+            None => {
+                let mut cmd = Cli::command();
+                if let Some(sub) = cmd.find_subcommand_mut("winiso") {
+                    let _ = sub.print_help();
+                }
+                println!();
+                Ok(1)
+            }
+            Some(WinisoCommands::Info { iso, json }) => crate::winiso::cmd_info(&iso, json),
+            Some(WinisoCommands::Options { json }) => crate::winiso::cmd_options(json),
+            Some(WinisoCommands::Build {
+                iso,
+                output,
+                edition,
+                remove_apps,
+                keep_apps,
+                no_remove_onedrive,
+                remove_edge,
+                no_tweaks,
+                no_bypass,
+                username,
+                password,
+                locale,
+                keyboard,
+                timezone,
+                drivers,
+                no_disable_hibernation,
+                compact_os,
+                wipe_disk,
+                compression,
+                work_dir,
+            }) => crate::winiso::cmd_build(&crate::winiso::BuildCli {
+                iso,
+                output,
+                edition,
+                remove_apps,
+                keep_apps,
+                no_remove_onedrive,
+                remove_edge,
+                no_tweaks,
+                no_bypass,
+                username,
+                password,
+                locale,
+                keyboard,
+                timezone,
+                drivers,
+                no_disable_hibernation,
+                compact_os,
+                wipe_disk,
+                compression,
+                work_dir,
+            }),
+        },
         Commands::Flash { command } => match command {
             FlashCommands::List { json } => crate::flash::cmd_list(json),
             FlashCommands::Write {
@@ -396,6 +540,38 @@ mod tests {
         let (code, msg) = map_run_error(&RunError::NotFound("ufw".into()));
         assert_eq!(code, 127);
         assert_eq!(msg, "Command not found (exit 127): ufw");
+    }
+
+    #[test]
+    fn winiso_options_list_every_build_flag() {
+        use std::collections::HashSet;
+        let mut cmd = Cli::command();
+        let build = cmd
+            .find_subcommand_mut("winiso")
+            .unwrap()
+            .find_subcommand_mut("build")
+            .unwrap();
+        let mut accepted = HashSet::new();
+        for arg in build.get_arguments() {
+            if arg.is_global_set() {
+                continue;
+            }
+            if let Some(long) = arg.get_long() {
+                let flag = format!("--{long}");
+                if flag != "--help" && flag != "--output" {
+                    accepted.insert(flag);
+                }
+            }
+        }
+        let listed: HashSet<String> = crate::winiso::option_table()
+            .iter()
+            .filter_map(|opt| opt["flag"].as_str().map(str::to_string))
+            .collect();
+        let missing: Vec<_> = accepted.difference(&listed).cloned().collect();
+        assert!(
+            missing.is_empty(),
+            "build flags missing from options: {missing:?}"
+        );
     }
 
     #[test]

@@ -59,6 +59,53 @@ enum FlashCommands {
         #[arg(long)]
         json: bool,
     },
+    /// write an ISO to a whole disk
+    Write {
+        iso: String,
+        device: String,
+        /// must exactly equal DEVICE
+        #[arg(long)]
+        confirm: String,
+        /// skip the read-back check
+        #[arg(long)]
+        no_verify: bool,
+        #[arg(long, hide = true)]
+        cancel_on_eof: bool,
+        /// refuse unless DEVICE is still this disk (the id from `flash list --json`)
+        #[arg(long)]
+        expect_id: Option<String>,
+    },
+    #[command(name = "_write", hide = true)]
+    WriteRoot {
+        iso: String,
+        device: String,
+        #[arg(long)]
+        confirm: String,
+        #[arg(long)]
+        no_verify: bool,
+        #[arg(long)]
+        cancel_on_eof: bool,
+        #[arg(long)]
+        expect_id: Option<String>,
+    },
+}
+
+fn write_args(
+    iso: String,
+    device: String,
+    confirm: String,
+    no_verify: bool,
+    cancel_on_eof: bool,
+    expect_id: Option<String>,
+) -> crate::flash::WriteArgs {
+    crate::flash::WriteArgs {
+        iso,
+        device,
+        confirm,
+        no_verify,
+        cancel_on_eof,
+        expect_id,
+    }
 }
 
 #[derive(Subcommand)]
@@ -244,6 +291,36 @@ pub fn main() -> i32 {
         }
         Commands::Flash { command } => match command {
             FlashCommands::List { json } => crate::flash::cmd_list(json),
+            FlashCommands::Write {
+                iso,
+                device,
+                confirm,
+                no_verify,
+                cancel_on_eof,
+                expect_id,
+            } => crate::flash::cmd_write(&write_args(
+                iso,
+                device,
+                confirm,
+                no_verify,
+                cancel_on_eof,
+                expect_id,
+            )),
+            FlashCommands::WriteRoot {
+                iso,
+                device,
+                confirm,
+                no_verify,
+                cancel_on_eof,
+                expect_id,
+            } => crate::flash::cmd_write_root(&write_args(
+                iso,
+                device,
+                confirm,
+                no_verify,
+                cancel_on_eof,
+                expect_id,
+            )),
         },
     };
     match result {

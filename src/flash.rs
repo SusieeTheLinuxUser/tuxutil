@@ -730,6 +730,296 @@ pub fn cmd_list(as_json: bool) -> Result<i32, CliErr> {
     Ok(0)
 }
 
+// ---------------------------------------------------------------------------
+// flash write: every safety check before any write (the writer itself is phase 4)
+// ---------------------------------------------------------------------------
+
+pub fn test_mode() -> bool {
+    std::env::var(TEST_ENV).as_deref() == Ok("1")
+}
+
+/// True for /dev and anything that resolves into it, including symlinks.
+pub fn is_under_dev(path: &str) -> bool {
+    for candidate in [path.to_string(), normalize(Path::new(path)), canon(path)] {
+        if candidate == "/dev" || candidate.starts_with("/dev/") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_under_work(path: &str) -> bool {
+    canon(path).split('/').any(|part| part == ".work")
+}
+
+/// Like Path::resolve() without requiring the file to exist.
+fn resolve_like(path: &str) -> String {
+    match std::fs::canonicalize(path) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(_) => {
+            let p = Path::new(path);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir().unwrap_or_default().join(p)
+            };
+            normalize(&abs)
+        }
+    }
+}
+
+pub fn disks_holding_path(
+    path: &str,
+    devices: &HashMap<String, Value>,
+    parents: &HashMap<String, HashSet<String>>,
+    findmnt_doc: &Value,
+) -> Vec<String> {
+    let real = canon(path);
+    let mut best: Option<&Value> = None;
+    for mount in flatten_findmnt(findmnt_doc) {
+        let target = mount.get("target").and_then(|t| t.as_str()).unwrap_or("");
+        let best_target_len = best
+            .and_then(|b| b.get("target"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .len();
+        if (real == target || real.starts_with(&format!("{}/", target.trim_end_matches('/'))))
+            && (best.is_none() || target.len() > best_target_len)
+        {
+            best = Some(mount);
+        }
+    }
+    match best {
+        None => Vec::new(),
+        Some(mount) => ancestor_disks(
+            &device_from_source(mount.get("source").unwrap_or(&Value::Null)).unwrap_or_default(),
+            devices,
+            parents,
+        ),
+    }
+}
+
+pub fn reason_for(path: &str, snapshot: &Snapshot, iso: Option<&str>) -> String {
+    let (devices, parents) = build_topology(&snapshot.0, &snapshot.1);
+    let Some(node) = node_for(path, &devices) else {
+        return "not a known disk".to_string();
+    };
+    if node.get("type").and_then(|t| t.as_str()) != Some("disk") {
+        return "not a whole disk".to_string();
+    }
+    let mounts = mounts_by_disk(&devices, &parents, &snapshot.2, &snapshot.3, &snapshot.4);
+    let reason = disk_reason(node, mounts.get(&canon(path)).unwrap_or(&HashSet::new()));
+    if !reason.is_empty() {
+        return reason;
+    }
+    if let Some(iso) = iso {
+        if disks_holding_path(iso, &devices, &parents, &snapshot.2).contains(&canon(path)) {
+            return "ISO file resides on the target disk".to_string();
+        }
+    }
+    String::new()
+}
+
+pub fn require_confirm(device: &str, confirm: &str) -> Result<(), CliErr> {
+    if confirm != device {
+        return Err(refuse(format!(
+            "--confirm '{confirm}' does not exactly match the device '{device}'"
+        )));
+    }
+    Ok(())
+}
+
+fn block_size(path: &str, snapshot: &Snapshot) -> Result<u64, CliErr> {
+    let (devices, _parents) = build_topology(&snapshot.0, &snapshot.1);
+    let Some(node) = node_for(path, &devices) else {
+        return Err(refuse(format!("{path} disappeared from lsblk")));
+    };
+    Ok(node
+        .get("size")
+        .and_then(|s| {
+            s.as_i64()
+                .or_else(|| s.as_str().and_then(|x| x.parse::<i64>().ok()))
+        })
+        .unwrap_or(0) as u64)
+}
+
+pub struct Plan {
+    pub iso: String,
+    pub device: String,
+    pub size: u64,
+    pub block: bool,
+}
+
+/// Every safety check, except the final unmount. expect_id: the disk_id the user
+/// picked from the list; without it, a stick swapped for another one on the same
+/// path between pick and write would be written to.
+pub fn prepare(
+    iso: &str,
+    device: &str,
+    confirm: &str,
+    snapshot: Option<Snapshot>,
+    expect_id: Option<&str>,
+) -> Result<Plan, CliErr> {
+    require_confirm(device, confirm)?;
+    if test_mode() && (is_under_dev(device) || is_under_dev(&canon(device))) {
+        // The test-file switch never opens /dev, even if a check below would
+        // have allowed that disk. Real sticks do not use this switch.
+        return Err(refuse("test mode cannot target /dev".to_string()));
+    }
+    let iso_real = canon(iso);
+    if !Path::new(&iso_real).is_file() {
+        return Err(refuse(format!("ISO not found: {iso}")));
+    }
+    let real = canon(device);
+    let md = std::fs::metadata(&real).map_err(|e| refuse(format!("cannot stat {device}: {e}")))?;
+    #[cfg(unix)]
+    let block = {
+        use std::os::unix::fs::FileTypeExt;
+        md.file_type().is_block_device()
+    };
+    #[cfg(not(unix))]
+    let block = false;
+    let size = if block {
+        let snap = match snapshot {
+            Some(s) => s,
+            None => load_snapshot()?,
+        };
+        let reason = reason_for(&real, &snap, Some(&iso_real));
+        if !reason.is_empty() {
+            return Err(refuse(format!("{real}: {reason}")));
+        }
+        if let Some(expect) = expect_id {
+            let (devices, _p) = build_topology(&snap.0, &snap.1);
+            // Exact match, serial included: a stick with no serial must not stand in for one with.
+            // ponytail: two serial-less sticks of one model and size still look the same to lsblk.
+            match node_for(&real, &devices) {
+                Some(node) if disk_id(node) == expect => {}
+                _ => {
+                    return Err(refuse(format!(
+                        "{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again"
+                    )))
+                }
+            }
+        }
+        block_size(&real, &snap)?
+    } else if test_mode() && md.is_file() {
+        if is_under_dev(&real) || !is_under_work(&real) {
+            return Err(refuse(
+                "test mode only allows a regular file under .work".to_string(),
+            ));
+        }
+        md.len()
+    } else {
+        return Err(refuse(format!("{real} is not a block device")));
+    };
+    if size == 0 {
+        return Err(refuse(format!("{real} is zero-size (no media)")));
+    }
+    let iso_size = std::fs::metadata(&iso_real)
+        .map_err(|e| refuse(format!("cannot stat {iso}: {e}")))?
+        .len();
+    if iso_size == 0 {
+        return Err(refuse("ISO is empty".to_string()));
+    }
+    if iso_size > size {
+        return Err(refuse(format!(
+            "ISO is {iso_size} bytes but the target is {size} bytes"
+        )));
+    }
+    Ok(Plan {
+        iso: iso_real,
+        device: real,
+        size,
+        block,
+    })
+}
+
+/// Argv of the root-side writer. The test-file switch is intentionally not
+/// passed: the root process must not enter it.
+/// ponytail: this assumes pkexec preserves argv. A polkit rule that only
+/// allows a packaged console helper would need that helper instead.
+pub fn root_argv(
+    iso: &str,
+    device: &str,
+    confirm: &str,
+    no_verify: bool,
+    cancel_on_eof: bool,
+    expect_id: Option<&str>,
+) -> Result<Vec<String>, CliErr> {
+    let mut argv = system::self_cmd().map_err(refuse)?;
+    argv.push("flash".into());
+    argv.push("_write".into());
+    argv.push(resolve_like(iso));
+    argv.push(device.to_string());
+    argv.push("--confirm".into());
+    argv.push(confirm.to_string());
+    if no_verify {
+        argv.push("--no-verify".into());
+    }
+    if cancel_on_eof {
+        argv.push("--cancel-on-eof".into());
+    }
+    if let Some(id) = expect_id {
+        argv.push("--expect-id".into());
+        argv.push(id.to_string());
+    }
+    Ok(argv)
+}
+
+pub struct WriteArgs {
+    pub iso: String,
+    pub device: String,
+    pub confirm: String,
+    pub no_verify: bool,
+    pub cancel_on_eof: bool,
+    pub expect_id: Option<String>,
+}
+
+pub fn cmd_write(args: &WriteArgs) -> Result<i32, CliErr> {
+    if test_mode() {
+        return cmd_write_root(args);
+    }
+    // Fail closed before the root prompt when the target is obviously wrong.
+    prepare(
+        &args.iso,
+        &args.device,
+        &args.confirm,
+        None,
+        args.expect_id.as_deref(),
+    )?;
+    let argv = root_argv(
+        &args.iso,
+        &args.device,
+        &args.confirm,
+        args.no_verify,
+        args.cancel_on_eof,
+        args.expect_id.as_deref(),
+    )?;
+    let root = system::as_root(argv).map_err(CliErr::Msg)?;
+    system::run(&root, true, false)?;
+    Ok(0)
+}
+
+pub fn cmd_write_root(args: &WriteArgs) -> Result<i32, CliErr> {
+    let plan = prepare(
+        &args.iso,
+        &args.device,
+        &args.confirm,
+        None,
+        args.expect_id.as_deref(),
+    )?;
+    if system::dry_run() {
+        println!("flash: dry-run; not unmounting or writing {}", plan.device);
+        return Ok(0);
+    }
+    // Phase 4 ports the actual writer (unmount, raw write, verify, recheck).
+    // Until then the Rust binary refuses to write anything.
+    Err(CliErr::Msg(
+        "flash _write is not ported to Rust yet (phase 4); refusing to write. Use the Python app."
+            .to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1011,5 +1301,116 @@ mod tests {
         got.sort();
         assert_eq!(got, vec!["/dev/sda"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    fn v(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn snap(findmnt: &str) -> Snapshot {
+        let normal = v(r#"{"blockdevices":[
+            {"name":"sdb","path":"/dev/sdb","type":"disk","size":"32017047552","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],"children":[]}
+        ]}"#);
+        let inverse = normal.clone();
+        (normal, inverse, v(findmnt), String::new(), Vec::new())
+    }
+
+    #[test]
+    fn reason_for_reports_known_verdicts() {
+        let s = snap(r#"{"filesystems":[]}"#);
+        assert_eq!(reason_for("/dev/sdb", &s, None), "");
+        assert_eq!(reason_for("/dev/sdb1", &s, None), "not a known disk");
+        // a partition node is not a whole disk (both lsblk docs carry the type)
+        let mut s3 = snap(r#"{"filesystems":[]}"#);
+        s3.0["blockdevices"][0]["type"] = v(r#""part""#);
+        s3.1["blockdevices"][0]["type"] = v(r#""part""#);
+        assert_eq!(reason_for("/dev/sdb", &s3, None), "not a whole disk");
+    }
+
+    #[test]
+    fn reason_for_catches_iso_living_on_the_target() {
+        // the stick is mounted at /run/media/STICK and the ISO sits on it
+        let s = snap(
+            r#"{"filesystems":[{"target":"/run/media/STICK","source":"/dev/sdb","fstype":"exfat"}]}"#,
+        );
+        assert_eq!(
+            reason_for("/dev/sdb", &s, Some("/run/media/STICK/iso/linux.iso")),
+            "ISO file resides on the target disk"
+        );
+        // but a data mount alone does not make the disk unsafe
+        assert_eq!(reason_for("/dev/sdb", &s, None), "");
+    }
+
+    #[test]
+    fn require_confirm_needs_an_exact_match() {
+        assert!(require_confirm("/dev/sdb", "/dev/sdb").is_ok());
+        let err = require_confirm("/dev/sdb", "/dev/sdb ").unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(
+                m.contains("--confirm '/dev/sdb ' does not exactly match the device '/dev/sdb'"),
+                "{m}"
+            ),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn disks_holding_path_picks_the_longest_matching_target() {
+        let s = snap(
+            r#"{"filesystems":[
+            {"target":"/run/media","source":"/dev/sdb","fstype":"exfat"},
+            {"target":"/run/media/STICK","source":"/dev/sdb","fstype":"exfat"}
+        ]}"#,
+        );
+        let (devices, parents) = build_topology(&s.0, &s.1);
+        assert_eq!(
+            disks_holding_path("/run/media/STICK/iso.iso", &devices, &parents, &s.2),
+            vec!["/dev/sdb"]
+        );
+        assert!(disks_holding_path("/etc/passwd", &devices, &parents, &s.2).is_empty());
+    }
+
+    #[test]
+    fn is_under_dev_and_work() {
+        assert!(is_under_dev("/dev"));
+        assert!(is_under_dev("/dev/sda"));
+        assert!(!is_under_dev("/tmp/x"));
+        assert!(is_under_work("/tmp/foo/.work/stick.img"));
+        assert!(!is_under_work("/tmp/foo/stick.img"));
+    }
+
+    #[test]
+    fn root_argv_targets_the_hidden_write_command() {
+        let argv = match root_argv(
+            "/tmp/x.iso",
+            "/dev/sdb",
+            "/dev/sdb",
+            true,
+            false,
+            Some("32017047552:Stick:S2"),
+        ) {
+            Ok(argv) => argv,
+            Err(CliErr::Msg(m)) => panic!("root_argv: {m}"),
+            Err(CliErr::Run(e)) => panic!("root_argv: {e:?}"),
+        };
+        assert_eq!(
+            &argv[1..],
+            [
+                "flash",
+                "_write",
+                "/tmp/x.iso",
+                "/dev/sdb",
+                "--confirm",
+                "/dev/sdb",
+                "--no-verify",
+                "--expect-id",
+                "32017047552:Stick:S2"
+            ]
+        );
     }
 }

@@ -35,6 +35,30 @@ enum Commands {
     },
     /// update the system and flatpaks
     Update,
+    /// install and remove catalog apps
+    Apps {
+        #[command(subcommand)]
+        command: AppsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum AppsCommands {
+    /// list catalog apps
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// install apps by id
+    Install {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// remove apps by id
+    Remove {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
 }
 
 /// A handler error: a plain message (Python's SystemExit, exit 1) or a failed command.
@@ -164,6 +188,14 @@ pub fn main() -> i32 {
     let result = match command {
         Commands::Doctor { json, install } => cmd_doctor(&system::detect(), json, install),
         Commands::Update => cmd_update(&system::detect()),
+        Commands::Apps { command } => {
+            let distro = system::detect();
+            match command {
+                AppsCommands::List { json } => crate::apps::cmd_list(&distro, json),
+                AppsCommands::Install { ids } => crate::apps::change(&distro, &ids, "install"),
+                AppsCommands::Remove { ids } => crate::apps::change(&distro, &ids, "remove"),
+            }
+        }
     };
     match result {
         Ok(code) => code,

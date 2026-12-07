@@ -1,0 +1,539 @@
+//! Install and remove apps from the catalog (tuxutil/apps.json — the same file
+//! the Python app reads, so the two can never drift). Port of `tuxutil/apps.py`.
+
+use std::collections::HashSet;
+
+use serde_json::{json, Value};
+
+use crate::cli::CliErr;
+use crate::system;
+
+/// Shared catalog: embedded from the Python package's data file.
+pub const CATALOG_JSON: &str = include_str!("../tuxutil/apps.json");
+
+/// One process lists every installed name. ponytail: flatpak --columns needs flatpak >= 1.8.
+fn native_query(family: &str) -> Option<Vec<String>> {
+    Some(match family {
+        "arch" => vec!["pacman".into(), "-Qq".into()],
+        "debian" => vec![
+            "dpkg-query".into(),
+            "-W".into(),
+            "-f".into(),
+            "${db:Status-Status} ${Package}\\n".into(),
+        ],
+        "fedora" | "suse" => vec![
+            "rpm".into(),
+            "-qa".into(),
+            "--qf".into(),
+            "%{NAME}\\n".into(),
+        ],
+        _ => return None,
+    })
+}
+
+pub fn load() -> Result<Vec<Value>, String> {
+    let data: Value = serde_json::from_str(CATALOG_JSON)
+        .map_err(|e| format!("The app catalog apps.json is not valid JSON: {e}"))?;
+    let list = data
+        .as_array()
+        .ok_or("The app catalog apps.json should be a JSON list of objects.")?;
+    if !list.iter().all(|it| it.is_object()) {
+        return Err("The app catalog apps.json should be a JSON list of objects.".into());
+    }
+    Ok(list.clone())
+}
+
+fn names(cmd: Option<&[String]>, strict: bool) -> Result<HashSet<String>, String> {
+    let Some(cmd) = cmd else {
+        return Ok(HashSet::new());
+    };
+    let result = system::query(cmd, std::time::Duration::from_secs(15));
+    if result.code != 0 {
+        if strict {
+            return Err(format!(
+                "Could not read the installed apps with {}, so nothing was removed.",
+                cmd[0]
+            ));
+        }
+        return Ok(HashSet::new());
+    }
+    Ok(result
+        .stdout
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
+}
+
+/// strict stops on a failed query. Removal must not mistake it for "not installed".
+pub fn installed_names(
+    family: &str,
+    strict: bool,
+) -> Result<(HashSet<String>, HashSet<String>), String> {
+    let mut native = names(native_query(family).as_deref(), strict)?;
+    if family == "debian" {
+        // dpkg also lists removed packages that left their config files behind.
+        native = native
+            .into_iter()
+            .filter(|l| l.starts_with("installed "))
+            .map(|l| l.split_whitespace().nth(1).unwrap_or_default().to_string())
+            .collect();
+    }
+    let mut flatpaks = HashSet::new();
+    // No flatpak at all is a normal answer, not a failed query.
+    let flatpak_cmd = vec![
+        "flatpak".to_string(),
+        "list".to_string(),
+        "--app".to_string(),
+        "--columns=application".to_string(),
+    ];
+    let strict_flatpak = strict && system::which("flatpak").is_some();
+    for line in names(Some(&flatpak_cmd), strict_flatpak)? {
+        // A header, if a future flatpak prints one, has no dot. App ids do.
+        if line.contains('.') {
+            flatpaks.insert(
+                line.split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+    }
+    Ok((native, flatpaks))
+}
+
+/// IDs that ship Ubuntu's archives (or say ID_LIKE=ubuntu). Debian itself is not in this set.
+pub const UBUNTU_IDS: &[&str] = &[
+    "ubuntu",
+    "linuxmint",
+    "pop",
+    "zorin",
+    "elementary",
+    "neon",
+    "kubuntu",
+    "xubuntu",
+    "lubuntu",
+    "ubuntu-mate",
+    "tuxedo",
+    "ubuntustudio",
+    "ubuntu-core",
+];
+pub const FLATHUB_URL: &str = "https://dl.flathub.org/repo/flathub.flatpakrepo";
+
+/// True for Ubuntu and derivatives. Debian proper stays on the debian package names.
+fn wants_ubuntu(distro: &system::Distro) -> bool {
+    if UBUNTU_IDS.contains(&distro.id.as_str()) {
+        return true;
+    }
+    if distro.family != "debian" || distro.id == "debian" {
+        return false;
+    }
+    let path = std::env::var("TUXUTIL_OS_RELEASE").unwrap_or_else(|_| "/etc/os-release".into());
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let info = system::parse_os_release(&text);
+    if info.get("ID").map(|s| s.to_lowercase()).as_deref() != Some(distro.id.as_str()) {
+        return false;
+    }
+    info.get("ID_LIKE")
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default()
+        .split_whitespace()
+        .any(|t| t == "ubuntu")
+}
+
+/// Package names for this distro. An ubuntu override wins over the debian family list.
+pub fn packages_for(app: &Value, distro: &system::Distro) -> Vec<String> {
+    let packages = app.get("packages").and_then(|p| p.as_object());
+    if wants_ubuntu(distro) {
+        if let Some(list) = packages
+            .and_then(|p| p.get("ubuntu"))
+            .and_then(|u| u.as_array())
+        {
+            return list
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+        }
+    }
+    packages
+        .and_then(|p| p.get(&distro.family))
+        .and_then(|f| f.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn view(
+    app: &Value,
+    distro: &system::Distro,
+    native: &HashSet<String>,
+    flatpaks: &HashSet<String>,
+) -> Value {
+    let pkgs = packages_for(app, distro);
+    let flatpak = app.get("flatpak").and_then(|f| f.as_str()).unwrap_or("");
+    let native_ok = !pkgs.is_empty() && pkgs.iter().all(|p| native.contains(p));
+    let flatpak_ok = !flatpak.is_empty() && flatpaks.contains(flatpak);
+    json!({
+        "id": app["id"],
+        "name": app["name"],
+        "category": app["category"],
+        "description": app["description"],
+        "installed": native_ok || flatpak_ok,
+        "available": !pkgs.is_empty() || !flatpak.is_empty(),
+    })
+}
+
+pub fn select<'a>(catalog: &'a [Value], ids: &[String]) -> Result<Vec<&'a Value>, String> {
+    let mut missing = Vec::new();
+    let mut out = Vec::new();
+    for id in ids {
+        match catalog.iter().find(|a| a["id"].as_str() == Some(id)) {
+            Some(app) => out.push(app),
+            None => missing.push(id.clone()),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!("Unknown app(s): {}", missing.join(", ")));
+    }
+    Ok(out)
+}
+
+pub fn dedupe(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter(|i| seen.insert(i.clone()))
+        .collect()
+}
+
+/// Native packages in one group, flatpak ids in another. Native wins when both exist.
+/// With installed=(native names, flatpak ids), an app that has any variant installed
+/// plans exactly those, so removing it removes what is really there. An app with
+/// nothing installed is skipped, so one stale request cannot fail the whole batch.
+pub fn plan(
+    apps: &[&Value],
+    distro: &system::Distro,
+    installed: Option<(&HashSet<String>, &HashSet<String>)>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut native = Vec::new();
+    let mut flatpaks = Vec::new();
+    let mut unavailable = Vec::new();
+    for app in apps {
+        let pkgs = packages_for(app, distro);
+        if let Some((native_set, flatpak_set)) = installed {
+            let have_native: Vec<String> = pkgs
+                .iter()
+                .filter(|p| native_set.contains(*p))
+                .cloned()
+                .collect();
+            let have_flatpak: Vec<String> = match app.get("flatpak").and_then(|f| f.as_str()) {
+                Some(f) if flatpak_set.contains(f) => vec![f.to_string()],
+                _ => Vec::new(),
+            };
+            if !have_native.is_empty() || !have_flatpak.is_empty() {
+                native.extend(have_native);
+                flatpaks.extend(have_flatpak);
+            }
+            // Nothing of this app is installed, so there is nothing to remove.
+            continue;
+        }
+        if !pkgs.is_empty() {
+            native.extend(pkgs);
+        } else if let Some(f) = app.get("flatpak").and_then(|f| f.as_str()) {
+            flatpaks.push(f.to_string());
+        } else {
+            unavailable.push(app["id"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    (dedupe(native), dedupe(flatpaks), unavailable)
+}
+
+/// (needs_root, argv) steps. Flatpak uses the per-user remote and needs no root.
+pub fn commands_for(
+    native: &[String],
+    flatpaks: &[String],
+    family: &str,
+    verb: &str,
+) -> Result<Vec<(bool, Vec<String>)>, String> {
+    let table = if verb == "install" {
+        system::install_cmd(family)
+    } else {
+        system::remove_cmd(family)
+    };
+    let mut steps = Vec::new();
+    if !native.is_empty() {
+        let table = table.ok_or_else(|| {
+            format!("Don't know how to {verb} native packages on family '{family}'.")
+        })?;
+        if family == "debian" && verb == "install" {
+            // A fresh system has no package lists and old ones point at removed files.
+            // One broken third-party repo must not block the install, as the old lists may still do.
+            steps.push((
+                true,
+                vec!["sh".into(), "-c".into(), "apt-get update || true".into()],
+            ));
+        }
+        let mut cmd: Vec<String> = table.iter().map(|s| s.to_string()).collect();
+        cmd.extend(native.iter().cloned());
+        steps.push((true, cmd));
+    }
+    if !flatpaks.is_empty() {
+        if verb == "install" {
+            steps.push((
+                false,
+                vec![
+                    "flatpak".into(),
+                    "remote-add".into(),
+                    "--user".into(),
+                    "--if-not-exists".into(),
+                    "flathub".into(),
+                    FLATHUB_URL.into(),
+                ],
+            ));
+            let mut cmd = vec![
+                "flatpak".into(),
+                "install".into(),
+                "--user".into(),
+                "-y".into(),
+                "flathub".into(),
+            ];
+            cmd.extend(flatpaks.iter().cloned());
+            steps.push((false, cmd));
+        } else {
+            // No --user: `apps list` counts per-user and system-wide installs alike.
+            let mut cmd = vec!["flatpak".into(), "uninstall".into(), "-y".into()];
+            cmd.extend(flatpaks.iter().cloned());
+            steps.push((false, cmd));
+        }
+    }
+    Ok(steps)
+}
+
+/// Run install steps. More than one root step shares a single escalation.
+fn run_steps(steps: &[(bool, Vec<String>)]) -> Result<(), CliErr> {
+    let root_count = steps.iter().filter(|(root, _)| *root).count();
+    let batch_root = root_count > 1;
+    let mut groups: Vec<(bool, Vec<Vec<String>>)> = Vec::new();
+    for (root, cmd) in steps {
+        if batch_root && *root && !groups.is_empty() && groups.last().unwrap().0 {
+            groups.last_mut().unwrap().1.push(cmd.clone());
+        } else {
+            groups.push((*root, vec![cmd.clone()]));
+        }
+    }
+    let total = groups.len();
+    for (index, (root, cmds)) in groups.iter().enumerate() {
+        let label = cmds[0][..cmds[0].len().min(3)].join(" ");
+        system::progress(((index + 1) as i64) * 100 / (total as i64 + 1), &label);
+        if *root && batch_root {
+            let joined = system::as_root_all(cmds).map_err(CliErr::Msg)?;
+            system::run(&joined, true, false)?;
+        } else if *root {
+            let joined = system::as_root(cmds[0].clone()).map_err(CliErr::Msg)?;
+            system::run(&joined, true, false)?;
+        } else {
+            for cmd in cmds {
+                system::run(cmd, true, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_list(distro: &system::Distro, as_json: bool) -> Result<i32, CliErr> {
+    let (native, flatpaks) = installed_names(&distro.family, false).map_err(CliErr::Msg)?;
+    let rows: Vec<Value> = load()
+        .map_err(CliErr::Msg)?
+        .iter()
+        .map(|app| view(app, distro, &native, &flatpaks))
+        .collect();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+        return Ok(0);
+    }
+    for row in &rows {
+        let state = if row["installed"].as_bool().unwrap() {
+            "installed"
+        } else if row["available"].as_bool().unwrap() {
+            "available"
+        } else {
+            "unavailable"
+        };
+        let s = |k: &str| row[k].as_str().unwrap_or_default();
+        println!("{}\t{}\t{}\t{}", s("id"), s("name"), s("category"), state);
+    }
+    Ok(0)
+}
+
+pub fn change(distro: &system::Distro, ids: &[String], verb: &str) -> Result<i32, CliErr> {
+    let catalog = load().map_err(CliErr::Msg)?;
+    let apps = select(&catalog, ids).map_err(CliErr::Msg)?;
+    let installed = if verb == "remove" {
+        Some(installed_names(&distro.family, true).map_err(CliErr::Msg)?)
+    } else {
+        None
+    };
+    let (native, flatpaks, unavailable) = match &installed {
+        Some((n, f)) => plan(&apps, distro, Some((n, f))),
+        None => plan(&apps, distro, None),
+    };
+    if !unavailable.is_empty() {
+        return Err(CliErr::Msg(format!(
+            "Not available on {}: {}",
+            distro.family,
+            unavailable.join(", ")
+        )));
+    }
+    let steps = commands_for(&native, &flatpaks, &distro.family, verb).map_err(CliErr::Msg)?;
+    if steps.is_empty() {
+        return Err(CliErr::Msg("Nothing to do.".into()));
+    }
+    system::progress(0, &format!("{verb} {} app(s)", apps.len()));
+    run_steps(&steps)?;
+    system::progress(100, "done");
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn distro(id: &str, family: &str) -> system::Distro {
+        system::Distro {
+            id: id.into(),
+            name: id.into(),
+            family: family.into(),
+        }
+    }
+
+    fn app(json_text: &str) -> Value {
+        serde_json::from_str(json_text).unwrap()
+    }
+
+    #[test]
+    fn catalog_loads_and_is_the_shared_file() {
+        let catalog = load().unwrap();
+        assert_eq!(catalog.len(), 99);
+        assert!(catalog
+            .iter()
+            .all(|a| a["id"].is_string() && a["name"].is_string()));
+    }
+
+    #[test]
+    fn packages_for_ubuntu_override_wins_over_debian() {
+        // firefox: debian list is firefox-esr, ubuntu override is empty (Flathub instead).
+        let firefox = load()
+            .unwrap()
+            .into_iter()
+            .find(|a| a["id"] == "firefox")
+            .unwrap();
+        assert_eq!(
+            packages_for(&firefox, &distro("debian", "debian")),
+            vec!["firefox-esr"]
+        );
+        assert_eq!(
+            packages_for(&firefox, &distro("ubuntu", "debian")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            packages_for(&firefox, &distro("linuxmint", "debian")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            packages_for(&firefox, &distro("arch", "arch")),
+            vec!["firefox"]
+        );
+    }
+
+    #[test]
+    fn view_marks_installed_via_native_or_flatpak() {
+        let firefox = load()
+            .unwrap()
+            .into_iter()
+            .find(|a| a["id"] == "firefox")
+            .unwrap();
+        let d = distro("arch", "arch");
+        let mut native = HashSet::new();
+        native.insert("firefox".to_string());
+        let v = view(&firefox, &d, &native, &HashSet::new());
+        assert_eq!(v["installed"], true);
+        assert_eq!(v["available"], true);
+        let mut flatpaks = HashSet::new();
+        flatpaks.insert("org.mozilla.firefox".to_string());
+        let v = view(&firefox, &d, &HashSet::new(), &flatpaks);
+        assert_eq!(v["installed"], true);
+        let v = view(&firefox, &d, &HashSet::new(), &HashSet::new());
+        assert_eq!(v["installed"], false);
+    }
+
+    #[test]
+    fn plan_native_wins_and_removal_plans_only_what_is_installed() {
+        let firefox = app(
+            r#"{"id":"firefox","packages":{"arch":["firefox"]},"flatpak":"org.mozilla.firefox"}"#,
+        );
+        let d = distro("arch", "arch");
+        let (native, flatpaks, unavail) = plan(&[&firefox], &d, None);
+        assert_eq!(native, vec!["firefox"]);
+        assert!(flatpaks.is_empty() && unavail.is_empty());
+        // Remove with the flatpak installed but the native package not: only the flatpak goes.
+        let n = HashSet::new();
+        let mut f = HashSet::new();
+        f.insert("org.mozilla.firefox".to_string());
+        let (native, flatpaks, _) = plan(&[&firefox], &d, Some((&n, &f)));
+        assert!(native.is_empty());
+        assert_eq!(flatpaks, vec!["org.mozilla.firefox"]);
+        // Nothing installed: skipped entirely.
+        let (native, flatpaks, _) = plan(&[&firefox], &d, Some((&HashSet::new(), &HashSet::new())));
+        assert!(native.is_empty() && flatpaks.is_empty());
+    }
+
+    #[test]
+    fn plan_collects_unavailable() {
+        let git = app(r#"{"id":"git","packages":{"arch":["git"]}}"#);
+        let d = distro("nixos", "nixos"); // no nixos key, no flatpak
+        let (native, flatpaks, unavail) = plan(&[&git], &d, None);
+        assert!(native.is_empty() && flatpaks.is_empty());
+        assert_eq!(unavail, vec!["git"]);
+    }
+
+    #[test]
+    fn commands_for_flatpak_install_uses_the_user_remote() {
+        let steps =
+            commands_for(&[], &["com.brave.Browser".to_string()], "arch", "install").unwrap();
+        assert_eq!(steps.len(), 2);
+        assert!(!steps[0].0 && steps[0].1.contains(&"remote-add".to_string()));
+        assert!(
+            !steps[1].0
+                && steps[1].1.contains(&"install".to_string())
+                && steps[1].1.contains(&"--user".to_string())
+        );
+        // remove needs no root either
+        let steps =
+            commands_for(&[], &["com.brave.Browser".to_string()], "arch", "remove").unwrap();
+        assert_eq!(steps.len(), 1);
+        assert!(!steps[0].0 && steps[0].1[1] == "uninstall");
+    }
+
+    #[test]
+    fn commands_for_debian_install_prepends_apt_update() {
+        let steps = commands_for(&["vlc".to_string()], &[], "debian", "install").unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].1, vec!["sh", "-c", "apt-get update || true"]);
+        assert!(steps[1]
+            .1
+            .windows(3)
+            .any(|w| w == ["apt-get", "install", "-y"]));
+    }
+
+    #[test]
+    fn select_reports_unknown_ids() {
+        let catalog = load().unwrap();
+        let err = select(&catalog, &["bogus".to_string()]).unwrap_err();
+        assert_eq!(err, "Unknown app(s): bogus");
+    }
+}

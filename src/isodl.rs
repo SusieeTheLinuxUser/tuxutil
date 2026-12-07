@@ -65,14 +65,89 @@ fn target<'a>(
     Ok((Some(value.to_string()), None))
 }
 
-fn expanduser(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return format!("{}/{}", home.to_string_lossy(), rest);
+/// The passwd home directory of a user name (getpwnam_r; libc is already a
+/// dependency). None when the name is unknown or has no readable entry.
+fn passwd_home(user: &str) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    let name = CString::new(user).ok()?;
+    // SAFETY: pwd/buf/result are valid, aligned, and live for the whole call;
+    // getpwnam_r only writes through them when it returns 0.
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0u8; 16384];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwnam_r(
+            name.as_ptr(),
+            &mut pwd,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut result,
+        );
+        if rc == 0 && !result.is_null() && !(*result).pw_dir.is_null() {
+            return Some(
+                CStr::from_ptr((*result).pw_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
-    } else if path == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
-            return home.to_string_lossy().into_owned();
+    }
+    None
+}
+
+/// Python's Path.home(): $HOME when set and non-empty, else the current uid's
+/// passwd entry (getpwuid_r). None when neither works.
+fn home_dir() -> Option<String> {
+    use std::ffi::CStr;
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return Some(home.to_string_lossy().into_owned());
+        }
+    }
+    // SAFETY: same pattern as passwd_home.
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0u8; 16384];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(
+            libc::getuid(),
+            &mut pwd,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut result,
+        );
+        if rc == 0 && !result.is_null() && !(*result).pw_dir.is_null() {
+            return Some(
+                CStr::from_ptr((*result).pw_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    None
+}
+
+/// Like Python's Path.expanduser(): ~ and ~/... use the home directory, ~user
+/// resolves through the passwd database (an unknown user stays literal), and
+/// anything else — including plain relative paths — is returned unchanged.
+fn expanduser(path: &str) -> String {
+    if path == "~" {
+        return home_dir().unwrap_or_else(|| path.to_string());
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return match home_dir() {
+            Some(home) => format!("{home}/{rest}"),
+            None => path.to_string(),
+        };
+    }
+    if let Some(rest) = path.strip_prefix('~') {
+        let (user, tail) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        if !user.is_empty() {
+            if let Some(dir) = passwd_home(user) {
+                return format!("{dir}{tail}");
+            }
         }
     }
     path.to_string()
@@ -135,10 +210,17 @@ pub fn cmd_download(args: &DownloadArgs) -> Result<i32, CliErr> {
             .unwrap_or_default(),
         None => match &args.dir {
             Some(d) => expanduser(d),
-            None => format!(
-                "{}/Downloads",
-                std::env::var("HOME").unwrap_or_else(|_| ".".into())
-            ),
+            // Python's Path.home() / "Downloads": fall back to the passwd
+            // entry when HOME is unset, and refuse when there is no home at all.
+            None => match home_dir() {
+                Some(home) => format!("{home}/Downloads"),
+                None => {
+                    return Err(fail(
+                        "cannot determine the home directory (HOME is unset and no passwd entry); pass --dir"
+                            .to_string(),
+                    ))
+                }
+            },
         },
     };
     if system::dry_run() {
@@ -164,6 +246,14 @@ pub fn cmd_download(args: &DownloadArgs) -> Result<i32, CliErr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Env-mutating tests (HOME) must not run concurrently.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn catalog_loads_and_is_the_shared_file() {
@@ -204,13 +294,48 @@ mod tests {
 
     #[test]
     fn expanduser_and_absolute() {
+        let _g = env_lock();
         std::env::set_var("HOME", "/home/tester");
         assert_eq!(expanduser("~/x.iso"), "/home/tester/x.iso");
+        assert_eq!(expanduser("~"), "/home/tester");
         assert_eq!(expanduser("/abs/x.iso"), "/abs/x.iso");
+        assert_eq!(expanduser("rel/x.iso"), "rel/x.iso");
         assert_eq!(
             absolute("rel.iso"),
             format!("{}/rel.iso", std::env::current_dir().unwrap().display())
         );
         assert_eq!(absolute("/abs.iso"), "/abs.iso");
+    }
+
+    #[test]
+    fn expanduser_resolves_named_users_via_passwd() {
+        let _g = env_lock();
+        std::env::set_var("HOME", "/home/tester");
+        // root exists in every passwd database and its pw_dir is /root.
+        assert_eq!(expanduser("~root/x.iso"), "/root/x.iso");
+        assert_eq!(expanduser("~root"), "/root");
+        // An unknown user stays literal, like Python's expanduser.
+        assert_eq!(
+            expanduser("~no-such-user-tuxutil/x.iso"),
+            "~no-such-user-tuxutil/x.iso"
+        );
+        // ~/ still uses HOME, not the passwd entry.
+        assert_eq!(expanduser("~/x.iso"), "/home/tester/x.iso");
+    }
+
+    #[test]
+    fn home_dir_falls_back_to_the_passwd_entry_when_home_is_unset() {
+        let _g = env_lock();
+        std::env::remove_var("HOME");
+        let via_passwd = home_dir().expect("passwd entry for the current uid");
+        assert!(via_passwd.starts_with('/'), "{via_passwd}");
+        // Empty HOME counts as unset too.
+        std::env::set_var("HOME", "");
+        assert_eq!(home_dir().as_deref(), Some(via_passwd.as_str()));
+        std::env::set_var("HOME", "/home/tester");
+        assert_eq!(home_dir().as_deref(), Some("/home/tester"));
+        // With no HOME at all, ~/ uses the passwd home.
+        std::env::remove_var("HOME");
+        assert_eq!(expanduser("~/x.iso"), format!("{via_passwd}/x.iso"));
     }
 }

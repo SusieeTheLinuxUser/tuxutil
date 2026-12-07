@@ -1,7 +1,6 @@
 //! Integration tests for `tuxutil iso`: same assertions as tests/test_isodl.py's
 //! listing/dry-run tests, driven through the compiled binary. No network.
 
-use std::path::PathBuf;
 use std::process::{Command, Output};
 
 fn run(args: &[&str], extra_env: &[(&str, &str)]) -> Output {
@@ -178,9 +177,31 @@ fn bad_target_and_bad_sha256_are_refused() {
 }
 
 #[test]
-fn download_without_dry_run_refuses_until_phase_5() {
+fn dry_run_download_expands_named_user_in_output() {
+    // ~root resolves through the passwd database to /root (dry-run only prints).
     let out = run(
-        &["iso", "download", "arch", "-o", "/tmp/should-not-exist.iso"],
+        &["--dry-run", "iso", "download", "arch", "-o", "~root/x.iso"],
+        &[("HOME", "/home/tester")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "Would download arch to /root/x.iso\n");
+}
+
+#[test]
+fn download_without_dry_run_refuses_until_phase_5() {
+    // A test-owned temp dir, never a shared /tmp path.
+    let dir = std::env::temp_dir().join(format!(
+        "tuxutil-iso-nowrite-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("should-not-exist.iso");
+    let out = run(
+        &["iso", "download", "arch", "-o", target.to_str().unwrap()],
         &[],
     );
     assert_eq!(out.status.code(), Some(1));
@@ -189,5 +210,6 @@ fn download_without_dry_run_refuses_until_phase_5() {
         "{}",
         stderr(&out)
     );
-    assert!(!PathBuf::from("/tmp/should-not-exist.iso").exists());
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

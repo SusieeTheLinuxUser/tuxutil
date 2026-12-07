@@ -208,11 +208,11 @@ fn cmd_doctor(distro: &system::Distro, json: bool, install: bool) -> Result<i32,
             "missing": missing,
             "tuxutil": tux,
         });
-        println!("{}", serde_json::to_string(&value).unwrap());
+        crate::outln!("{}", serde_json::to_string(&value).unwrap());
         return Ok(0);
     }
-    println!("Distro: {} (family: {})", distro.name, distro.family);
-    println!(
+    crate::outln!("Distro: {} (family: {})", distro.name, distro.family);
+    crate::outln!(
         "Missing tools: {}",
         if missing.is_empty() {
             "none".into()
@@ -220,7 +220,7 @@ fn cmd_doctor(distro: &system::Distro, json: bool, install: bool) -> Result<i32,
             missing.join(", ")
         }
     );
-    println!("{}", selfupdate::describe(&tux));
+    crate::outln!("{}", selfupdate::describe(&tux));
     if install && !missing.is_empty() {
         let install_cmd = system::install_cmd(&distro.family).ok_or_else(|| {
             CliErr::Msg(format!(
@@ -282,10 +282,23 @@ fn cmd_update(distro: &system::Distro) -> Result<i32, CliErr> {
 }
 
 pub fn main() -> i32 {
+    // argparse's action="version" fires the moment it sees --version, even when
+    // a later subcommand is invalid; clap parses the whole line first and would
+    // exit 2. Mirror Python: --version before the subcommand wins.
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--version" => {
+                crate::outln!("{}", env!("CARGO_PKG_VERSION"));
+                return 0;
+            }
+            "--dry-run" => {}
+            _ => break, // the subcommand: anything after it belongs to its parser
+        }
+    }
     let cli = Cli::parse();
     system::set_dry_run(cli.dry_run);
     if cli.version {
-        println!("{}", env!("CARGO_PKG_VERSION"));
+        crate::outln!("{}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
     let Some(command) = cli.command else {

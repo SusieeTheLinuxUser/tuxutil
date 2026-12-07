@@ -20,7 +20,57 @@ pub fn load() -> Result<Vec<Value>, String> {
     if !list.iter().all(|it| it.is_object()) {
         return Err("The tweak catalog tweaks.json should be a JSON list of objects.".into());
     }
+    validate(list)?;
     Ok(list.clone())
+}
+
+/// The catalog is trusted data, but a bad edit must fail with one error line,
+/// not a panic in Command::new(&cmd[0]): "check" is one command (a non-empty
+/// array of strings) and "apply"/"undo" are non-empty lists of those.
+fn validate(list: &[Value]) -> Result<(), String> {
+    for tweak in list {
+        let id = tweak["id"].as_str().unwrap_or("?");
+        if !is_argv(&tweak["check"]) {
+            return Err(format!(
+                "The tweak catalog tweaks.json entry '{id}' must have a non-empty \"check\" command (an array of strings)."
+            ));
+        }
+        for key in ["apply", "undo"] {
+            let bad = tweak.get(key).is_some_and(|v| !is_cmd_list(v));
+            if bad {
+                return Err(format!(
+                    "The tweak catalog tweaks.json entry '{id}' has an invalid \"{key}\": expected a non-empty list of non-empty command arrays."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One command: a non-empty array of string parts.
+fn is_argv(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|argv| !argv.is_empty() && argv.iter().all(|part| part.is_string()))
+}
+
+/// A list of commands.
+fn is_cmd_list(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|cmds| !cmds.is_empty() && cmds.iter().all(is_argv))
+}
+
+/// Python's bool() on a JSON value: only false, 0, "", [], {} and null are false.
+fn py_bool(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
 }
 
 pub fn select<'a>(catalog: &'a [Value], ids: &[String]) -> Result<Vec<&'a Value>, String> {
@@ -129,6 +179,10 @@ pub fn applied(tweak: &Value) -> Option<bool> {
                 .collect()
         })
         .unwrap_or_default();
+    if check.is_empty() {
+        // load() rejects this; a direct call must not panic in Command::new(&cmd[0]).
+        return None;
+    }
     let result = system::query(&check, std::time::Duration::from_secs(10));
     if result.code == 127 {
         return None;
@@ -158,7 +212,7 @@ pub fn cmd_list(distro: &system::Distro, as_json: bool) -> Result<i32, CliErr> {
         .map(|t| view(t, &distro.family, units.as_ref()))
         .collect();
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+        crate::outln!("{}", serde_json::to_string_pretty(&rows).unwrap());
         return Ok(0);
     }
     for row in &rows {
@@ -172,7 +226,7 @@ pub fn cmd_list(distro: &system::Distro, as_json: bool) -> Result<i32, CliErr> {
                 _ => "not applied".to_string(),
             }
         };
-        println!("{}\t{}\t{}\t{}", s("id"), s("name"), s("risk"), state);
+        crate::outln!("{}\t{}\t{}\t{}", s("id"), s("name"), s("risk"), state);
     }
     Ok(0)
 }
@@ -208,11 +262,11 @@ pub fn run_actions(distro: &system::Distro, ids: &[String], key: &str) -> Result
         let state = applied(tweak);
         let id = tweak["id"].as_str().unwrap_or_default();
         if key == "apply" && state == Some(true) {
-            println!("skipping {id}: already applied");
+            crate::outln!("skipping {id}: already applied");
             continue;
         }
         if key == "undo" && state == Some(false) {
-            println!("skipping {id}: not applied");
+            crate::outln!("skipping {id}: not applied");
             continue;
         }
         // None means the check could not run, so proceed either way.
@@ -227,7 +281,8 @@ pub fn run_actions(distro: &system::Distro, ids: &[String], key: &str) -> Result
     type Group = (bool, Vec<(String, Vec<String>)>);
     let mut steps: Vec<Step> = Vec::new();
     for tweak in &runnable {
-        let root = tweak.get("root").and_then(|r| r.as_bool()).unwrap_or(true);
+        // Python: bool(tweak.get("root", True)) — 0 and null are false there too.
+        let root = tweak.get("root").map(py_bool).unwrap_or(true);
         if let Some(cmds) = tweak.get(key).and_then(|c| c.as_array()) {
             for cmd in cmds {
                 let argv: Vec<String> = cmd
@@ -238,6 +293,10 @@ pub fn run_actions(distro: &system::Distro, ids: &[String], key: &str) -> Result
                             .collect()
                     })
                     .unwrap_or_default();
+                // load() rejects empty argv; a direct call must not panic in Command::new(&cmd[0]).
+                if argv.is_empty() {
+                    continue;
+                }
                 steps.push((
                     tweak["id"].as_str().unwrap_or_default().to_string(),
                     argv,
@@ -359,5 +418,44 @@ mod tests {
         let catalog = load().unwrap();
         let err = select(&catalog, &["bogus".to_string()]).unwrap_err();
         assert_eq!(err, "Unknown tweak(s): bogus");
+    }
+
+    #[test]
+    fn py_bool_mirrors_python_truthiness() {
+        assert!(py_bool(&json!(true)));
+        assert!(!py_bool(&json!(false)));
+        assert!(!py_bool(&json!(0)));
+        assert!(!py_bool(&json!(0.0)));
+        assert!(py_bool(&json!(2)));
+        assert!(!py_bool(&json!("")));
+        assert!(py_bool(&json!("false"))); // Python: bool("false") is True
+        assert!(!py_bool(&json!(null)));
+        assert!(!py_bool(&json!([])));
+        assert!(py_bool(&json!([0])));
+        assert!(!py_bool(&json!({})));
+    }
+
+    #[test]
+    fn catalog_validation_rejects_empty_or_non_string_commands() {
+        let ok =
+            json!({"id":"a","check":["/bin/true"],"apply":[["/bin/true"]],"undo":[["/bin/false"]]});
+        assert!(validate(&[ok]).is_ok());
+        // no check at all (applied() runs it unconditionally)
+        let bad = json!({"id":"b","apply":[["/bin/true"]]});
+        let err = validate(&[bad]).unwrap_err();
+        assert!(err.contains("'b'") && err.contains("check"), "{err}");
+        // empty or malformed check / apply / undo
+        for bad in [
+            json!({"id":"c","check":[]}),
+            json!({"id":"d","check":[[]]}),
+            json!({"id":"e","check":["/bin/true", 5]}),
+            json!({"id":"f","check":["/bin/true"],"apply":[[]]}),
+            json!({"id":"g","check":["/bin/true"],"undo":"yes"}),
+            json!({"id":"h","check":["/bin/true"],"apply":[]}),
+        ] {
+            assert!(validate(std::slice::from_ref(&bad)).is_err(), "{bad}");
+        }
+        // the shipped catalog passes
+        assert!(validate(&load().unwrap()).is_ok());
     }
 }

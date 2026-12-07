@@ -37,8 +37,53 @@ pub fn cmd_list() -> Result<i32, CliErr> {
             })
         })
         .collect();
-    println!("{}", serde_json::to_string(&rows).unwrap());
+    crate::outln!("{}", serde_json::to_string(&rows).unwrap());
     Ok(0)
+}
+
+/// urllib.parse.urlsplit-style validation of a TARGET URL: scheme http/https
+/// (case-insensitive) and a non-empty authority. reqwest's WHATWG Url is
+/// stricter in some ways and looser in others (it parses `https:///x.iso` as
+/// host x.iso, and punycodes non-ASCII hosts), so split by hand like Python.
+fn split_target_url(value: &str) -> Result<(String, String), String> {
+    let invalid = || "TARGET must be a direct catalog ID or an http(s) URL.".to_string();
+    let Some(colon) = value.find(':') else {
+        return Err(invalid());
+    };
+    let scheme = &value[..colon];
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(invalid());
+    }
+    let rest = &value[colon + 1..];
+    if !rest.starts_with("//") {
+        return Err(invalid());
+    }
+    let authority = rest[2..].split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(invalid());
+    }
+    // An unbalanced bracket can never be a host (IPv6 literals are bracketed);
+    // refuse it instead of handing it to DNS in a later phase.
+    if authority.matches('[').count() != authority.matches(']').count() {
+        return Err(invalid());
+    }
+    // Python's _check_url refuses userinfo: urllib would look up
+    // "user:password@host" as a host name and send the password to DNS.
+    if authority.contains('@') {
+        return Err("Links with a user name or password are not supported.".to_string());
+    }
+    Ok((scheme.to_ascii_lowercase(), authority.to_string()))
+}
+
+/// urlsplit().hostname: the authority without port or IPv6 brackets, lowercased.
+fn url_host(authority: &str) -> String {
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    host.to_lowercase()
 }
 
 /// (url, entry): a catalog ID resolves to its entry (None url), anything else
@@ -57,12 +102,11 @@ fn target<'a>(
         }
         return Ok((None, Some(entry)));
     }
-    let parsed = reqwest::Url::parse(value)
-        .map_err(|_| "TARGET must be a direct catalog ID or an http(s) URL.".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err("TARGET must be a direct catalog ID or an http(s) URL.".to_string());
-    }
-    Ok((Some(value.to_string()), None))
+    // Newer urlsplit/WHATWG strip leading control characters and spaces before
+    // parsing; do the same for URLs, but keep catalog ID matching exact.
+    let trimmed = value.trim_start_matches(|c: char| c.is_ascii_control() || c == ' ');
+    split_target_url(trimmed)?;
+    Ok((Some(trimmed.to_string()), None))
 }
 
 /// The passwd home directory of a user name (getpwnam_r; libc is already a
@@ -176,17 +220,17 @@ pub struct DownloadArgs {
 pub fn cmd_download(args: &DownloadArgs) -> Result<i32, CliErr> {
     let fail = |msg: String| CliErr::Msg(format!("Download failed: {msg}"));
     // The GUI sends pasted links here, because a signed link in argv is readable by other local users.
+    // Python: args.target or os.environ.pop("TUXUTIL_DOWNLOAD_URL", "") — an
+    // empty TARGET (or empty env value) counts as "no target".
     let target_value = match &args.target {
-        Some(t) => t.clone(),
-        None => match std::env::var("TUXUTIL_DOWNLOAD_URL") {
-            Ok(t) => t,
-            Err(_) => {
-                return Err(fail(
-                    "TARGET is required: a catalog ID or an http(s) URL.".to_string(),
-                ))
-            }
-        },
+        Some(t) if !t.is_empty() => t.clone(),
+        _ => std::env::var("TUXUTIL_DOWNLOAD_URL").unwrap_or_default(),
     };
+    if target_value.is_empty() {
+        return Err(fail(
+            "TARGET is required: a catalog ID or an http(s) URL.".to_string(),
+        ));
+    }
     let catalog = load().map_err(CliErr::Msg)?;
     let (url, entry) = target(&target_value, &catalog).map_err(fail)?;
     let expected = args.sha256.as_ref().map(|s| s.trim().to_lowercase());
@@ -202,13 +246,18 @@ pub fn cmd_download(args: &DownloadArgs) -> Result<i32, CliErr> {
             ));
         }
     }
-    let output = args.output.as_ref().map(|o| expanduser(o));
+    // Python: `if args.output` / `if args.dir` — an empty string counts as unset.
+    let output = args
+        .output
+        .as_deref()
+        .filter(|o| !o.is_empty())
+        .map(expanduser);
     let folder = match &output {
         Some(o) => std::path::Path::new(o)
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        None => match &args.dir {
+        None => match args.dir.as_deref().filter(|d| !d.is_empty()) {
             Some(d) => expanduser(d),
             // Python's Path.home() / "Downloads": fall back to the passwd
             // entry when HOME is unset, and refuse when there is no home at all.
@@ -226,12 +275,11 @@ pub fn cmd_download(args: &DownloadArgs) -> Result<i32, CliErr> {
     if system::dry_run() {
         let name = match &entry {
             Some(e) => e["id"].as_str().unwrap_or("").to_string(),
-            None => reqwest::Url::parse(url.as_deref().unwrap())
-                .ok()
-                .and_then(|u| u.host_str().map(String::from))
+            None => split_target_url(url.as_deref().unwrap())
+                .map(|(_, authority)| url_host(&authority))
                 .unwrap_or_default(),
         };
-        println!(
+        crate::outln!(
             "Would download {name} to {}",
             absolute(&(output.unwrap_or(folder)))
         );
@@ -277,6 +325,42 @@ mod tests {
         // windows-11 has no direct download
         let err = target("windows-11", &catalog).unwrap_err();
         assert!(err.contains("has no direct download; open https://www.microsoft.com/software-download/windows11"), "{err}");
+    }
+
+    #[test]
+    fn target_url_validation_matches_urlsplit_not_whatwg() {
+        let catalog = load().unwrap();
+        // urlsplit rejects these (empty netloc); reqwest's WHATWG Url accepted them.
+        assert!(target("https:///x.iso", &catalog).is_err());
+        assert!(target("https:example.com/x.iso", &catalog).is_err());
+        assert!(target("https://", &catalog).is_err());
+        // urlsplit accepts a space in the host; WHATWG Url rejected it.
+        let (url, entry) = target("https://exa mple.com/x.iso", &catalog).unwrap();
+        assert_eq!(url.unwrap(), "https://exa mple.com/x.iso");
+        assert!(entry.is_none());
+        // the scheme check is case-insensitive, like urlsplit().scheme.lower()
+        assert!(target("HTTPS://EXAMPLE.COM/x.iso", &catalog).is_ok());
+        // userinfo is refused, like Python's _check_url at request time
+        let err = target("https://user:pw@example.com/x.iso", &catalog).unwrap_err();
+        assert!(err.contains("user name or password"), "{err}");
+        // the dry-run host name: no port, no IPv6 brackets, lowercased, not punycoded
+        let (_, authority) = split_target_url("https://BÜCHER.de:8443/x.iso").unwrap();
+        assert_eq!(url_host(&authority), "bücher.de");
+        let (_, authority) = split_target_url("http://[::1]:8080/x").unwrap();
+        assert_eq!(url_host(&authority), "::1");
+        let (_, authority) = split_target_url("https://Example.COM/x").unwrap();
+        assert_eq!(url_host(&authority), "example.com");
+        // an unbalanced bracket in the authority is refused; balanced IPv6 stays ok
+        assert!(target("https://ex[ample.com/x.iso", &catalog).is_err());
+        assert!(target("https://example.com]/x.iso", &catalog).is_err());
+        assert!(target("http://[::1]:8080/x", &catalog).is_ok());
+        // leading spaces/control chars are stripped before URL validation,
+        // and the trimmed URL is what gets used; catalog IDs stay exact
+        let (url, _) = target("  https://example.com/x.iso", &catalog).unwrap();
+        assert_eq!(url.unwrap(), "https://example.com/x.iso");
+        let (url, _) = target("\thttps://example.com/x.iso", &catalog).unwrap();
+        assert_eq!(url.unwrap(), "https://example.com/x.iso");
+        assert!(target(" arch", &catalog).is_err()); // no catalog match, not a URL
     }
 
     #[test]

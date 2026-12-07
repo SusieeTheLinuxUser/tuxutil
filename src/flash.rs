@@ -333,13 +333,43 @@ pub fn flatten_findmnt(doc: &Value) -> Vec<&Value> {
     found
 }
 
-/// Every swap entry in /proc/swaps: block devices and swapfiles alike.
+/// Decode the octal escapes the kernel writes into /proc/swaps (and
+/// /proc/mounts): seq_escape(path, " \t\n\\") renders space, tab, newline and
+/// backslash as \040, \011, \012, \134. A swapfile under a mount path with
+/// whitespace must still match its real (unescaped) findmnt target.
+pub fn decode_proc_escapes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = bytes[i] == b'\\'
+            && i + 4 <= bytes.len()
+            && bytes[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7'));
+        if escaped {
+            let value = (bytes[i + 1] - b'0') as u16 * 64
+                + (bytes[i + 2] - b'0') as u16 * 8
+                + (bytes[i + 3] - b'0') as u16;
+            if value <= 0x7f {
+                // The input was valid UTF-8 and only ASCII bytes are inserted.
+                out.push(value as u8);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Every swap entry in /proc/swaps: block devices and swapfiles alike, with
+/// the kernel's octal escapes decoded.
 pub fn parse_swaps(text: &str) -> Vec<String> {
     text.lines()
         .skip(1)
         .filter_map(|l| l.split_whitespace().next())
         .filter(|p| !p.is_empty())
-        .map(String::from)
+        .map(decode_proc_escapes)
         .collect()
 }
 
@@ -709,7 +739,7 @@ pub fn cmd_list(as_json: bool) -> Result<i32, CliErr> {
     let (normal, inverse, mounts, swaps, zram) = load_snapshot()?;
     let rows = list_disks(&normal, &inverse, &mounts, &swaps, &zram);
     if as_json {
-        println!("{}", serde_json::to_string(&rows).unwrap());
+        crate::outln!("{}", serde_json::to_string(&rows).unwrap());
     } else {
         for row in &rows {
             let state = if row["safe"].as_bool().unwrap() {
@@ -717,8 +747,8 @@ pub fn cmd_list(as_json: bool) -> Result<i32, CliErr> {
             } else {
                 "unsafe"
             };
-            println!(
-                "{}\t{}\t{}\t{}\t{}",
+            crate::outln!(
+                "{}	{}	{}	{}	{}",
                 row["path"].as_str().unwrap_or(""),
                 row["size_bytes"],
                 row["transport"].as_str().unwrap_or(""),
@@ -850,6 +880,30 @@ pub struct Plan {
     pub block: bool,
 }
 
+/// What prepare() needs from stat(): split out so unit tests can fake a
+/// block device without ever touching /dev.
+pub struct DeviceMeta {
+    pub block: bool,
+    pub file: bool,
+    pub len: u64,
+}
+
+fn real_meta(path: &str) -> std::io::Result<DeviceMeta> {
+    let md = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    let block = {
+        use std::os::unix::fs::FileTypeExt;
+        md.file_type().is_block_device()
+    };
+    #[cfg(not(unix))]
+    let block = false;
+    Ok(DeviceMeta {
+        block,
+        file: md.is_file(),
+        len: md.len(),
+    })
+}
+
 /// Every safety check, except the final unmount. expect_id: the disk_id the user
 /// picked from the list; without it, a stick swapped for another one on the same
 /// path between pick and write would be written to.
@@ -859,6 +913,17 @@ pub fn prepare(
     confirm: &str,
     snapshot: Option<Snapshot>,
     expect_id: Option<&str>,
+) -> Result<Plan, CliErr> {
+    prepare_with(iso, device, confirm, snapshot, expect_id, real_meta)
+}
+
+fn prepare_with(
+    iso: &str,
+    device: &str,
+    confirm: &str,
+    snapshot: Option<Snapshot>,
+    expect_id: Option<&str>,
+    meta: impl Fn(&str) -> std::io::Result<DeviceMeta>,
 ) -> Result<Plan, CliErr> {
     require_confirm(device, confirm)?;
     if test_mode() && (is_under_dev(device) || is_under_dev(&canon(device))) {
@@ -871,15 +936,8 @@ pub fn prepare(
         return Err(refuse(format!("ISO not found: {iso}")));
     }
     let real = canon(device);
-    let md = std::fs::metadata(&real).map_err(|e| refuse(format!("cannot stat {device}: {e}")))?;
-    #[cfg(unix)]
-    let block = {
-        use std::os::unix::fs::FileTypeExt;
-        md.file_type().is_block_device()
-    };
-    #[cfg(not(unix))]
-    let block = false;
-    let size = if block {
+    let md = meta(&real).map_err(|e| refuse(format!("cannot stat {device}: {e}")))?;
+    let size = if md.block {
         let snap = match snapshot {
             Some(s) => s,
             None => load_snapshot()?,
@@ -902,13 +960,13 @@ pub fn prepare(
             }
         }
         block_size(&real, &snap)?
-    } else if test_mode() && md.is_file() {
+    } else if test_mode() && md.file {
         if is_under_dev(&real) || !is_under_work(&real) {
             return Err(refuse(
                 "test mode only allows a regular file under .work".to_string(),
             ));
         }
-        md.len()
+        md.len
     } else {
         return Err(refuse(format!("{real} is not a block device")));
     };
@@ -930,7 +988,7 @@ pub fn prepare(
         iso: iso_real,
         device: real,
         size,
-        block,
+        block: md.block,
     })
 }
 
@@ -1009,7 +1067,7 @@ pub fn cmd_write_root(args: &WriteArgs) -> Result<i32, CliErr> {
         args.expect_id.as_deref(),
     )?;
     if system::dry_run() {
-        println!("flash: dry-run; not unmounting or writing {}", plan.device);
+        crate::outln!("flash: dry-run; not unmounting or writing {}", plan.device);
         return Ok(0);
     }
     // Phase 4 ports the actual writer (unmount, raw write, verify, recheck).
@@ -1171,6 +1229,26 @@ mod tests {
     }
 
     #[test]
+    fn parse_swaps_decodes_the_kernels_octal_escapes() {
+        // seq_escape writes a space in the path as \040, so the field has no
+        // literal whitespace and still splits as one token.
+        let text = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n/run/media/u/My\\040Stick/swapfile\t\t\t\tfile\t1024\t0\t-2\n";
+        assert_eq!(parse_swaps(text), vec!["/run/media/u/My Stick/swapfile"]);
+    }
+
+    #[test]
+    fn decode_proc_escapes_decodes_space_tab_newline_and_backslash() {
+        assert_eq!(
+            decode_proc_escapes("/a\\040b\\011c\\012d\\134e"),
+            "/a b\tc\nd\\e"
+        );
+        assert_eq!(decode_proc_escapes("/plain/path"), "/plain/path");
+        // A backslash that is not an octal escape stays literal.
+        assert_eq!(decode_proc_escapes("/a\\b"), "/a\\b");
+        assert_eq!(decode_proc_escapes("\\1340"), "\\0");
+    }
+
+    #[test]
     fn collect_backing_devs_keeps_the_marker_on_entry_error() {
         let entries = vec![
             ("zram0".to_string(), Ok("/dev/sda\n".to_string())),
@@ -1248,6 +1326,32 @@ mod tests {
         let rows = list_disks(&normal, &inverse, &findmnt, swaps, &[]);
         let sdb = rows.iter().find(|r| r["path"] == "/dev/sdb").unwrap();
         assert_eq!(sdb["safe"], false);
+        assert_eq!(sdb["reason"], "holds swap");
+        // the swapfile must not leak onto the disk holding /
+        let sda = rows.iter().find(|r| r["path"] == "/dev/sda").unwrap();
+        assert_eq!(sda["reason"], "holds /, /boot");
+    }
+
+    #[test]
+    fn swapfile_under_a_mount_path_with_a_space_blocks_the_right_disk() {
+        // /proc/swaps escapes the space in the mount path as \040; without
+        // decoding, the swapfile matches no mount and the stick shows safe.
+        let (normal, mut inverse, _, _) = fixture();
+        inverse["blockdevices"]
+            .as_array_mut()
+            .unwrap()
+            .push(v(
+                r#"{"name":"sdb1","path":"/dev/sdb1","type":"part","children":[{"name":"sdb","path":"/dev/sdb"}]}"#,
+            ));
+        let findmnt = v(r#"{"filesystems":[
+            {"target":"/","source":"/dev/sda2","fstype":"ext4"},
+            {"target":"/boot","source":"/dev/sda1","fstype":"vfat"},
+            {"target":"/run/media/u/My Stick","source":"/dev/sdb1","fstype":"exfat"}
+        ]}"#);
+        let swaps = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n/run/media/u/My\\040Stick/swapfile\t\t\t\tfile\t1024\t0\t-2\n";
+        let rows = list_disks(&normal, &inverse, &findmnt, swaps, &[]);
+        let sdb = rows.iter().find(|r| r["path"] == "/dev/sdb").unwrap();
+        assert_eq!(sdb["safe"], false, "the stick holds the swapfile");
         assert_eq!(sdb["reason"], "holds swap");
         // the swapfile must not leak onto the disk holding /
         let sda = rows.iter().find(|r| r["path"] == "/dev/sda").unwrap();
@@ -1412,5 +1516,133 @@ mod write_tests {
                 "32017047552:Stick:S2"
             ]
         );
+    }
+
+    // --- the block-device branch of prepare(): fake stat, fixture snapshot ---
+
+    /// A stat stand-in that reports any /dev path as a block device and defers
+    /// to the real fs for everything else (the ISO). No /dev file is read.
+    fn fake_block_meta(path: &str) -> std::io::Result<DeviceMeta> {
+        if path.starts_with("/dev/") {
+            Ok(DeviceMeta {
+                block: true,
+                file: false,
+                len: 0,
+            })
+        } else {
+            real_meta(path)
+        }
+    }
+
+    const TEST_DISK: &str = "/dev/tuxutiltest0"; // cannot exist on a real host
+
+    /// A snapshot whose only whole disk is the stick at TEST_DISK.
+    fn block_snap(findmnt: &str, swaps: &str) -> Snapshot {
+        let normal = v(r#"{"blockdevices":[
+            {"name":"tuxutiltest0","path":"/dev/tuxutiltest0","type":"disk","size":"32017047552","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],
+             "children":[{"name":"tuxutiltest0p1","path":"/dev/tuxutiltest0p1","type":"part","size":"32017000000","fstype":null,"mountpoints":[null]}]}
+        ]}"#);
+        let inverse = v(r#"{"blockdevices":[
+            {"name":"tuxutiltest0","path":"/dev/tuxutiltest0","type":"disk","children":[]},
+            {"name":"tuxutiltest0p1","path":"/dev/tuxutiltest0p1","type":"part","children":[{"name":"tuxutiltest0","path":"/dev/tuxutiltest0"}]}
+        ]}"#);
+        (normal, inverse, v(findmnt), swaps.to_string(), Vec::new())
+    }
+
+    fn temp_iso() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "tuxutil-prepare-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, vec![0u8; 100]).unwrap();
+        path
+    }
+
+    fn err_msg(result: Result<Plan, CliErr>) -> String {
+        match result {
+            Err(CliErr::Msg(m)) => m,
+            Err(CliErr::Run(e)) => format!("run error: {e:?}"),
+            Ok(_) => panic!("expected a refusal"),
+        }
+    }
+
+    fn plan_of(result: Result<Plan, CliErr>) -> Plan {
+        match result {
+            Ok(p) => p,
+            Err(CliErr::Msg(m)) => panic!("unexpected refusal: {m}"),
+            Err(CliErr::Run(e)) => panic!("unexpected run error: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn prepare_refuses_a_block_disk_that_holds_a_swapfile_under_a_spaced_mount() {
+        // Never test mode here: the block branch is what is under test.
+        std::env::remove_var(TEST_ENV);
+        let iso = temp_iso();
+        // The swapfile sits under a mount path with a space; /proc/swaps
+        // escapes it as \040, which parse_swaps now decodes.
+        let findmnt = r#"{"filesystems":[
+            {"target":"/run/media/u/My Stick","source":"/dev/tuxutiltest0p1","fstype":"exfat"}
+        ]}"#;
+        let swaps = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n/run/media/u/My\\040Stick/swapfile\t\t\t\tfile\t1024\t0\t-2\n";
+        let snap = block_snap(findmnt, swaps);
+        let err = err_msg(prepare_with(
+            iso.to_str().unwrap(),
+            TEST_DISK,
+            TEST_DISK,
+            Some(snap),
+            None,
+            fake_block_meta,
+        ));
+        assert!(
+            err.contains(&format!("refusing: {TEST_DISK}: holds swap")),
+            "{err}"
+        );
+        let _ = std::fs::remove_file(&iso);
+    }
+
+    #[test]
+    fn prepare_refuses_a_stick_swapped_onto_the_same_path() {
+        std::env::remove_var(TEST_ENV);
+        let iso = temp_iso();
+        let empty_swaps = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n";
+        let findmnt = r#"{"filesystems":[]}"#;
+        // The picked id belongs to a different stick now on the same path.
+        let err = err_msg(prepare_with(
+            iso.to_str().unwrap(),
+            TEST_DISK,
+            TEST_DISK,
+            Some(block_snap(findmnt, empty_swaps)),
+            Some("32017047552:Other:X"),
+            fake_block_meta,
+        ));
+        assert!(err.contains("no longer the disk you picked"), "{err}");
+        // The matching id passes and yields a block plan of the lsblk size.
+        let plan = plan_of(prepare_with(
+            iso.to_str().unwrap(),
+            TEST_DISK,
+            TEST_DISK,
+            Some(block_snap(findmnt, empty_swaps)),
+            Some("32017047552:Stick:S2"),
+            fake_block_meta,
+        ));
+        assert!(plan.block);
+        assert_eq!(plan.size, 32017047552);
+        assert_eq!(plan.device, TEST_DISK);
+        // Without --expect-id the same disk is allowed too.
+        let plan = plan_of(prepare_with(
+            iso.to_str().unwrap(),
+            TEST_DISK,
+            TEST_DISK,
+            Some(block_snap(findmnt, empty_swaps)),
+            None,
+            fake_block_meta,
+        ));
+        assert!(plan.block);
+        let _ = std::fs::remove_file(&iso);
     }
 }

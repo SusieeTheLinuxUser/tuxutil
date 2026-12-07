@@ -25,6 +25,22 @@ fn version_works_with_dry_run() {
 }
 
 #[test]
+fn version_before_an_invalid_subcommand_wins_like_argparse() {
+    // argparse's action="version" exits when it sees --version, before the
+    // unknown subcommand is reported.
+    let out = tuxutil(&["--version", "frobnicate"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "0.2.7\n");
+}
+
+#[test]
+fn version_after_a_subcommand_is_still_a_usage_error() {
+    // Only the top-level parser knows --version; a subparser rejects it.
+    let out = tuxutil(&["apps", "list", "--version"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
 fn no_arguments_prints_help_and_exits_2() {
     // Python opens the GUI with no arguments; the Rust GUI is phase 6.
     let out = tuxutil(&[]);

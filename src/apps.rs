@@ -353,7 +353,7 @@ pub fn cmd_list(distro: &system::Distro, as_json: bool) -> Result<i32, CliErr> {
         .map(|app| view(app, distro, &native, &flatpaks))
         .collect();
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+        crate::outln!("{}", serde_json::to_string_pretty(&rows).unwrap());
         return Ok(0);
     }
     for row in &rows {
@@ -365,7 +365,7 @@ pub fn cmd_list(distro: &system::Distro, as_json: bool) -> Result<i32, CliErr> {
             "unavailable"
         };
         let s = |k: &str| row[k].as_str().unwrap_or_default();
-        println!("{}\t{}\t{}\t{}", s("id"), s("name"), s("category"), state);
+        crate::outln!("{}\t{}\t{}\t{}", s("id"), s("name"), s("category"), state);
     }
     Ok(0)
 }

@@ -169,17 +169,35 @@ fn iso_bigger_than_target_is_refused() {
 #[test]
 fn test_mode_only_allows_files_under_work() {
     let fx = Fixture::new("nowork");
-    let outside = fx.dir.join("stick.img"); // not under .work
+    // Not under temp_dir(): TMPDIR could itself be /tmp/.work, which would
+    // put a ".work" component into the target and break this test's premise.
+    // The crate's target dir is writable during tests and TMPDIR-independent.
+    let outside_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "target/tuxutil-nowork-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside = outside_dir.join("stick.img"); // not under .work
     std::fs::write(&outside, vec![0u8; 1000]).unwrap();
+    let outside_str = outside.to_str().unwrap().to_string();
+    assert!(
+        !outside_str.split('/').any(|part| part == ".work"),
+        "test premise broken: {outside_str} has a .work component"
+    );
     let out = fx.run(&[
         "--dry-run",
         "flash",
         "write",
         fx.iso.to_str().unwrap(),
-        outside.to_str().unwrap(),
+        &outside_str,
         "--confirm",
-        outside.to_str().unwrap(),
+        &outside_str,
     ]);
+    let _ = std::fs::remove_dir_all(&outside_dir);
     assert_eq!(out.status.code(), Some(1));
     assert!(
         stderr(&out).contains("refusing: test mode only allows a regular file under .work"),
@@ -219,6 +237,10 @@ fn regular_file_outside_test_mode_is_refused() {
 fn write_without_dry_run_refuses_until_phase_4() {
     // Even with every check passing, the Rust binary must not write anything yet.
     let fx = Fixture::new("nowrite");
+    // ISO bytes differ from the target's, so any write — truncating or not —
+    // changes the full contents and would be caught below.
+    std::fs::write(&fx.iso, vec![0xAB; 100]).unwrap();
+    let before = std::fs::read(&fx.stick).unwrap();
     let args = fx.write_args(&[]);
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let out = fx.run(&arg_refs);
@@ -228,6 +250,6 @@ fn write_without_dry_run_refuses_until_phase_4() {
         "{}",
         stderr(&out)
     );
-    // and the target file is untouched
-    assert_eq!(std::fs::metadata(&fx.stick).unwrap().len(), 1000);
+    // and the target file is untouched, byte for byte
+    assert_eq!(std::fs::read(&fx.stick).unwrap(), before);
 }

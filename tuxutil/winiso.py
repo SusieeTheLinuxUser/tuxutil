@@ -961,7 +961,9 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
             raise SystemExit(f"Driver directory not found: {directory}")
         # _wim_quote cannot represent a literal quote in a WIM update path;
         # reject it here instead of sending wimlib a different directory.
-        if '"' in directory:
+        # Check the absolute path as well: a relative path gains a quote from
+        # the current directory when that contains one.
+        if '"' in os.path.abspath(directory):
             raise SystemExit(f"Driver directory path cannot be used in a WIM update "
                              f"(quotes are not supported): {directory}")
     if opts.compression not in ("solid", "lzx", "none"):
@@ -973,6 +975,11 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
     extract_dir = os.path.join(work_dir, "extract")
 
     try:
+        # The setup-script path lives under the work dir, so a quote in
+        # --work-dir or the output parent would be stripped by _wim_quote.
+        if '"' in work_dir:
+            raise SystemExit(f"Work directory path cannot be used in a WIM update "
+                             f"(quotes are not supported): {work_dir}")
         _check_disk_space(work_dir, iso_path)
         _do_build(iso_path, output_path, opts, work_dir, extract_dir)
     except BaseException:

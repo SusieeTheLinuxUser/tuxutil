@@ -1742,7 +1742,10 @@ pub fn build_iso(
         }
         // wim_quote cannot represent a literal quote in a WIM update path;
         // reject it here instead of sending wimlib a different directory.
-        if directory.contains('"') {
+        // Check the absolute path as well: a relative path gains a quote from
+        // the current directory when that contains one.
+        let absolute = abs_path(directory);
+        if directory.contains('"') || absolute.to_string_lossy().contains('"') {
             return Err(die(format!(
                 "Driver directory path cannot be used in a WIM update (quotes are not supported): {directory}"
             )));
@@ -1756,6 +1759,14 @@ pub fn build_iso(
     }
     let work = own_work_dir(work_dir, &output_abs)?;
     build_in(work, |work| {
+        // The setup-script path lives under the work dir, so a quote in
+        // --work-dir or the output parent would be stripped by wim_quote.
+        if work.to_string_lossy().contains('"') {
+            return Err(die(format!(
+                "Work directory path cannot be used in a WIM update (quotes are not supported): {}",
+                work.display()
+            )));
+        }
         check_disk_space(work, &iso_abs)?;
         do_build(&iso_abs, &output_abs, opts, work)
     })

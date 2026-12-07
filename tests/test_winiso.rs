@@ -33,6 +33,16 @@ impl Fixture {
     /// `system_path` keeps /usr/bin visible so a stub can call mkdir and head.
     /// The stub directory stays first, so `7z` is still our fake.
     fn run_with(&self, args: &[&str], extra: &[(&str, &str)], system_path: bool) -> Output {
+        self.run_full(args, extra, system_path, None)
+    }
+
+    fn run_full(
+        &self,
+        args: &[&str],
+        extra: &[(&str, &str)],
+        system_path: bool,
+        cwd: Option<&Path>,
+    ) -> Output {
         let path = if system_path {
             let mut path = self.dir.as_os_str().to_os_string();
             path.push(":");
@@ -53,6 +63,9 @@ impl Fixture {
             .env_remove("TUXUTIL_PASSWORD");
         for (key, value) in extra {
             cmd.env(key, value);
+        }
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
         }
         cmd.output().expect("run tuxutil")
     }
@@ -393,6 +406,74 @@ fn driver_dir_with_a_quote_is_rejected_before_extraction() {
     let err = stderr(&out);
     assert!(err.contains("quotes are not supported"), "{err}");
     assert!(!out_iso.exists());
+}
+
+#[test]
+fn relative_driver_path_with_a_quote_in_cwd_is_rejected() {
+    let fx = Fixture::new("cwdquote");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    let cwd = fx.dir.join("cq\"wd");
+    std::fs::create_dir_all(cwd.join("drv")).unwrap();
+    std::fs::write(&iso, b"windows").unwrap();
+    // The driver path itself has no quote, but making it absolute joins the
+    // current directory, which does.
+    let out = fx.run_full(
+        &[
+            "winiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            out_iso.to_str().unwrap(),
+            "--drivers",
+            "drv",
+        ],
+        &[],
+        true,
+        Some(&cwd),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("quotes are not supported"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!out_iso.exists());
+}
+
+#[test]
+fn quoted_work_dir_is_rejected_and_cleaned_up() {
+    let fx = Fixture::new("workquote");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    let work = fx.dir.join("work\"dir");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(&iso, b"windows").unwrap();
+    let out = fx.run_tools(&[
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+        "--work-dir",
+        work.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("quotes are not supported"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!out_iso.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&work)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("tuxutil-winiso-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 #[test]

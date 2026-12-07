@@ -1,0 +1,153 @@
+//! Integration tests for `tuxutil flash list`: same assertions as
+//! tests/test_flash.py's listing tests, driven through the compiled binary
+//! with stub lsblk/findmnt on PATH. No real block devices are touched.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const LSBLK_NORMAL: &str = r#"{"blockdevices":[
+    {"name":"sda","path":"/dev/sda","type":"disk","size":"256060514304","tran":"sata","rm":false,"model":"Internal","serial":"S1","fstype":null,"mountpoints":[null],
+     "children":[{"name":"sda2","path":"/dev/sda2","type":"part","size":"254985748480","fstype":"ext4","mountpoints":["/"]}]},
+    {"name":"sdb","path":"/dev/sdb","type":"disk","size":"32017047552","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],"children":[]}
+]}"#;
+
+const LSBLK_INVERSE: &str = r#"{"blockdevices":[
+    {"name":"sda","path":"/dev/sda","type":"disk","children":[]},
+    {"name":"sda2","path":"/dev/sda2","type":"part","children":[{"name":"sda","path":"/dev/sda"}]},
+    {"name":"sdb","path":"/dev/sdb","type":"disk","children":[]}
+]}"#;
+
+const FINDMNT: &str = r#"{"filesystems":[
+    {"target":"/","source":"/dev/sda2","fstype":"ext4","children":[]}
+]}"#;
+
+struct Fixture {
+    dir: PathBuf,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "tuxutil-flash-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let lsblk = dir.join("lsblk");
+            std::fs::write(
+                &lsblk,
+                format!("#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then\nprintf '%s\\n' '{LSBLK_INVERSE}'\nelse\nprintf '%s\\n' '{LSBLK_NORMAL}'\nfi\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&lsblk, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let findmnt = dir.join("findmnt");
+            std::fs::write(&findmnt, format!("#!/bin/sh\nprintf '%s\\n' '{FINDMNT}'\n")).unwrap();
+            std::fs::set_permissions(&findmnt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // fixture host files so the snapshot is deterministic
+        std::fs::write(
+            dir.join("swaps"),
+            "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("sysblock")).unwrap();
+        Fixture { dir }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_tuxutil"))
+            .args(args)
+            .env("PATH", &self.dir)
+            .env("TUXUTIL_PROC_SWAPS", self.dir.join("swaps"))
+            .env("TUXUTIL_SYS_BLOCK", self.dir.join("sysblock"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .expect("run tuxutil")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn flash_list_json_shape_and_safety() {
+    let fx = Fixture::new("list");
+    let out = fx.run(&["flash", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        for key in [
+            "path",
+            "id",
+            "model",
+            "size_bytes",
+            "transport",
+            "removable",
+            "safe",
+            "reason",
+        ] {
+            assert!(row.get(key).is_some(), "missing {key} in {row}");
+        }
+    }
+    let sda = rows.iter().find(|r| r["path"] == "/dev/sda").unwrap();
+    assert_eq!(sda["safe"], false);
+    // the host's real /proc/swaps may add "swap" to the reason, so match on the mount part
+    assert!(
+        sda["reason"].as_str().unwrap().contains("holds /"),
+        "{}",
+        sda["reason"]
+    );
+    let sdb = rows.iter().find(|r| r["path"] == "/dev/sdb").unwrap();
+    assert_eq!(sdb["safe"], true);
+    assert_eq!(sdb["id"], "32017047552:Stick:S2");
+}
+
+#[test]
+fn dry_run_flash_list_still_reads_disks() {
+    // The plan requires this parity: query() never dry-runs, so --dry-run
+    // flash list --json still lists the real (stubbed) disks.
+    let fx = Fixture::new("dry-list");
+    let out = fx.run(&["--dry-run", "flash", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(!text.contains("$ "), "{text}");
+    let rows: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn flash_list_text_output() {
+    let fx = Fixture::new("text");
+    let out = fx.run(&["flash", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("/dev/sda\t256060514304\tsata\tunsafe\tholds /"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/dev/sdb\t32017047552\tusb\tsafe\t"),
+        "{text}"
+    );
+}

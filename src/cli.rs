@@ -45,6 +45,20 @@ enum Commands {
         #[command(subcommand)]
         command: TweaksCommands,
     },
+    /// write an ISO to a USB stick
+    Flash {
+        #[command(subcommand)]
+        command: FlashCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum FlashCommands {
+    /// list whole disks and whether they are safe to flash
+    List {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -228,6 +242,9 @@ pub fn main() -> i32 {
                 TweaksCommands::Undo { ids } => crate::tweaks::run_actions(&distro, &ids, "undo"),
             }
         }
+        Commands::Flash { command } => match command {
+            FlashCommands::List { json } => crate::flash::cmd_list(json),
+        },
     };
     match result {
         Ok(code) => code,

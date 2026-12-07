@@ -89,38 +89,61 @@ pub fn capture(cmd: &[String]) -> Result<String, CliErr> {
 
 pub const UNREADABLE_ZRAM: &str = "unreadable zram backing_dev";
 
+/// Backing devices from already-read (name, backing_dev) pairs. A directory
+/// entry that failed to enumerate (`unreadable_entry`) could hide a store, so
+/// it keeps UNREADABLE_ZRAM alongside the entries that did read.
+fn collect_backing_devs(
+    unreadable_entry: bool,
+    mut entries: Vec<(String, std::io::Result<String>)>,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    if unreadable_entry {
+        found.push(UNREADABLE_ZRAM.to_string());
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, read) in entries {
+        if !name.starts_with("zram") {
+            continue;
+        }
+        match read {
+            Ok(v) => {
+                let v = v.trim();
+                if !v.is_empty() && v != "none" {
+                    found.push(v.to_string());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => found.push(UNREADABLE_ZRAM.to_string()),
+        }
+    }
+    found
+}
+
 /// Device paths zram uses as writeback stores, one per configured zram device.
 /// A store the kernel holds open shows no mount and no swap, so nothing else
 /// places it on a disk. An entry we cannot read could hide a store, so it comes
 /// back as UNREADABLE_ZRAM, which places on no disk and therefore blocks all.
 pub fn zram_backing_devs(root: &str) -> Vec<String> {
-    let mut found = Vec::new();
     let entries = match std::fs::read_dir(root) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return found,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(_) => return vec![UNREADABLE_ZRAM.to_string()],
     };
-    let mut names: Vec<String> = entries
-        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .collect();
-    names.sort();
-    for name in names {
-        if !name.starts_with("zram") {
-            continue;
-        }
-        let value = match std::fs::read_to_string(format!("{root}/{name}/backing_dev")) {
-            Ok(v) => v.trim().to_string(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                found.push(UNREADABLE_ZRAM.to_string());
-                continue;
+    let mut unreadable_entry = false;
+    let mut read = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("zram") {
+                    let backing = std::fs::read_to_string(format!("{root}/{name}/backing_dev"));
+                    read.push((name, backing));
+                }
             }
-        };
-        if !value.is_empty() && value != "none" {
-            found.push(value);
+            Err(_) => unreadable_entry = true,
         }
     }
-    found
+    collect_backing_devs(unreadable_entry, read)
 }
 
 /// (lsblk normal, lsblk -s inverse, findmnt -J, /proc/swaps text, zram backing devs)
@@ -310,13 +333,63 @@ pub fn flatten_findmnt(doc: &Value) -> Vec<&Value> {
     found
 }
 
+/// Every swap entry in /proc/swaps: block devices and swapfiles alike.
 pub fn parse_swaps(text: &str) -> Vec<String> {
     text.lines()
         .skip(1)
         .filter_map(|l| l.split_whitespace().next())
-        .filter(|p| p.starts_with("/dev/"))
+        .filter(|p| !p.is_empty())
         .map(String::from)
         .collect()
+}
+
+/// Does a mount target cover a path (the path is the target or beneath it)?
+fn mount_covers(target: &str, path: &str) -> bool {
+    if target.is_empty() || !path.starts_with('/') {
+        return false;
+    }
+    if target == "/" {
+        return true;
+    }
+    path == target || path.starts_with(&format!("{target}/"))
+}
+
+/// Where a swapfile's active swap lives.
+enum SwapfileDevice {
+    /// The block device of the mount containing the file.
+    Device(String),
+    /// The deepest covering mount has no block source (tmpfs and friends):
+    /// no disk holds the file.
+    NonDevice,
+    /// No mount covers the path at all: unknown territory, block every disk.
+    Unknown,
+}
+
+/// Resolve a swapfile to the block device of the mount that contains it. The
+/// longest covering mount target wins, as path resolution does.
+fn swapfile_device(swapfile: &str, findmnt_doc: &Value) -> SwapfileDevice {
+    let mut best: Option<(&str, Option<String>)> = None;
+    for mount in flatten_findmnt(findmnt_doc) {
+        let Some(target) = mount.get("target").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        if !mount_covers(target, swapfile) {
+            continue;
+        }
+        if best
+            .as_ref()
+            .map(|(b, _)| target.len() > b.len())
+            .unwrap_or(true)
+        {
+            let dev = device_from_source(mount.get("source").unwrap_or(&Value::Null));
+            best = Some((target, dev));
+        }
+    }
+    match best {
+        None => SwapfileDevice::Unknown,
+        Some((_, None)) => SwapfileDevice::NonDevice,
+        Some((_, Some(dev))) => SwapfileDevice::Device(dev),
+    }
 }
 
 pub fn mount_labels(node: &Value) -> Vec<String> {
@@ -414,16 +487,35 @@ pub fn mounts_by_disk(
             );
         }
     }
-    for dev in parse_swaps(swaps_text) {
-        add(
-            Some(&dev),
-            "swap",
-            true,
-            devices,
-            parents,
-            &mut result,
-            &mut unresolved,
-        );
+    for entry in parse_swaps(swaps_text) {
+        if entry.starts_with("/dev/") {
+            add(
+                Some(&entry),
+                "swap",
+                true,
+                devices,
+                parents,
+                &mut result,
+                &mut unresolved,
+            );
+            continue;
+        }
+        // A swapfile holds live swap on whatever disk its mount sits on.
+        match swapfile_device(&entry, findmnt_doc) {
+            SwapfileDevice::Device(dev) => add(
+                Some(&dev),
+                "swap",
+                true,
+                devices,
+                parents,
+                &mut result,
+                &mut unresolved,
+            ),
+            SwapfileDevice::NonDevice => {}
+            SwapfileDevice::Unknown => {
+                unresolved.insert("swap".to_string());
+            }
+        }
     }
     // A zram writeback store holds live data on a disk no mount or swap shows.
     // One we cannot place blocks every disk, like any other unknown holder.
@@ -783,9 +875,118 @@ mod tests {
     }
 
     #[test]
-    fn parse_swaps_skips_the_header() {
-        let text = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n/dev/zram0\t\t\t\tswap\t100\t0\t-1\nnotdev\t\t\t\tfile\t1\t0\t-2\n";
-        assert_eq!(parse_swaps(text), vec!["/dev/zram0"]);
+    fn parse_swaps_returns_devices_and_swapfiles() {
+        let text = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n/dev/zram0\t\t\t\tswap\t100\t0\t-1\n/mnt/stick/swapfile\t\t\t\tfile\t1\t0\t-2\n";
+        assert_eq!(parse_swaps(text), vec!["/dev/zram0", "/mnt/stick/swapfile"]);
+    }
+
+    #[test]
+    fn collect_backing_devs_keeps_the_marker_on_entry_error() {
+        let entries = vec![
+            ("zram0".to_string(), Ok("/dev/sda\n".to_string())),
+            ("zram1".to_string(), Ok("none\n".to_string())),
+            (
+                "zram2".to_string(),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                )),
+            ),
+            ("sda".to_string(), Ok("/dev/sda\n".to_string())),
+        ];
+        let mut got = collect_backing_devs(true, entries);
+        got.sort();
+        // one marker for the entry error, one for zram2's unreadable backing_dev
+        assert_eq!(got, vec!["/dev/sda", UNREADABLE_ZRAM, UNREADABLE_ZRAM]);
+        let got = collect_backing_devs(
+            false,
+            vec![("zram0".to_string(), Ok("/dev/sda\n".to_string()))],
+        );
+        assert_eq!(got, vec!["/dev/sda"]);
+    }
+
+    #[test]
+    fn mount_covers_matches_the_target_and_its_children_only() {
+        assert!(mount_covers("/", "/anything"));
+        assert!(mount_covers("/mnt/stick", "/mnt/stick"));
+        assert!(mount_covers("/mnt/stick", "/mnt/stick/swapfile"));
+        assert!(!mount_covers("/mnt/stick", "/mnt/sticker"));
+        assert!(!mount_covers("/mnt/stick", "/mnt"));
+        assert!(!mount_covers("", "/mnt"));
+    }
+
+    #[test]
+    fn swapfile_device_picks_the_deepest_covering_mount() {
+        let doc = v(r#"{"filesystems":[
+            {"target":"/","source":"/dev/sda2","fstype":"ext4"},
+            {"target":"/mnt","source":"/dev/sdb1","fstype":"ext4"},
+            {"target":"/mnt/stick","source":"tmpfs","fstype":"tmpfs"}
+        ]}"#);
+        // /mnt/stick is a tmpfs stacked on /dev/sdb1: the file lives on the tmpfs.
+        assert!(matches!(
+            swapfile_device("/mnt/stick/swap", &doc),
+            SwapfileDevice::NonDevice
+        ));
+        assert!(
+            matches!(swapfile_device("/mnt/other/swap", &doc), SwapfileDevice::Device(d) if d == "/dev/sdb1")
+        );
+        assert!(
+            matches!(swapfile_device("/nowhere/swap", &doc), SwapfileDevice::Device(d) if d == "/dev/sda2")
+        );
+        let empty = v(r#"{"filesystems":[]}"#);
+        assert!(matches!(
+            swapfile_device("/mnt/stick/swap", &empty),
+            SwapfileDevice::Unknown
+        ));
+    }
+
+    #[test]
+    fn active_swapfile_blocks_the_disk_holding_its_mount() {
+        let (normal, mut inverse, _, _) = fixture();
+        inverse["blockdevices"]
+            .as_array_mut()
+            .unwrap()
+            .push(v(
+                r#"{"name":"sdb1","path":"/dev/sdb1","type":"part","children":[{"name":"sdb","path":"/dev/sdb"}]}"#,
+            ));
+        let findmnt = v(r#"{"filesystems":[
+            {"target":"/","source":"/dev/sda2","fstype":"ext4"},
+            {"target":"/boot","source":"/dev/sda1","fstype":"vfat"},
+            {"target":"/mnt/stick","source":"/dev/sdb1","fstype":"ext4"}
+        ]}"#);
+        let swaps = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n/mnt/stick/swapfile\t\t\t\tfile\t1024\t0\t-2\n";
+        let rows = list_disks(&normal, &inverse, &findmnt, swaps, &[]);
+        let sdb = rows.iter().find(|r| r["path"] == "/dev/sdb").unwrap();
+        assert_eq!(sdb["safe"], false);
+        assert_eq!(sdb["reason"], "holds swap");
+        // the swapfile must not leak onto the disk holding /
+        let sda = rows.iter().find(|r| r["path"] == "/dev/sda").unwrap();
+        assert_eq!(sda["reason"], "holds /, /boot");
+    }
+
+    #[test]
+    fn unresolvable_swapfile_blocks_every_disk() {
+        let (normal, inverse, _, _) = fixture();
+        let empty = v(r#"{"filesystems":[]}"#);
+        let swaps = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n/nowhere/swapfile\t\t\t\tfile\t1024\t0\t-2\n";
+        let rows = list_disks(&normal, &inverse, &empty, swaps, &[]);
+        assert!(rows.iter().all(|r| !r["safe"].as_bool().unwrap()));
+        let sdb = rows.iter().find(|r| r["path"] == "/dev/sdb").unwrap();
+        assert_eq!(sdb["reason"], "holds swap");
+    }
+
+    #[test]
+    fn swapfile_on_a_non_device_mount_blocks_no_disk() {
+        let (normal, inverse, _, _) = fixture();
+        let findmnt = v(r#"{"filesystems":[
+            {"target":"/","source":"/dev/sda2","fstype":"ext4"},
+            {"target":"/boot","source":"/dev/sda1","fstype":"vfat"},
+            {"target":"/tmp","source":"tmpfs","fstype":"tmpfs"}
+        ]}"#);
+        let swaps = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n/tmp/swapfile\t\t\t\tfile\t1024\t0\t-2\n";
+        let rows = list_disks(&normal, &inverse, &findmnt, swaps, &[]);
+        let sdb = rows.iter().find(|r| r["path"] == "/dev/sdb").unwrap();
+        assert_eq!(sdb["safe"], true, "{}", sdb["reason"]);
     }
 
     #[test]

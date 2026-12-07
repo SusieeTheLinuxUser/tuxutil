@@ -319,4 +319,41 @@ fn url_validation_matches_urlsplit_and_refuses_userinfo() {
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(stdout(&out), "Would download exa mple.com to /tmp/dl\n");
+    // an unbalanced bracket in the authority is refused; balanced IPv6 is fine
+    for bad in ["https://ex[ample.com/x.iso", "https://example.com]/x.iso"] {
+        let out = run(&["--dry-run", "iso", "download", bad], &[]);
+        assert_eq!(out.status.code(), Some(1), "{bad}");
+        assert!(
+            stderr(&out).contains("TARGET must be a direct catalog ID or an http(s) URL."),
+            "{bad}: {}",
+            stderr(&out)
+        );
+    }
+    let out = run(
+        &[
+            "--dry-run",
+            "iso",
+            "download",
+            "http://[::1]:8080/x.iso",
+            "--dir",
+            "/tmp/dl",
+        ],
+        &[("HOME", "/home/tester")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "Would download ::1 to /tmp/dl\n");
+    // leading whitespace is stripped before URL validation
+    let out = run(
+        &[
+            "--dry-run",
+            "iso",
+            "download",
+            "  https://example.com/x.iso",
+            "--dir",
+            "/tmp/dl",
+        ],
+        &[("HOME", "/home/tester")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "Would download example.com to /tmp/dl\n");
 }

@@ -62,6 +62,11 @@ fn split_target_url(value: &str) -> Result<(String, String), String> {
     if authority.is_empty() {
         return Err(invalid());
     }
+    // An unbalanced bracket can never be a host (IPv6 literals are bracketed);
+    // refuse it instead of handing it to DNS in a later phase.
+    if authority.matches('[').count() != authority.matches(']').count() {
+        return Err(invalid());
+    }
     // Python's _check_url refuses userinfo: urllib would look up
     // "user:password@host" as a host name and send the password to DNS.
     if authority.contains('@') {
@@ -97,8 +102,11 @@ fn target<'a>(
         }
         return Ok((None, Some(entry)));
     }
-    split_target_url(value)?;
-    Ok((Some(value.to_string()), None))
+    // Newer urlsplit/WHATWG strip leading control characters and spaces before
+    // parsing; do the same for URLs, but keep catalog ID matching exact.
+    let trimmed = value.trim_start_matches(|c: char| c.is_ascii_control() || c == ' ');
+    split_target_url(trimmed)?;
+    Ok((Some(trimmed.to_string()), None))
 }
 
 /// The passwd home directory of a user name (getpwnam_r; libc is already a
@@ -342,6 +350,17 @@ mod tests {
         assert_eq!(url_host(&authority), "::1");
         let (_, authority) = split_target_url("https://Example.COM/x").unwrap();
         assert_eq!(url_host(&authority), "example.com");
+        // an unbalanced bracket in the authority is refused; balanced IPv6 stays ok
+        assert!(target("https://ex[ample.com/x.iso", &catalog).is_err());
+        assert!(target("https://example.com]/x.iso", &catalog).is_err());
+        assert!(target("http://[::1]:8080/x", &catalog).is_ok());
+        // leading spaces/control chars are stripped before URL validation,
+        // and the trimmed URL is what gets used; catalog IDs stay exact
+        let (url, _) = target("  https://example.com/x.iso", &catalog).unwrap();
+        assert_eq!(url.unwrap(), "https://example.com/x.iso");
+        let (url, _) = target("\thttps://example.com/x.iso", &catalog).unwrap();
+        assert_eq!(url.unwrap(), "https://example.com/x.iso");
+        assert!(target(" arch", &catalog).is_err()); // no catalog match, not a URL
     }
 
     #[test]

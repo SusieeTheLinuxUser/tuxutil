@@ -294,8 +294,9 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
   `test_flash.py` first, keeping the re-exec-and-recheck architecture, `O_EXCL` open,
   verify-by-default, and never testing against real `/dev/*`.
 - **Dual maintenance** — Python and Rust live side by side for many PRs. Mitigated by
-  keeping `apps.json`/`tweaks.json` as shared data files (no drift) and by cutting over
-  in one final PR instead of deleting Python early.
+  keeping `apps.json`/`tweaks.json`/`isodl.json` as shared data files (no drift; the isodl
+  catalog moved from a Python literal to `tuxutil/isodl.json` when the Rust port needed it)
+  and by cutting over in one final PR instead of deleting Python early.
 - **GUI rewrite cost** — `gui.py` is 1972 lines. egui keeps it straightforward, but
   expect phase 6 to be the biggest single PR; split it by tab if it exceeds review
   size.

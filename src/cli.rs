@@ -50,6 +50,31 @@ enum Commands {
         #[command(subcommand)]
         command: FlashCommands,
     },
+    /// download supported ISO files
+    Iso {
+        #[command(subcommand)]
+        command: IsoCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum IsoCommands {
+    /// list ISO download sources
+    List {
+        #[arg(long, required = true)]
+        json: bool,
+    },
+    /// download an ISO by ID or URL
+    Download {
+        /// catalog ID or http(s) URL; default: $TUXUTIL_DOWNLOAD_URL
+        target: Option<String>,
+        #[arg(short = 'o', long, conflicts_with = "dir")]
+        output: Option<String>,
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(long)]
+        sha256: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -321,6 +346,20 @@ pub fn main() -> i32 {
                 cancel_on_eof,
                 expect_id,
             )),
+        },
+        Commands::Iso { command } => match command {
+            IsoCommands::List { .. } => crate::isodl::cmd_list(),
+            IsoCommands::Download {
+                target,
+                output,
+                dir,
+                sha256,
+            } => crate::isodl::cmd_download(&crate::isodl::DownloadArgs {
+                target,
+                output,
+                dir,
+                sha256,
+            }),
         },
     };
     match result {

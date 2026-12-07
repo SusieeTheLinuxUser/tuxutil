@@ -19,53 +19,8 @@ from . import system
 USER_AGENT = "TuxUtil (+https://github.com/SusieeTheLinuxUser/tuxutil)"
 TIMEOUT = 30
 MAX_LISTING = 5_000_000
-CATALOG = [
-    {"id": "arch", "name": "Arch Linux", "kind": "linux", "direct": True,
-     "page": "https://archlinux.org/download/", "notes": "Latest x86_64 ISO; checksum verified from the official mirror.",
-     "url": "https://geo.mirror.pkgbuild.com/iso/latest/archlinux-x86_64.iso",
-     "checksum_url": "https://geo.mirror.pkgbuild.com/iso/latest/sha256sums.txt",
-     "pattern": r"archlinux-x86_64\.iso"},
-    {"id": "cachyos", "name": "CachyOS Desktop", "kind": "linux", "direct": True,
-     "page": "https://cachyos.org/download/", "notes": "Newest build named on CachyOS's download page; checksum verified from its own file.",
-     "page_regex": r"https://iso\.cachyos\.org/desktop/\d+/cachyos-desktop-linux-\d+\.iso"},
-    {"id": "mint", "name": "Linux Mint Cinnamon", "kind": "linux", "direct": True,
-     "page": "https://linuxmint.com/download.php", "notes": "Newest release from the official mirror; checksum verified from its own list.",
-     "index_url": "https://mirrors.edge.kernel.org/linuxmint/stable/",
-     "sums": "sha256sum.txt",
-     "pattern": r"linuxmint-\d+(\.\d+)?-cinnamon-64bit\.iso"},
-    {"id": "ubuntu", "name": "Ubuntu LTS Desktop", "kind": "linux", "direct": True,
-     "page": "https://ubuntu.com/download/desktop", "notes": "Newest LTS release; checksum verified from Ubuntu's own list.",
-     "index_url": "https://releases.ubuntu.com/", "lts": True,
-     "sums": "SHA256SUMS",
-     "pattern": r"ubuntu-\d+\.04[.\d]*-desktop-amd64\.iso"},
-    {"id": "fedora-kde", "name": "Fedora KDE Plasma Desktop", "kind": "linux", "direct": True,
-     "page": "https://fedoraproject.org/kde/", "notes": "Newest stable release; checksum verified from Fedora's release list.",
-     "releases_url": "https://fedoraproject.org/releases.json", "variant": "KDE"},
-    {"id": "pop-os", "name": "Pop!_OS 24.04 (Intel/AMD)", "kind": "linux", "direct": True,
-     "page": "https://system76.com/pop/download/", "notes": "Newest build; checksum verified from System76's build list.",
-     "build_url": "https://api.pop-os.org/builds/24.04/intel"},
-    # ponytail: Pop's version stays hard-coded (its API answers only known versions and has no listing); update it on a new release.
-    {"id": "pop-os-nvidia", "name": "Pop!_OS 24.04 (NVIDIA)", "kind": "linux", "direct": True,
-     "page": "https://system76.com/pop/download/", "notes": "Newest build; checksum verified from System76's build list.",
-     "build_url": "https://api.pop-os.org/builds/24.04/nvidia"},
-    {"id": "zorin", "name": "Zorin OS Core", "kind": "linux", "direct": True,
-     "page": "https://zorin.com/os/download/", "notes": "Newest release from the official mirror's list.",
-     "index_url": "https://mirrors.edge.kernel.org/zorinos-isos/",
-     "sums": "SHA256SUMS.txt",
-     "pattern": r"Zorin-OS-\d+(\.\d+)?-Core-64-bit(-r\d+)?\.iso"},
-    {"id": "manjaro", "name": "Manjaro KDE Plasma", "kind": "linux", "direct": True,
-     "page": "https://manjaro.org/products/download/x86", "notes": "Newest build named on Manjaro's download page; checksum verified from its own file.",
-     "page_regex": r"https://download\.manjaro\.org/kde/[\d.]+/manjaro-kde-[\w.-]+\.iso"},
-    {"id": "garuda", "name": "Garuda Linux Dr460nized", "kind": "linux", "direct": True,
-     "page": "https://garudalinux.org/downloads.html", "notes": "Newest build; checksum verified from Garuda's own file.",
-     "url": "https://iso.builds.garudalinux.org/iso/latest/garuda/dr460nized/latest.iso",
-     "checksum_url": "https://iso.builds.garudalinux.org/iso/latest/garuda/dr460nized/latest.iso.sha256",
-     "pattern": r"garuda-[\w.-]+\.iso"},
-    {"id": "windows-11", "name": "Windows 11", "kind": "windows", "direct": False,
-     "page": "https://www.microsoft.com/software-download/windows11",
-     "notes": "Pick your language on Microsoft's page and press its download button. TuxUtil takes the file from there. "
-              "If the page opens in your browser instead, copy its download link and paste it here."},
-]
+# Shared with the Rust port (embedded via include_str!, like apps.json/tweaks.json).
+CATALOG = json.loads(Path(__file__).with_name("isodl.json").read_text(encoding="utf-8"))
 
 
 def _check_url(url):

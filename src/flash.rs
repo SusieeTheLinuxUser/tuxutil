@@ -945,8 +945,8 @@ pub fn root_argv(
     no_verify: bool,
     cancel_on_eof: bool,
     expect_id: Option<&str>,
-) -> Vec<String> {
-    let mut argv = system::self_cmd();
+) -> Result<Vec<String>, CliErr> {
+    let mut argv = system::self_cmd().map_err(refuse)?;
     argv.push("flash".into());
     argv.push("_write".into());
     argv.push(resolve_like(iso));
@@ -963,7 +963,7 @@ pub fn root_argv(
         argv.push("--expect-id".into());
         argv.push(id.to_string());
     }
-    argv
+    Ok(argv)
 }
 
 pub struct WriteArgs {
@@ -994,7 +994,7 @@ pub fn cmd_write(args: &WriteArgs) -> Result<i32, CliErr> {
         args.no_verify,
         args.cancel_on_eof,
         args.expect_id.as_deref(),
-    );
+    )?;
     let root = system::as_root(argv).map_err(CliErr::Msg)?;
     system::run(&root, true, false)?;
     Ok(0)
@@ -1386,14 +1386,18 @@ mod write_tests {
 
     #[test]
     fn root_argv_targets_the_hidden_write_command() {
-        let argv = root_argv(
+        let argv = match root_argv(
             "/tmp/x.iso",
             "/dev/sdb",
             "/dev/sdb",
             true,
             false,
             Some("32017047552:Stick:S2"),
-        );
+        ) {
+            Ok(argv) => argv,
+            Err(CliErr::Msg(m)) => panic!("root_argv: {m}"),
+            Err(CliErr::Run(e)) => panic!("root_argv: {e:?}"),
+        };
         assert_eq!(
             &argv[1..],
             [

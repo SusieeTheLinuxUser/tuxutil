@@ -554,19 +554,70 @@ fn validate_iso(iso_path: &str) -> Result<(), CliErr> {
     Ok(())
 }
 
-fn parse_index(spec: &str) -> Option<i64> {
-    let spec = spec.trim();
-    if spec.is_empty() {
-        return None;
+/// Unicode decimal-digit (category Nd) block starts. Each block is ten
+/// consecutive codepoints, and Python's `int()` accepts them all (fullwidth
+/// `６` parses as 6), so they are normalized before parsing a numeric index.
+const ND_DIGIT_STARTS: &[u32] = &[
+    0x30, 0x660, 0x6F0, 0x7C0, 0x966, 0x9E6, 0xA66, 0xAE6, 0xB66, 0xBE6, 0xC66, 0xCE6, 0xD66,
+    0xDE6, 0xE50, 0xED0, 0xF20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90,
+    0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0, 0xFF10,
+    0x104A0, 0x10D30, 0x10D40, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0,
+    0x11650, 0x116C0, 0x116D0, 0x116DA, 0x11730, 0x118E0, 0x11950, 0x11BF0, 0x11C50, 0x11D50,
+    0x11DA0, 0x11F50, 0x16130, 0x16A60, 0x16AC0, 0x16B50, 0x16D70, 0x1CCF0, 0x1D7CE, 0x1D7D8,
+    0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E5F1, 0x1E950, 0x1FBF0,
+];
+
+fn decimal_digit(c: char) -> Option<u32> {
+    if let Some(d) = c.to_digit(10) {
+        return Some(d);
     }
-    let body = spec.strip_prefix('+').unwrap_or(spec);
+    let cp = c as u32;
+    ND_DIGIT_STARTS
+        .iter()
+        .find(|&&start| cp >= start && cp < start + 10)
+        .map(|&start| cp - start)
+}
+
+/// Like Python's `int(spec)` in base 10: `None` when Python would raise
+/// ValueError, so the spec falls through to edition-name matching. Python
+/// accepts any Unicode decimal digit and single underscores between digits.
+fn parse_index(spec: &str) -> Option<i64> {
+    let s = spec.trim();
+    let (negative, body) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
     if body.is_empty() {
         return None;
     }
-    if !body.starts_with('-') && !body.chars().all(|c| c.is_ascii_digit()) {
+    let mut value: i128 = 0;
+    let mut digits = 0u32;
+    let mut after_underscore = true; // a leading or doubled underscore is invalid
+    for c in body.chars() {
+        if c == '_' {
+            if after_underscore {
+                return None;
+            }
+            after_underscore = true;
+            continue;
+        }
+        let d = decimal_digit(c)?;
+        after_underscore = false;
+        digits += 1;
+        // Python ints are unbounded; a huge index can never match an edition.
+        value = value
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(d as i128))
+            .unwrap_or(i128::MAX);
+    }
+    if digits == 0 || after_underscore {
         return None;
     }
-    body.parse().ok()
+    let value = value.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    Some(if negative { -value } else { value })
 }
 
 fn available_editions(editions: &[Edition]) -> String {
@@ -647,13 +698,24 @@ fn py_repr(text: &str) -> String {
     out
 }
 
+/// XML 1.0 can only represent these characters; anything else would make the
+/// answer file invalid, so the username is rejected before the build starts.
+fn xml_char_ok(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{D7FF}').contains(&c)
+        || ('\u{E000}'..='\u{FFFD}').contains(&c)
+        || (c as u32) >= 0x10000
+}
+
 fn validate_username(name: &str) -> Result<(), String> {
     let forbidden = "/\\[]:;|=,+*?<>\"@";
     if name.chars().count() > 20
         || name.trim().is_empty()
         || name != name.trim()
         || name.ends_with('.')
-        || name.chars().any(|c| forbidden.contains(c))
+        || name
+            .chars()
+            .any(|c| forbidden.contains(c) || !xml_char_ok(c))
     {
         return Err(format!(
             "Invalid Windows username: {}. Use up to 20 characters without leading or trailing spaces, or / \\ [ ] : ; | = , + * ? < > \" @",
@@ -686,7 +748,7 @@ fn get_apps_to_remove(opts: &BuildOptions) -> Vec<String> {
     if let Some(apps) = &opts.remove_apps {
         return apps.clone();
     }
-    let keep: std::collections::HashSet<String> = opts
+    let keep: Vec<String> = opts
         .keep_apps
         .iter()
         .flatten()
@@ -694,7 +756,17 @@ fn get_apps_to_remove(opts: &BuildOptions) -> Vec<String> {
         .collect();
     BLOAT_APPS
         .iter()
-        .filter(|(name, default)| *default && !keep.contains(&name.to_lowercase()))
+        .filter(|(name, default)| {
+            if !default {
+                return false;
+            }
+            let lower = name.to_lowercase();
+            // The setup script matches '*name*' as a substring of the package
+            // name, so a kept package whose name contains this entry would
+            // still be removed by it (keeping Microsoft.MicrosoftTeams must
+            // also drop the MicrosoftTeams entry).
+            !keep.iter().any(|k| k.contains(&lower))
+        })
         .map(|(name, _)| (*name).to_string())
         .collect()
 }
@@ -1553,6 +1625,20 @@ impl Drop for DirGuard {
     }
 }
 
+/// Create a scratch directory private to this user, like Python's
+/// `tempfile.mkdtemp`: mode 0700 at creation, so the plaintext password in
+/// autounattend.xml is not readable by other local users.
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(dir)
+}
+
 fn unique_dir(parent: &Path, prefix: &str) -> Result<PathBuf, CliErr> {
     std::fs::create_dir_all(parent).map_err(io_err)?;
     for n in 0..100 {
@@ -1561,7 +1647,7 @@ fn unique_dir(parent: &Path, prefix: &str) -> Result<PathBuf, CliErr> {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = parent.join(format!("{prefix}{nanos}-{n}"));
-        match std::fs::create_dir(&dir) {
+        match create_private_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(io_err(err)),
@@ -1602,9 +1688,10 @@ fn get_editions(iso_path: &str) -> Result<Vec<Edition>, CliErr> {
 }
 
 fn own_work_dir(work_dir: Option<&str>, output_path: &Path) -> Result<PathBuf, CliErr> {
+    // An empty --work-dir value is unset, like Python's falsy "".
     let parent = match work_dir {
-        Some(dir) => abs_path(dir),
-        None => output_path
+        Some(dir) if !dir.is_empty() => abs_path(dir),
+        _ => output_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf(),
@@ -1652,6 +1739,13 @@ pub fn build_iso(
     for directory in opts.driver_dirs.iter().flatten() {
         if !Path::new(directory).is_dir() {
             return Err(die(format!("Driver directory not found: {directory}")));
+        }
+        // wim_quote cannot represent a literal quote in a WIM update path;
+        // reject it here instead of sending wimlib a different directory.
+        if directory.contains('"') {
+            return Err(die(format!(
+                "Driver directory path cannot be used in a WIM update (quotes are not supported): {directory}"
+            )));
         }
     }
     if !matches!(opts.compression.as_str(), "solid" | "lzx" | "none") {
@@ -2346,6 +2440,26 @@ Default Language:       en-US
             resolve_edition(&editions, "4").unwrap().name,
             "Windows 11 Education"
         );
+        // Python's int() accepts any Unicode decimal digit, surrounding
+        // whitespace, and single underscores between digits.
+        assert_eq!(
+            resolve_edition(&editions, "４").unwrap().name,
+            "Windows 11 Education"
+        );
+        assert_eq!(
+            resolve_edition(&editions, " ２ ").unwrap().name,
+            "Windows 11 Pro"
+        );
+        assert!(resolve_edition(&editions, "1_0")
+            .unwrap_err()
+            .contains("index 10"));
+        assert!(resolve_edition(&editions, "-1")
+            .unwrap_err()
+            .contains("index -1"));
+        // Not an integer literal in Python either: falls through to name matching.
+        assert!(resolve_edition(&editions, "+-1")
+            .unwrap_err()
+            .contains("No edition matching"));
         assert_eq!(
             resolve_edition(&editions, "Windows 11 Home").unwrap().name,
             "Windows 11 Home"
@@ -2422,6 +2536,16 @@ Default Language:       en-US
         let kept = get_apps_to_remove(&keep);
         assert!(!kept.iter().any(|a| a == "Microsoft.BingNews"));
         assert!(kept.iter().any(|a| a == "Clipchamp.Clipchamp"));
+        let keep_teams = BuildOptions {
+            keep_apps: Some(vec!["Microsoft.MicrosoftTeams".into()]),
+            ..BuildOptions::default()
+        };
+        let kept_teams = get_apps_to_remove(&keep_teams);
+        assert!(!kept_teams.iter().any(|a| a == "Microsoft.MicrosoftTeams"));
+        // The '*MicrosoftTeams*' pattern would also match the kept package.
+        assert!(!kept_teams.iter().any(|a| a == "MicrosoftTeams"));
+        // The '*MSTeams*' pattern does not match it, so that entry stays.
+        assert!(kept_teams.iter().any(|a| a == "MSTeams"));
         let empty = BuildOptions {
             remove_apps: Some(vec![]),
             ..BuildOptions::default()
@@ -2450,7 +2574,7 @@ Default Language:       en-US
         }
         assert!(err(validate_username("Administrator")).contains("is reserved by Windows"));
         validate_username("alice").unwrap();
-        for name in ["User", "Alice_01", "a b"] {
+        for name in ["User", "Alice_01", "a b", "A&B"] {
             validate_username(name).unwrap();
         }
         for bad in [
@@ -2465,6 +2589,12 @@ Default Language:       en-US
             "a\"b",
             "a<b",
             "a@b",
+            // XML 1.0 cannot represent these, so the answer file would be invalid.
+            "a\u{0}b",
+            "a\u{1}b",
+            "a\u{1f}b",
+            "\u{fffe}",
+            "\u{ffff}",
         ] {
             assert!(validate_username(bad).is_err(), "{bad:?}");
         }
@@ -2832,6 +2962,16 @@ Default Language:       en-US
         std::fs::create_dir_all(&folder).unwrap();
         let own = own_work_dir(Some(&folder.to_string_lossy()), &folder.join("out.iso")).unwrap();
         assert_ne!(own, folder);
+        assert_eq!(own.parent().unwrap(), folder.as_path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&own).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "scratch dir must be private");
+        }
+        let _ = std::fs::remove_dir_all(&own);
+        // An empty --work-dir value is unset: the output ISO's parent is used.
+        let own = own_work_dir(Some(""), &folder.join("out.iso")).unwrap();
         assert_eq!(own.parent().unwrap(), folder.as_path());
         let _ = std::fs::remove_dir_all(&own);
         std::fs::create_dir_all(folder.join("out.iso.work")).unwrap();

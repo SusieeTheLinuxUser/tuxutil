@@ -579,15 +579,30 @@ pub fn run_opts(
         }
     };
     // Write stdin on another thread so a full stdout pipe cannot deadlock the child.
-    let writer = stdin_text.map(|text| {
-        let sin = child.stdin.take();
-        let text = text.to_owned();
-        std::thread::spawn(move || {
-            if let Some(mut sin) = sin {
-                let _ = sin.write_all(text.as_bytes());
+    let writer = match stdin_text {
+        Some(text) => {
+            let sin = child.stdin.take();
+            let text = text.to_owned();
+            match std::thread::Builder::new().spawn(move || {
+                if let Some(mut sin) = sin {
+                    let _ = sin.write_all(text.as_bytes());
+                }
+            }) {
+                Ok(handle) => Some(handle),
+                Err(_) => {
+                    // No thread for the writer: terminate and reap the child,
+                    // then report through the normal command-error path.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(RunError::Failed {
+                        code: 1,
+                        cmd: cmd.to_vec(),
+                    });
+                }
             }
-        })
-    });
+        }
+        None => None,
+    };
     let stdout = if capture {
         use std::io::Read;
         let mut buf = Vec::new();

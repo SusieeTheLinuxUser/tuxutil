@@ -137,8 +137,13 @@ if [ "$cmd" = export ]; then
 fi
 if [ "$cmd" = update ]; then
   cat > "$TUXUTIL_STUB_DIR/update.txt"
-  ps1=$(awk '/^add / && /tuxutil-setup\.ps1/ {print $2; exit}' "$TUXUTIL_STUB_DIR/update.txt")
-  ps1=$(printf '%s' "$ps1" | tr -d '"')
+  # The source argument may be quoted because its path contains spaces, so do
+  # not split it on whitespace: strip the trailing destination, then the quotes.
+  line=$(awk '/tuxutil-setup\.ps1/ {print; exit}' "$TUXUTIL_STUB_DIR/update.txt")
+  rest=${line#add }
+  ps1=${rest%% /Windows/Setup/Scripts/tuxutil-setup.ps1}
+  ps1=${ps1#'"'}
+  ps1=${ps1%'"'}
   cp "$ps1" "$TUXUTIL_STUB_DIR/setup.ps1"
   exit 0
 fi
@@ -330,6 +335,64 @@ fn build_with_stubs_writes_an_iso_and_keeps_the_password_out_of_commands() {
         .filter(|n| n.starts_with("tuxutil-winiso-"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn build_with_a_spaced_work_dir_still_captures_the_setup_script() {
+    let fx = Fixture::new("spaced");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    let work = fx.dir.join("work dir");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(&iso, b"windows").unwrap();
+    let out = fx.run_tools(&[
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+        "--work-dir",
+        work.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    // The script path is quoted in the update file; the stub must copy the
+    // whole quoted path, not its first whitespace-separated field.
+    let update = std::fs::read_to_string(fx.dir.join("update.txt")).unwrap();
+    assert!(update.contains("\""), "expected a quoted path: {update}");
+    let script = std::fs::read(fx.dir.join("setup.ps1")).unwrap();
+    let script = String::from_utf8_lossy(&script);
+    assert!(script.contains("Remove-AppxProvisionedPackage"), "{script}");
+}
+
+#[test]
+fn driver_dir_with_a_quote_is_rejected_before_extraction() {
+    let fx = Fixture::new("quote");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    let drivers = fx.dir.join("Net\"Drivers");
+    std::fs::create_dir_all(&drivers).unwrap();
+    std::fs::write(&iso, b"windows").unwrap();
+    let out = fx.run_tools(&[
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+        "--drivers",
+        drivers.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("quotes are not supported"), "{err}");
+    assert!(!out_iso.exists());
 }
 
 #[test]

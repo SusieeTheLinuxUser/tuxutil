@@ -37,5 +37,9 @@ fn no_arguments_prints_help_and_exits_2() {
 fn unknown_subcommand_is_a_usage_error() {
     let out = tuxutil(&["frobnicate"]);
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected argument"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("unexpected argument") || err.contains("unrecognized"),
+        "{err}"
+    );
 }

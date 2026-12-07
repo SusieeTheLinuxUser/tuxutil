@@ -2,4 +2,5 @@
 //! (docs/rust-port-plan.md). The CLI contract is preserved verbatim.
 
 pub mod cli;
+pub mod selfupdate;
 pub mod system;

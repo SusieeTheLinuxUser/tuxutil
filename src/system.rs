@@ -686,6 +686,20 @@ impl Drop for AtomicOutput {
     }
 }
 
+/// println! without the panic: when stdout cannot be written (full disk,
+/// closed pipe) Rust's println! panics with exit 101, while Python's print
+/// raises OSError and exits 1. One stderr line and exit 1 instead.
+#[macro_export]
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(e) = writeln!(std::io::stdout(), $($arg)*) {
+            let _ = writeln!(std::io::stderr(), "tuxutil: cannot write to stdout: {e}");
+            std::process::exit(1);
+        }
+    }};
+}
+
 /// The machine-readable progress line, clamped to the 0-100 the GUI expects.
 pub fn progress_line(percent: i64, message: &str) -> String {
     let clamped = percent.clamp(0, 100);
@@ -693,7 +707,7 @@ pub fn progress_line(percent: i64, message: &str) -> String {
 }
 
 pub fn progress(percent: i64, message: &str) {
-    println!("{}", progress_line(percent, message));
+    crate::outln!("{}", progress_line(percent, message));
     let _ = std::io::stdout().flush();
 }
 

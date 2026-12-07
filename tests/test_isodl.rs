@@ -213,3 +213,110 @@ fn download_without_dry_run_refuses_until_phase_5() {
     assert!(!target.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn empty_target_is_the_required_error_not_a_url_error() {
+    // Python: `if not target: raise ValueError("TARGET is required: ...")` —
+    // for an empty argv TARGET and for an empty TUXUTIL_DOWNLOAD_URL alike.
+    let out = run(
+        &["--dry-run", "iso", "download", ""],
+        &[("HOME", "/home/tester")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out)
+            .contains("Download failed: TARGET is required: a catalog ID or an http(s) URL."),
+        "{}",
+        stderr(&out)
+    );
+    let out = run(
+        &["--dry-run", "iso", "download"],
+        &[("TUXUTIL_DOWNLOAD_URL", "")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("TARGET is required: a catalog ID or an http(s) URL."),
+        "{}",
+        stderr(&out)
+    );
+    // an empty argv TARGET falls back to the env var, like Python's `or`
+    let out = run(
+        &["--dry-run", "iso", "download", ""],
+        &[
+            ("TUXUTIL_DOWNLOAD_URL", "https://example.com/x.iso"),
+            ("HOME", "/home/tester"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "Would download example.com to /home/tester/Downloads\n"
+    );
+}
+
+#[test]
+fn empty_output_and_dir_fall_back_to_downloads_like_python() {
+    // Python: `if args.output` / `if args.dir` — "" counts as unset.
+    let out = run(
+        &["--dry-run", "iso", "download", "arch", "-o", ""],
+        &[("HOME", "/home/tester")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "Would download arch to /home/tester/Downloads\n"
+    );
+    let out = run(
+        &["--dry-run", "iso", "download", "arch", "--dir", ""],
+        &[("HOME", "/home/tester")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "Would download arch to /home/tester/Downloads\n"
+    );
+}
+
+#[test]
+fn url_validation_matches_urlsplit_and_refuses_userinfo() {
+    // urlsplit rejects these (empty netloc); WHATWG Url accepted https:///x.iso.
+    for bad in ["https:///x.iso", "https:example.com/x.iso", "https://"] {
+        let out = run(&["--dry-run", "iso", "download", bad], &[]);
+        assert_eq!(out.status.code(), Some(1), "{bad}");
+        assert!(
+            stderr(&out).contains("TARGET must be a direct catalog ID or an http(s) URL."),
+            "{bad}: {}",
+            stderr(&out)
+        );
+    }
+    // userinfo is refused (Python's _check_url does the same at request time)
+    let out = run(
+        &[
+            "--dry-run",
+            "iso",
+            "download",
+            "https://user:pw@example.com/x.iso",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("Links with a user name or password are not supported."),
+        "{}",
+        stderr(&out)
+    );
+    // a space in the host is accepted by urlsplit and printed un-punycoded
+    let out = run(
+        &[
+            "--dry-run",
+            "iso",
+            "download",
+            "https://exa mple.com/x.iso",
+            "--dir",
+            "/tmp/dl",
+        ],
+        &[("HOME", "/home/tester")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "Would download exa mple.com to /tmp/dl\n");
+}

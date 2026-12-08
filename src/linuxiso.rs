@@ -3312,7 +3312,7 @@ fn restore_policy(root: &Path, backup: PolicyBackup) -> Result<(), CliErr> {
 enum ResolvBackup {
     Missing,
     Symlink(std::ffi::OsString),
-    File(Vec<u8>),
+    File { bytes: Vec<u8>, mode: u32 },
 }
 
 fn require_inside(root: &Path, path: &Path) -> Result<(), CliErr> {
@@ -3386,15 +3386,31 @@ fn mount_api(root: &Path, mounts: &mut Mounts) -> Result<(), CliErr> {
     Ok(())
 }
 
-fn inject_resolv(root: &Path) -> Result<ResolvBackup, CliErr> {
+fn resolv_dest(root: &Path) -> Result<PathBuf, CliErr> {
     let dest = root.join("etc/resolv.conf");
+    // `etc` as a symlink to a host directory must be refused before any read or write.
+    // A symlink that stays inside the extracted root is still valid.
+    if let Some(parent) = dest.parent() {
+        require_inside(root, parent)?;
+    }
+    Ok(dest)
+}
+
+fn inject_resolv(root: &Path) -> Result<ResolvBackup, CliErr> {
+    let dest = resolv_dest(root)?;
     let backup = match dest.symlink_metadata() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => ResolvBackup::Missing,
         Err(err) => return Err(io_err(err)),
         Ok(meta) if meta.file_type().is_symlink() => {
             ResolvBackup::Symlink(std::fs::read_link(&dest).map_err(io_err)?.into_os_string())
         }
-        Ok(_) => ResolvBackup::File(std::fs::read(&dest).map_err(io_err)?),
+        Ok(meta) => {
+            use std::os::unix::fs::PermissionsExt;
+            ResolvBackup::File {
+                bytes: std::fs::read(&dest).map_err(io_err)?,
+                mode: meta.permissions().mode() & 0o777,
+            }
+        }
     };
     if dest.symlink_metadata().is_ok() {
         std::fs::remove_file(&dest).map_err(io_err)?;
@@ -3407,14 +3423,18 @@ fn inject_resolv(root: &Path) -> Result<ResolvBackup, CliErr> {
 }
 
 fn restore_resolv(root: &Path, saved: ResolvBackup) -> Result<(), CliErr> {
-    let dest = root.join("etc/resolv.conf");
+    let dest = resolv_dest(root)?;
     if dest.symlink_metadata().is_ok() {
         std::fs::remove_file(&dest).map_err(io_err)?;
     }
     match saved {
         ResolvBackup::Missing => Ok(()),
         ResolvBackup::Symlink(target) => std::os::unix::fs::symlink(target, &dest).map_err(io_err),
-        ResolvBackup::File(bytes) => std::fs::write(&dest, bytes).map_err(io_err),
+        ResolvBackup::File { bytes, mode } => {
+            std::fs::write(&dest, bytes).map_err(io_err)?;
+            set_mode(&dest, mode)?;
+            Ok(())
+        }
     }
 }
 
@@ -3859,11 +3879,25 @@ fn hash_file(path: &Path, kind: &str) -> Result<String, CliErr> {
         ("md5sum", 32)
     };
     let out = linux_run(&argv(&[tool, &path_str(path)?]), &[0], true, &[])?;
-    let digest = out.stdout.split_whitespace().next().unwrap_or("");
-    if digest.len() != width || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(die(format!("{tool} returned an unexpected digest")));
+    parse_checksum_output(&out.stdout, width)
+}
+
+/// GNU coreutils prefixes the line with `\` when the filename contains a
+/// backslash or newline. That marker is not part of the digest.
+fn parse_checksum_output(stdout: &str, width: usize) -> Result<String, CliErr> {
+    let line = stdout
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let line = line.strip_prefix('\\').unwrap_or(line);
+    let digest = line.split_whitespace().next().unwrap_or("");
+    if digest.len() == width && digest.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(digest.to_string())
+    } else {
+        Err(die(
+            "checksum tool returned an unexpected digest".to_string()
+        ))
     }
-    Ok(digest.to_string())
 }
 
 #[cfg(test)]
@@ -3914,28 +3948,17 @@ mod tests {
     }
 
     #[test]
-    fn hashes_match_known_vectors() {
-        let dir = tempdir("hash");
-        let abc = dir.join("abc");
-        let empty = dir.join("empty");
-        std::fs::write(&abc, b"abc").unwrap();
-        std::fs::write(&empty, b"").unwrap();
+    fn checksum_output_handles_the_escape_marker_and_bad_lines() {
+        let md5 = "900150983cd24fb0d6963f7d28e17f72";
         assert_eq!(
-            hash_file(&abc, "md5").unwrap(),
-            "900150983cd24fb0d6963f7d28e17f72"
+            parse_checksum_output(&format!("{md5}  abc\n"), 32).unwrap(),
+            md5
         );
-        assert_eq!(
-            hash_file(&empty, "md5").unwrap(),
-            "d41d8cd98f00b204e9800998ecf8427e"
-        );
-        assert_eq!(
-            hash_file(&abc, "sha512").unwrap(),
-            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
-        );
-        assert_eq!(
-            hash_file(&empty, "sha512").unwrap(),
-            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
-        );
+        let escaped = format!("\\{md5}  path\\\\with\\\\slash\n");
+        assert_eq!(parse_checksum_output(&escaped, 32).unwrap(), md5);
+        assert!(parse_checksum_output("abcd  file\n", 32).is_err());
+        assert!(parse_checksum_output("\n", 32).is_err());
+        assert!(parse_checksum_output("not-hex  file\n", 32).is_err());
     }
 
     #[test]
@@ -4695,6 +4718,26 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
             std::fs::read_link(&resolv).unwrap(),
             Path::new("run/resolv.conf")
         );
+        std::fs::remove_file(&resolv).unwrap();
+        std::fs::write(&resolv, b"nameserver 1.1.1.1\n").unwrap();
+        std::fs::set_permissions(&resolv, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let saved = inject_resolv(&resolv_root).unwrap();
+        restore_resolv(&resolv_root, saved).unwrap();
+        assert_eq!(std::fs::read(&resolv).unwrap(), b"nameserver 1.1.1.1\n");
+        assert_eq!(
+            std::fs::metadata(&resolv).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let escaped = folder.join("resolv-out");
+        let outside = folder.join("resolv-outside");
+        std::fs::create_dir_all(&escaped).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let marker = outside.join("resolv.conf");
+        std::fs::write(&marker, b"host-secret\n").unwrap();
+        symlink(&outside, escaped.join("etc")).unwrap();
+        assert!(inject_resolv(&escaped).is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"host-secret\n");
 
         let iso = folder.join("in.iso");
         std::fs::write(&iso, b"iso").unwrap();

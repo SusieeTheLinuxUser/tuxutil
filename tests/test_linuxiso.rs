@@ -176,6 +176,44 @@ exit 0
 }
 
 #[test]
+fn info_json_accepts_squashfs_magic_at_the_reported_offset() {
+    let fx = Fixture::new("info-ok");
+    fx.stub(
+        "xorriso",
+        r#"
+args="$*"
+case "$args" in
+  *report_lba*)
+    printf '%s\n' 'File data lba: 0 , 0 ,'
+    exit 0
+    ;;
+  *-find*)
+    printf '%s\n' '/casper/filesystem.squashfs' '/EFI/BOOT/BOOTX64.EFI'
+    exit 0
+    ;;
+  *pvd_info*)
+    printf '%s\n' "Volume id: 'UBUNTU'"
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+    );
+    let iso = fx.dir.join("in.iso");
+    let mut bytes = b"hsqs".to_vec();
+    bytes.resize(68, 0);
+    std::fs::write(&iso, bytes).unwrap();
+    let out = fx.run_with(
+        &["linuxiso", "info", iso.to_str().unwrap(), "--json"],
+        false,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let info: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(info["family"], "ubuntu");
+    assert_eq!(info["supported"], true, "{info}");
+}
+
+#[test]
 fn dry_run_build_prints_unshare_and_leaves_existing_work() {
     let fx = Fixture::new("build");
     build_stubs(&fx);

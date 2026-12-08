@@ -196,13 +196,9 @@ enum LinuxisoCommands {
         /// boot menu timeout in seconds
         #[arg(long = "default-timeout")]
         default_timeout: Option<i64>,
-        /// compression for the repacked root image
-        #[arg(
-            long,
-            default_value = "",
-            value_parser = ["", "gzip", "xz", "zstd", "lzo"]
-        )]
-        compression: String,
+        /// compression for the repacked root image. Omitted keeps the source algorithm.
+        #[arg(long, value_parser = ["gzip", "xz", "zstd", "lzo"])]
+        compression: Option<String>,
     },
 }
 
@@ -558,7 +554,7 @@ pub fn main() -> i32 {
                 label,
                 kernel_arg,
                 default_timeout,
-                compression,
+                compression: compression.unwrap_or_default(),
             }),
         },
         Commands::Flash { command } => match command {
@@ -751,7 +747,7 @@ mod tests {
                 assert_eq!(label, "-L");
                 assert_eq!(kernel_arg, vec!["-quiet".to_string()]);
                 assert_eq!(default_timeout, Some(5));
-                assert_eq!(compression, "");
+                assert_eq!(compression, None);
             }
             _ => panic!("expected linuxiso build"),
         }
@@ -765,6 +761,16 @@ mod tests {
             "--compression=bzip2",
         ]);
         assert!(bad.is_err(), "bzip2 is not a linuxiso compression");
+        let empty = Cli::try_parse_from([
+            "tuxutil",
+            "linuxiso",
+            "build",
+            "in.iso",
+            "-o",
+            "out.iso",
+            "--compression=",
+        ]);
+        assert!(empty.is_err(), "an explicit empty compression is rejected");
     }
 
     #[test]

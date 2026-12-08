@@ -1298,7 +1298,7 @@ fn patch_boot_text(text: &str, edit: &BootEdit<'_>) -> String {
         && edit.old_label != edit.new_label
         && text.contains(edit.old_label)
     {
-        text = text.replace(edit.old_label, edit.new_label);
+        text = replace_volume_label(&text, edit.old_label, edit.new_label);
     }
     // Our changes invalidate the media checksum, and on Fedora the default entry
     // halts the boot when that check fails.
@@ -1316,6 +1316,58 @@ fn patch_boot_text(text: &str, edit: &BootEdit<'_>) -> String {
         }
     }
     text
+}
+
+fn boot_quote(value: &str) -> String {
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+    {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn label_boundary(text: &str, start: usize, len: usize) -> bool {
+    let bytes = text.as_bytes();
+    let prev_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+    let end = start + len;
+    let next_ok = end >= bytes.len() || !is_word_byte(bytes[end]);
+    prev_ok && next_ok
+}
+
+/// Replace a volume label without splitting a new label that contains spaces.
+/// A quoted source label is replaced as one argument. An unquoted source label
+/// is quoted when the new text needs it.
+fn replace_volume_label(text: &str, old: &str, new: &str) -> String {
+    if old.is_empty() || new.is_empty() || old == new || !text.contains(old) {
+        return text.to_string();
+    }
+    let replacement = boot_quote(new);
+    let mut out = String::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if (bytes[i] == b'"' || bytes[i] == b'\'') && text[i + 1..].starts_with(old) {
+            let end = i + 1 + old.len();
+            if end < bytes.len() && bytes[end] == bytes[i] && label_boundary(text, i + 1, old.len())
+            {
+                out.push_str(&replacement);
+                i = end + 1;
+                continue;
+            }
+        }
+        if text[i..].starts_with(old) && label_boundary(text, i, old.len()) {
+            out.push_str(&replacement);
+            i += old.len();
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8().max(1);
+    }
+    out
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -1489,7 +1541,13 @@ fn split_grub_linux(line: &str) -> Option<(&str, &str)> {
 }
 
 fn append_cmdline(body: &str, args: &[String]) -> String {
-    let present: HashSet<&str> = body.split_whitespace().collect();
+    // Tokens after `--` or `---` are not kernel arguments, so they do not count
+    // as already present.
+    let prefix = match separator_at(body) {
+        Some(at) => &body[..at],
+        None => body,
+    };
+    let present: HashSet<&str> = prefix.split_whitespace().collect();
     let extra: Vec<&str> = args
         .iter()
         .map(String::as_str)
@@ -3167,14 +3225,11 @@ fn run_packages(
     mounts.add(root.to_path_buf());
     mount_api(root, mounts)?;
     let saved = inject_resolv(root)?;
-    let mut policy: Option<PathBuf> = None;
+    let mut policy: Option<PolicyBackup> = None;
     let temp_keyring = family == "arch" && !root.join("etc/pacman.d/gnupg/pubring.gpg").exists();
     let result = (|| {
         if family == "debian" {
-            let path = inside(root, "usr/sbin/policy-rc.d")?;
-            std::fs::write(&path, "#!/bin/sh\nexit 101\n").map_err(io_err)?;
-            set_mode(&path, 0o755)?;
-            policy = Some(path);
+            policy = Some(install_policy_blocker(root)?);
         }
         if family == "arch" {
             let lock = root.join("var/lib/pacman/db.lck");
@@ -3187,12 +3242,11 @@ fn run_packages(
         }
         Ok(())
     })();
-    let restored = restore_resolv(root, &saved);
-    if let Some(path) = policy {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+    let restored = restore_resolv(root, saved);
+    let policy_restored = match policy {
+        Some(backup) => restore_policy(root, backup),
+        None => Ok(()),
+    };
     if family == "arch" && temp_keyring {
         let _ = linux_run(
             &arch_keyring_cleanup(&root_s),
@@ -3202,10 +3256,63 @@ fn run_packages(
         );
         let _ = std::fs::remove_dir_all(root.join("etc/pacman.d/gnupg"));
     }
-    match (result, restored) {
-        (Err(err), _) => Err(err),
-        (Ok(()), restored) => restored,
+    match (result, restored, policy_restored) {
+        (Err(err), _, _) => Err(err),
+        (Ok(()), Err(err), _) => Err(err),
+        (Ok(()), Ok(()), policy) => policy,
     }
+}
+
+enum PolicyBackup {
+    Missing,
+    Symlink(std::ffi::OsString),
+    File(Vec<u8>),
+}
+
+fn install_policy_blocker(root: &Path) -> Result<PolicyBackup, CliErr> {
+    let path = root.join("usr/sbin/policy-rc.d");
+    let backup = match path.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => PolicyBackup::Missing,
+        Err(err) => return Err(io_err(err)),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            PolicyBackup::Symlink(std::fs::read_link(&path).map_err(io_err)?.into_os_string())
+        }
+        Ok(_) => PolicyBackup::File(std::fs::read(&path).map_err(io_err)?),
+    };
+    let path = inside(root, "usr/sbin/policy-rc.d")?;
+    std::fs::write(&path, "#!/bin/sh\nexit 101\n").map_err(io_err)?;
+    set_mode(&path, 0o755)?;
+    Ok(backup)
+}
+
+fn restore_policy(root: &Path, backup: PolicyBackup) -> Result<(), CliErr> {
+    let path = root.join("usr/sbin/policy-rc.d");
+    if path.symlink_metadata().is_ok() {
+        std::fs::remove_file(&path).map_err(io_err)?;
+    }
+    match backup {
+        PolicyBackup::Missing => Ok(()),
+        PolicyBackup::Symlink(target) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(io_err)?;
+            }
+            std::os::unix::fs::symlink(target, &path).map_err(io_err)
+        }
+        PolicyBackup::File(bytes) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(io_err)?;
+            }
+            std::fs::write(&path, bytes).map_err(io_err)?;
+            set_mode(&path, 0o755)?;
+            Ok(())
+        }
+    }
+}
+
+enum ResolvBackup {
+    Missing,
+    Symlink(std::ffi::OsString),
+    File(Vec<u8>),
 }
 
 fn require_inside(root: &Path, path: &Path) -> Result<(), CliErr> {
@@ -3279,48 +3386,36 @@ fn mount_api(root: &Path, mounts: &mut Mounts) -> Result<(), CliErr> {
     Ok(())
 }
 
-fn inject_resolv(root: &Path) -> Result<PathBuf, CliErr> {
-    let saved = inside(root, "etc/resolv.conf.tuxutil-saved")?;
+fn inject_resolv(root: &Path) -> Result<ResolvBackup, CliErr> {
     let dest = root.join("etc/resolv.conf");
-    if dest
-        .symlink_metadata()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        let target = std::fs::read_link(&dest).map_err(io_err)?;
-        std::fs::write(&saved, format!("symlink:{}", target.to_string_lossy())).map_err(io_err)?;
-        std::fs::remove_file(&dest).map_err(io_err)?;
-    } else if dest.exists() {
-        std::fs::copy(&dest, &saved).map_err(io_err)?;
-    } else {
-        std::fs::write(&saved, "missing").map_err(io_err)?;
-    }
-    std::fs::copy("/etc/resolv.conf", &dest).map_err(io_err)?;
-    Ok(saved)
-}
-
-fn restore_resolv(root: &Path, saved: &Path) -> Result<(), CliErr> {
-    if saved.symlink_metadata().is_err() {
-        return Ok(());
-    }
-    let dest = root.join("etc/resolv.conf");
-    let marker = if saved.is_file() {
-        std::fs::read_to_string(saved).unwrap_or_default()
-    } else {
-        String::new()
+    let backup = match dest.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ResolvBackup::Missing,
+        Err(err) => return Err(io_err(err)),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            ResolvBackup::Symlink(std::fs::read_link(&dest).map_err(io_err)?.into_os_string())
+        }
+        Ok(_) => ResolvBackup::File(std::fs::read(&dest).map_err(io_err)?),
     };
     if dest.symlink_metadata().is_ok() {
         std::fs::remove_file(&dest).map_err(io_err)?;
     }
-    if let Some(target) = marker.strip_prefix("symlink:") {
-        std::os::unix::fs::symlink(target, &dest).map_err(io_err)?;
-        let _ = std::fs::remove_file(saved);
-    } else if marker == "missing" {
-        let _ = std::fs::remove_file(saved);
-    } else {
-        std::fs::rename(saved, &dest).map_err(io_err)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(io_err)?;
     }
-    Ok(())
+    std::fs::copy("/etc/resolv.conf", &dest).map_err(io_err)?;
+    Ok(backup)
+}
+
+fn restore_resolv(root: &Path, saved: ResolvBackup) -> Result<(), CliErr> {
+    let dest = root.join("etc/resolv.conf");
+    if dest.symlink_metadata().is_ok() {
+        std::fs::remove_file(&dest).map_err(io_err)?;
+    }
+    match saved {
+        ResolvBackup::Missing => Ok(()),
+        ResolvBackup::Symlink(target) => std::os::unix::fs::symlink(target, &dest).map_err(io_err),
+        ResolvBackup::File(bytes) => std::fs::write(&dest, bytes).map_err(io_err),
+    }
 }
 
 fn umount_lazy(path: &Path) -> bool {
@@ -3430,7 +3525,7 @@ fn metadata_and_boot_with(
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        let data = std::fs::read(&dest).unwrap_or_default();
+        let data = std::fs::read(&dest).map_err(io_err)?;
         if is_fat(&data) {
             if patch_fat(
                 &dest,
@@ -3588,6 +3683,16 @@ fn patch_appended_partitions(
         ]),
         &[],
     )?;
+    if report.code != 0 {
+        let detail = if report.stderr.trim().is_empty() {
+            "xorriso failed"
+        } else {
+            report.stderr.trim()
+        };
+        return Err(die(format!(
+            "xorriso failed to report boot partitions: {detail}"
+        )));
+    }
     let iso_len = std::fs::metadata(iso).map_err(io_err)?.len();
     let mut changed = Vec::new();
     for (number, kind, first, length) in appended_partitions(&report.stdout) {
@@ -3665,7 +3770,15 @@ fn patch_fat(
         &[("MTOOLS_SKIP_CHECK", "1")],
     )?;
     if listed.code != 0 {
-        return Ok(false);
+        let detail = if listed.stderr.trim().is_empty() {
+            "mdir failed"
+        } else {
+            listed.stderr.trim()
+        };
+        return Err(die(format!(
+            "mdir failed to list {}: {detail}",
+            image.display()
+        )));
     }
     let mut changed = false;
     let tmp = make_scratch(&std::env::temp_dir(), "tuxutil-linuxiso-fat-")?;
@@ -3687,7 +3800,7 @@ fn patch_fat(
             if got.code != 0 || !local.is_file() {
                 continue;
             }
-            let raw = std::fs::read(&local).unwrap_or_default();
+            let raw = std::fs::read(&local).map_err(io_err)?;
             if raw.iter().take(80).any(|b| *b == 0) {
                 continue;
             }
@@ -3740,415 +3853,17 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), CliErr> {
 }
 
 fn hash_file(path: &Path, kind: &str) -> Result<String, CliErr> {
-    let mut file = std::fs::File::open(path).map_err(io_err)?;
-    let mut buf = [0u8; 1024 * 1024];
-    if kind == "sha512" {
-        let mut hasher = Sha512::new();
-        loop {
-            let n = file.read(&mut buf).map_err(io_err)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        Ok(hex_encode(&hasher.finish()))
+    let (tool, width) = if kind == "sha512" {
+        ("sha512sum", 128)
     } else {
-        let mut hasher = Md5::new();
-        loop {
-            let n = file.read(&mut buf).map_err(io_err)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        Ok(hex_encode(&hasher.finish()))
+        ("md5sum", 32)
+    };
+    let out = linux_run(&argv(&[tool, &path_str(path)?]), &[0], true, &[])?;
+    let digest = out.stdout.split_whitespace().next().unwrap_or("");
+    if digest.len() != width || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(die(format!("{tool} returned an unexpected digest")));
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0xf) as usize] as char);
-    }
-    out
-}
-
-struct Md5 {
-    h: [u32; 4],
-    buf: [u8; 64],
-    filled: usize,
-    bits: u64,
-}
-
-impl Md5 {
-    fn new() -> Self {
-        Self {
-            h: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
-            buf: [0; 64],
-            filled: 0,
-            bits: 0,
-        }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        self.push(data, true);
-    }
-
-    fn push(&mut self, mut data: &[u8], count_bits: bool) {
-        if count_bits {
-            self.bits = self.bits.wrapping_add((data.len() as u64).wrapping_mul(8));
-        }
-        if self.filled > 0 && !data.is_empty() {
-            let n = (64 - self.filled).min(data.len());
-            self.buf[self.filled..self.filled + n].copy_from_slice(&data[..n]);
-            self.filled += n;
-            data = &data[n..];
-            if self.filled == 64 {
-                let block = self.buf;
-                md5_block(&mut self.h, &block);
-                self.filled = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            md5_block(&mut self.h, &block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.filled = data.len();
-        }
-    }
-
-    fn finish(mut self) -> [u8; 16] {
-        let bits = self.bits;
-        self.push(&[0x80], false);
-        while self.filled != 56 {
-            self.push(&[0], false);
-        }
-        self.push(&bits.to_le_bytes(), false);
-        let mut out = [0u8; 16];
-        for (i, word) in self.h.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
-        }
-        out
-    }
-}
-
-fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
-    let mut w = [0u32; 16];
-    for i in 0..16 {
-        w[i] = u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
-    }
-    let (mut a, mut b, mut c, mut d) = (state[0], state[1], state[2], state[3]);
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76a_a478,
-        0xe8c7_b756,
-        0x2420_70db,
-        0xc1bd_ceee,
-        0xf57c_0faf,
-        0x4787_c62a,
-        0xa830_4613,
-        0xfd46_9501,
-        0x6980_98d8,
-        0x8b44_f7af,
-        0xffff_5bb1,
-        0x895c_d7be,
-        0x6b90_1122,
-        0xfd98_7193,
-        0xa679_438e,
-        0x49b4_0821,
-        0xf61e_2562,
-        0xc040_b340,
-        0x265e_5a51,
-        0xe9b6_c7aa,
-        0xd62f_105d,
-        0x0244_1453,
-        0xd8a1_e681,
-        0xe7d3_fbc8,
-        0x21e1_cde6,
-        0xc337_07d6,
-        0xf4d5_0d87,
-        0x455a_14ed,
-        0xa9e3_e905,
-        0xfcef_a3f8,
-        0x676f_02d9,
-        0x8d2a_4c8a,
-        0xfffa_3942,
-        0x8771_f681,
-        0x6d9d_6122,
-        0xfde5_380c,
-        0xa4be_ea44,
-        0x4bde_cfa9,
-        0xf6bb_4b60,
-        0xbebf_bc70,
-        0x289b_7ec6,
-        0xeaa1_27fa,
-        0xd4ef_3085,
-        0x0488_1d05,
-        0xd9d4_d039,
-        0xe6db_99e5,
-        0x1fa2_7cf8,
-        0xc4ac_5665,
-        0xf429_2244,
-        0x432a_ff97,
-        0xab94_23a7,
-        0xfc93_a039,
-        0x655b_59c3,
-        0x8f0c_cc92,
-        0xffef_f47d,
-        0x8584_5dd1,
-        0x6fa8_7e4f,
-        0xfe2c_e6e0,
-        0xa301_4314,
-        0x4e08_11a1,
-        0xf753_7e82,
-        0xbd3a_f235,
-        0x2ad7_d2bb,
-        0xeb86_d391,
-    ];
-    for i in 0..64 {
-        let (f, g) = if i < 16 {
-            ((b & c) | (!b & d), i)
-        } else if i < 32 {
-            ((d & b) | (!d & c), (5 * i + 1) % 16)
-        } else if i < 48 {
-            (b ^ c ^ d, (3 * i + 5) % 16)
-        } else {
-            (c ^ (b | !d), (7 * i) % 16)
-        };
-        let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(w[g]);
-        a = d;
-        d = c;
-        c = b;
-        b = b.wrapping_add(f.rotate_left(S[i]));
-    }
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-}
-
-struct Sha512 {
-    h: [u64; 8],
-    buf: [u8; 128],
-    filled: usize,
-    bits_hi: u64,
-    bits_lo: u64,
-}
-
-impl Sha512 {
-    fn new() -> Self {
-        Self {
-            h: [
-                0x6a09_e667_f3bc_c908,
-                0xbb67_ae85_84ca_a73b,
-                0x3c6e_f372_fe94_f82b,
-                0xa54f_f53a_5f1d_36f1,
-                0x510e_527f_ade6_82d1,
-                0x9b05_688c_2b3e_6c1f,
-                0x1f83_d9ab_fb41_bd6b,
-                0x5be0_cd19_137e_2179,
-            ],
-            buf: [0; 128],
-            filled: 0,
-            bits_hi: 0,
-            bits_lo: 0,
-        }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        self.push(data, true);
-    }
-
-    fn add_bits(&mut self, n: usize) {
-        let add = (n as u128).wrapping_mul(8);
-        let cur = ((self.bits_hi as u128) << 64) | self.bits_lo as u128;
-        let sum = cur.wrapping_add(add);
-        self.bits_hi = (sum >> 64) as u64;
-        self.bits_lo = sum as u64;
-    }
-
-    fn push(&mut self, mut data: &[u8], count_bits: bool) {
-        if count_bits {
-            self.add_bits(data.len());
-        }
-        if self.filled > 0 && !data.is_empty() {
-            let n = (128 - self.filled).min(data.len());
-            self.buf[self.filled..self.filled + n].copy_from_slice(&data[..n]);
-            self.filled += n;
-            data = &data[n..];
-            if self.filled == 128 {
-                let block = self.buf;
-                sha512_block(&mut self.h, &block);
-                self.filled = 0;
-            }
-        }
-        while data.len() >= 128 {
-            let mut block = [0u8; 128];
-            block.copy_from_slice(&data[..128]);
-            sha512_block(&mut self.h, &block);
-            data = &data[128..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.filled = data.len();
-        }
-    }
-
-    fn finish(mut self) -> [u8; 64] {
-        let hi = self.bits_hi;
-        let lo = self.bits_lo;
-        self.push(&[0x80], false);
-        while self.filled != 112 {
-            self.push(&[0], false);
-        }
-        let mut len = [0u8; 16];
-        len[..8].copy_from_slice(&hi.to_be_bytes());
-        len[8..].copy_from_slice(&lo.to_be_bytes());
-        self.push(&len, false);
-        let mut out = [0u8; 64];
-        for (i, word) in self.h.iter().enumerate() {
-            out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-}
-
-fn sha512_block(state: &mut [u64; 8], block: &[u8; 128]) {
-    let mut w = [0u64; 80];
-    for i in 0..16 {
-        w[i] = u64::from_be_bytes(block[i * 8..i * 8 + 8].try_into().unwrap());
-    }
-    for i in 16..80 {
-        let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
-        let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
-    }
-    const K: [u64; 80] = [
-        0x428a_2f98_d728_ae22,
-        0x7137_4491_23ef_65cd,
-        0xb5c0_fbcf_ec4d_3b2f,
-        0xe9b5_dba5_8189_dbbc,
-        0x3956_c25b_f348_b538,
-        0x59f1_11f1_b605_d019,
-        0x923f_82a4_af19_4f9b,
-        0xab1c_5ed5_da6d_8118,
-        0xd807_aa98_a303_0242,
-        0x1283_5b01_4570_6fbe,
-        0x2431_85be_4ee4_b28c,
-        0x550c_7dc3_d5ff_b4e2,
-        0x72be_5d74_f27b_896f,
-        0x80de_b1fe_3b16_96b1,
-        0x9bdc_06a7_25c7_1235,
-        0xc19b_f174_cf69_2694,
-        0xe49b_69c1_9ef1_4ad2,
-        0xefbe_4786_384f_25e3,
-        0x0fc1_9dc6_8b8c_d5b5,
-        0x240c_a1cc_77ac_9c65,
-        0x2de9_2c6f_592b_0275,
-        0x4a74_84aa_6ea6_e483,
-        0x5cb0_a9dc_bd41_fbd4,
-        0x76f9_88da_8311_53b5,
-        0x983e_5152_ee66_dfab,
-        0xa831_c66d_2db4_3210,
-        0xb003_27c8_98fb_213f,
-        0xbf59_7fc7_beef_0ee4,
-        0xc6e0_0bf3_3da8_8fc2,
-        0xd5a7_9147_930a_a725,
-        0x06ca_6351_e003_826f,
-        0x1429_2967_0a0e_6e70,
-        0x27b7_0a85_46d2_2ffc,
-        0x2e1b_2138_5c26_c926,
-        0x4d2c_6dfc_5ac4_2aed,
-        0x5338_0d13_9d95_b3df,
-        0x650a_7354_8baf_63de,
-        0x766a_0abb_3c77_b2a8,
-        0x81c2_c92e_47ed_aee6,
-        0x9272_2c85_1482_353b,
-        0xa2bf_e8a1_4cf1_0364,
-        0xa81a_664b_bc42_3001,
-        0xc24b_8b70_d0f8_9791,
-        0xc76c_51a3_0654_be30,
-        0xd192_e819_d6ef_5218,
-        0xd699_0624_5565_a910,
-        0xf40e_3585_5771_202a,
-        0x106a_a070_32bb_d1b8,
-        0x19a4_c116_b8d2_d0c8,
-        0x1e37_6c08_5141_ab53,
-        0x2748_774c_df8e_eb99,
-        0x34b0_bcb5_e19b_48a8,
-        0x391c_0cb3_c5c9_5a63,
-        0x4ed8_aa4a_e341_8acb,
-        0x5b9c_ca4f_7763_e373,
-        0x682e_6ff3_d6b2_b8a3,
-        0x748f_82ee_5def_b2fc,
-        0x78a5_636f_4317_2f60,
-        0x84c8_7814_a1f0_ab72,
-        0x8cc7_0208_1a64_39ec,
-        0x90be_fffa_2363_1e28,
-        0xa450_6ceb_de82_bde9,
-        0xbef9_a3f7_b2c6_7915,
-        0xc671_78f2_e372_532b,
-        0xca27_3ece_ea26_619c,
-        0xd186_b8c7_21c0_c207,
-        0xeada_7dd6_cde0_eb1e,
-        0xf57d_4f7f_ee6e_d178,
-        0x06f0_67aa_7217_6fba,
-        0x0a63_7dc5_a2c8_98a6,
-        0x113f_9804_bef9_0dae,
-        0x1b71_0b35_131c_471b,
-        0x28db_77f5_2304_7d84,
-        0x32ca_ab7b_40c7_2493,
-        0x3c9e_be0a_15c9_bebc,
-        0x431d_67c4_9c10_0d4c,
-        0x4cc5_d4be_cb3e_42b6,
-        0x597f_299c_fc65_7e2a,
-        0x5fcb_6fab_3ad6_faec,
-        0x6c44_198c_4a47_5817,
-    ];
-    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
-        state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
-    );
-    for i in 0..80 {
-        let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-        let ch = (e & f) ^ (!e & g);
-        let temp1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(K[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
-    }
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
-    state[5] = state[5].wrapping_add(f);
-    state[6] = state[6].wrapping_add(g);
-    state[7] = state[7].wrapping_add(h);
+    Ok(digest.to_string())
 }
 
 #[cfg(test)]
@@ -4158,17 +3873,25 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::{Path, PathBuf};
 
-    fn tempdir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tuxutil-linuxiso-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+    fn tempdir(tag: &str) -> TempDir {
+        TempDir(make_scratch(&std::env::temp_dir(), &format!("tuxutil-linuxiso-{tag}-")).unwrap())
     }
 
     fn args_of(kernel: &[&str]) -> Vec<String> {
@@ -4192,26 +3915,25 @@ mod tests {
 
     #[test]
     fn hashes_match_known_vectors() {
-        let mut md5 = Md5::new();
-        md5.update(b"abc");
+        let dir = tempdir("hash");
+        let abc = dir.join("abc");
+        let empty = dir.join("empty");
+        std::fs::write(&abc, b"abc").unwrap();
+        std::fs::write(&empty, b"").unwrap();
         assert_eq!(
-            hex_encode(&md5.finish()),
+            hash_file(&abc, "md5").unwrap(),
             "900150983cd24fb0d6963f7d28e17f72"
         );
-        let md5 = Md5::new();
         assert_eq!(
-            hex_encode(&md5.finish()),
+            hash_file(&empty, "md5").unwrap(),
             "d41d8cd98f00b204e9800998ecf8427e"
         );
-        let mut sha = Sha512::new();
-        sha.update(b"abc");
         assert_eq!(
-            hex_encode(&sha.finish()),
+            hash_file(&abc, "sha512").unwrap(),
             "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
-        let sha = Sha512::new();
         assert_eq!(
-            hex_encode(&sha.finish()),
+            hash_file(&empty, "sha512").unwrap(),
             "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
         );
     }
@@ -4431,6 +4153,57 @@ mod tests {
             "quiet a=1 --"
         );
         assert_eq!(append_cmdline("quiet", &args_of(&["a=1"])), "quiet a=1");
+        assert_eq!(
+            append_cmdline("quiet -- console=ttyS0", &args_of(&["console=ttyS0"])),
+            "quiet console=ttyS0 -- console=ttyS0"
+        );
+        assert_eq!(
+            append_cmdline("quiet console=ttyS0 --", &args_of(&["console=ttyS0"])),
+            "quiet console=ttyS0 --"
+        );
+        let five = args_of(&[]);
+        assert_eq!(
+            patch_boot_text(
+                "search --label OLD --set=root\n",
+                &BootEdit {
+                    old_label: "OLD",
+                    new_label: "my iso",
+                    kernel_args: &five,
+                    timeout: None,
+                    kind: "grub",
+                    hostname: "",
+                },
+            ),
+            "search --label \"my iso\" --set=root\n"
+        );
+        assert_eq!(
+            patch_boot_text(
+                "search --label \"OLD\" --set=root\n",
+                &BootEdit {
+                    old_label: "OLD",
+                    new_label: "my iso",
+                    kernel_args: &five,
+                    timeout: None,
+                    kind: "grub",
+                    hostname: "",
+                },
+            ),
+            "search --label \"my iso\" --set=root\n"
+        );
+        assert_eq!(
+            patch_boot_text(
+                "search --label 'OLD'\n",
+                &BootEdit {
+                    old_label: "OLD",
+                    new_label: "my iso",
+                    kernel_args: &five,
+                    timeout: None,
+                    kind: "grub",
+                    hostname: "",
+                },
+            ),
+            "search --label \"my iso\"\n"
+        );
     }
 
     #[test]
@@ -4796,7 +4569,7 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
         symlink("../run/resolv.conf", resolv_root.join("etc/resolv.conf")).unwrap();
         let saved = inject_resolv(&resolv_root).unwrap();
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
-        restore_resolv(&resolv_root, &saved).unwrap();
+        restore_resolv(&resolv_root, saved).unwrap();
         assert_eq!(
             std::fs::read_link(resolv_root.join("etc/resolv.conf")).unwrap(),
             Path::new("../run/resolv.conf")
@@ -4894,6 +4667,34 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
         let second = fat_extract_path(&tmp, "/boot/grub/grub.cfg");
         assert_eq!(first, second);
         assert!(!second.exists());
+
+        let policy_root = folder.join("policy");
+        std::fs::create_dir_all(policy_root.join("usr/sbin")).unwrap();
+        let policy = policy_root.join("usr/sbin/policy-rc.d");
+        std::fs::write(&policy, "guest policy\n").unwrap();
+        let backup = install_policy_blocker(&policy_root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&policy).unwrap(),
+            "#!/bin/sh\nexit 101\n"
+        );
+        restore_policy(&policy_root, backup).unwrap();
+        assert_eq!(std::fs::read_to_string(&policy).unwrap(), "guest policy\n");
+
+        let resolv_root = folder.join("resolv-bytes");
+        std::fs::create_dir_all(resolv_root.join("etc")).unwrap();
+        let resolv = resolv_root.join("etc/resolv.conf");
+        std::fs::write(&resolv, b"missing\n").unwrap();
+        let saved = inject_resolv(&resolv_root).unwrap();
+        restore_resolv(&resolv_root, saved).unwrap();
+        assert_eq!(std::fs::read(&resolv).unwrap(), b"missing\n");
+        std::fs::remove_file(&resolv).unwrap();
+        symlink("run/resolv.conf", &resolv).unwrap();
+        let saved = inject_resolv(&resolv_root).unwrap();
+        restore_resolv(&resolv_root, saved).unwrap();
+        assert_eq!(
+            std::fs::read_link(&resolv).unwrap(),
+            Path::new("run/resolv.conf")
+        );
 
         let iso = folder.join("in.iso");
         std::fs::write(&iso, b"iso").unwrap();

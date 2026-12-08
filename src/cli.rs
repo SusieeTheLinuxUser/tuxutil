@@ -197,7 +197,11 @@ enum LinuxisoCommands {
         #[arg(long = "default-timeout")]
         default_timeout: Option<i64>,
         /// compression for the repacked root image
-        #[arg(long, default_value = "")]
+        #[arg(
+            long,
+            default_value = "",
+            value_parser = ["", "gzip", "xz", "zstd", "lzo"]
+        )]
         compression: String,
     },
 }
@@ -736,6 +740,7 @@ mod tests {
                         label,
                         kernel_arg,
                         default_timeout,
+                        compression,
                         ..
                     },
             }) => {
@@ -746,9 +751,20 @@ mod tests {
                 assert_eq!(label, "-L");
                 assert_eq!(kernel_arg, vec!["-quiet".to_string()]);
                 assert_eq!(default_timeout, Some(5));
+                assert_eq!(compression, "");
             }
             _ => panic!("expected linuxiso build"),
         }
+        let bad = Cli::try_parse_from([
+            "tuxutil",
+            "linuxiso",
+            "build",
+            "in.iso",
+            "-o",
+            "out.iso",
+            "--compression=bzip2",
+        ]);
+        assert!(bad.is_err(), "bzip2 is not a linuxiso compression");
     }
 
     #[test]

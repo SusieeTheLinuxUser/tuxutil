@@ -1013,6 +1013,9 @@ fn describe(
                 "Live root is an ext4 LiveOS/rootfs.img nested in the squashfs (older Fedora), which isn't supported."
                     .into(),
             );
+        } else if image_kind == "unknown" {
+            supported = false;
+            notes.push("Live root image format is not recognized.".into());
         } else if image_kind == "unchecked" {
             supported = false;
             notes.push(
@@ -2271,6 +2274,40 @@ fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
+fn read_all_text(path: &Path) -> Result<String, CliErr> {
+    let data = std::fs::read(path).map_err(io_err)?;
+    Ok(String::from_utf8_lossy(&data).into_owned())
+}
+
+/// The checksum manifest is rewritten in full. A truncated read would drop
+/// entries for files that did not change.
+fn read_manifest(iso: &Path, inner: &str) -> Result<String, CliErr> {
+    let tmp = make_scratch(&std::env::temp_dir(), "tuxutil-linuxiso-md5-")?;
+    let dest = tmp.join("f");
+    let iso_s = path_str(iso)?;
+    let dest_s = path_str(&dest)?;
+    let extracted = probe(
+        &argv(&[
+            "xorriso", "-osirrox", "on", "-indev", &iso_s, "-extract", inner, &dest_s,
+        ]),
+        &[],
+    );
+    let text = match extracted {
+        Ok(out) if out.code == 0 && dest.is_file() => read_all_text(&dest),
+        Ok(out) => Err(die(format!(
+            "could not read {inner}: {}",
+            if out.stderr.trim().is_empty() {
+                "xorriso failed"
+            } else {
+                out.stderr.trim()
+            }
+        ))),
+        Err(err) => Err(err),
+    };
+    let _ = std::fs::remove_dir_all(&tmp);
+    text
+}
+
 fn read_small(iso: &Path, inner: &str) -> Result<String, CliErr> {
     let tmp = make_scratch(&std::env::temp_dir(), "tuxutil-linuxiso-read-")?;
     let dest = tmp.join("f");
@@ -2489,6 +2526,12 @@ fn inner_build_mounted(args: &BuildCli, scratch: &Path, mounts: &mut Mounts) -> 
         false,
         &[],
     )?;
+    if same_path(&iso, &out) {
+        return Err(die(format!(
+            "Refusing to overwrite the input ISO ({}).",
+            args.iso
+        )));
+    }
     std::fs::rename(&partial_path, &out).map_err(io_err)?;
     system::progress(100, "done");
     crate::outln!("Wrote {}", out.display());
@@ -2625,6 +2668,9 @@ fn unpack_squash(
         &[],
     )?;
     let listing = probe(&argv(&["unsquashfs", "-lln", &path_str(image)?]), &[])?;
+    // Exit 2 from extraction is allowed. A failed device listing is not: an empty
+    // failed listing would repack without the device nodes.
+    accept_device_listing(listing.code)?;
     let (comp, block) = squash_info(image)?;
     let pseudo = device_pseudo(&listing.stdout);
     Ok((
@@ -2636,6 +2682,16 @@ fn unpack_squash(
         comp,
         block,
     ))
+}
+
+fn accept_device_listing(code: i32) -> Result<(), CliErr> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(die(format!(
+            "unsquashfs failed to list device nodes ({code})."
+        )))
+    }
 }
 
 fn unpack_erofs(image: &Path, dest: &Path) -> Result<(), CliErr> {
@@ -2895,7 +2951,8 @@ fn apply_identity(
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
         if hosts.is_file() && !is_link {
-            let text = std::fs::read_to_string(&hosts).unwrap_or_default();
+            let bytes = std::fs::read(&hosts).map_err(io_err)?;
+            let text = String::from_utf8_lossy(&bytes);
             let mut rows = Vec::new();
             let mut replaced = false;
             for line in text.lines() {
@@ -3456,7 +3513,7 @@ fn metadata_and_boot_with(
     // the ISO no longer has.
     let mut deletes = signature_deletes(paths, &iso_to_host, &info.squashfs);
     if paths.iter().any(|p| p == "/md5sum.txt") {
-        let old = read_small(iso, "/md5sum.txt")?;
+        let old = read_manifest(iso, "/md5sum.txt")?;
         let mut updates = Vec::new();
         for (iso_path, host) in &iso_to_host {
             if host.is_file() {
@@ -3585,6 +3642,15 @@ fn short_partition(err: std::io::Error) -> CliErr {
     }
 }
 
+fn fat_extract_path(tmp: &Path, inner: &str) -> PathBuf {
+    let local_name = Path::new(inner.trim_start_matches("::").trim_start_matches('/'))
+        .file_name()
+        .unwrap_or_default();
+    let local = tmp.join(local_name);
+    let _ = std::fs::remove_file(&local);
+    local
+}
+
 fn patch_fat(
     image: &Path,
     old_label: &str,
@@ -3613,10 +3679,7 @@ fn patch_fat(
             if !low.ends_with(".cfg") && !low.ends_with(".conf") && !low.ends_with(".txt") {
                 continue;
             }
-            let local_name = Path::new(inner.trim_start_matches("::").trim_start_matches('/'))
-                .file_name()
-                .unwrap_or_default();
-            let local = tmp.join(local_name);
+            let local = fat_extract_path(&tmp, inner);
             let got = probe(
                 &argv(&["mcopy", "-i", &image_s, "-n", inner, &path_str(&local)?]),
                 &[("MTOOLS_SKIP_CHECK", "1")],
@@ -4789,6 +4852,54 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
             std::fs::read_to_string(&victim).unwrap(),
             "linux /vmlinuz quiet\n"
         );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn unknown_root_hosts_bytes_listing_and_manifest() {
+        let paths = vec!["/casper/filesystem.squashfs".into()];
+        let unknown = describe(&paths, "", "", "", "", "unknown");
+        assert!(!unknown.supported);
+        assert!(unknown.notes.contains("not recognized"));
+        assert!(describe(&paths, "", "", "", "", "squashfs").supported);
+
+        assert!(accept_device_listing(0).is_ok());
+        assert!(accept_device_listing(1).is_err());
+
+        let folder = tempdir("hosts");
+        let root = folder.join("root");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let hosts = root.join("etc/hosts");
+        let mut raw = b"127.0.0.1\tlocalhost\n# ".to_vec();
+        raw.push(0xff);
+        raw.extend(b"\n");
+        std::fs::write(&hosts, &raw).unwrap();
+        apply_identity(&root, "", "box", "").unwrap();
+        let text = std::fs::read_to_string(&hosts).unwrap();
+        assert!(text.contains("localhost"), "{text}");
+        assert!(text.contains("127.0.1.1\tbox"), "{text}");
+
+        let big = folder.join("md5");
+        let mut body = vec![b'a'; 2_000_010];
+        body.extend(b"\nTAIL\n");
+        std::fs::write(&big, &body).unwrap();
+        let read = read_all_text(&big).unwrap();
+        assert!(read.ends_with("TAIL\n"));
+        assert!(read.len() > 2_000_000);
+
+        let tmp = folder.join("fat");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let first = fat_extract_path(&tmp, "/EFI/BOOT/grub.cfg");
+        std::fs::write(&first, "first").unwrap();
+        let second = fat_extract_path(&tmp, "/boot/grub/grub.cfg");
+        assert_eq!(first, second);
+        assert!(!second.exists());
+
+        let iso = folder.join("in.iso");
+        std::fs::write(&iso, b"iso").unwrap();
+        let link = folder.join("out.iso");
+        symlink(&iso, &link).unwrap();
+        assert!(same_path(&iso, &link));
         let _ = std::fs::remove_dir_all(&folder);
     }
 

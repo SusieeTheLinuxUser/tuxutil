@@ -149,7 +149,6 @@ case "$args" in
       prev=$a
       dest=$a
     done
-    mkdir -p "$(dirname "$dest")"
     printf '%s\n' 'linux /casper/vmlinuz boot=casper quiet ---' > "$dest"
     exit 0
     ;;
@@ -159,14 +158,21 @@ exit 0
     );
     let iso = fx.dir.join("in.iso");
     std::fs::write(&iso, b"not a real iso").unwrap();
-    let out = fx.run_with(&["linuxiso", "info", iso.to_str().unwrap(), "--json"], true);
+    let out = fx.run_with(
+        &["linuxiso", "info", iso.to_str().unwrap(), "--json"],
+        false,
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let info: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
     assert_eq!(info["family"], "ubuntu");
     assert_eq!(info["squashfs"], "/casper/filesystem.squashfs");
     assert_eq!(info["label"], "UBUNTU");
     assert_eq!(info["arch"], "x86_64");
-    assert_eq!(info["supported"], true);
+    assert_eq!(info["supported"], false);
+    assert!(info["notes"]
+        .as_str()
+        .unwrap_or("")
+        .contains("not recognized"));
 }
 
 #[test]

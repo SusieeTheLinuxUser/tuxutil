@@ -32,6 +32,10 @@ impl Fixture {
     }
 
     fn run_with(&self, args: &[&str], system_path: bool) -> Output {
+        self.run_env(args, system_path, &[])
+    }
+
+    fn run_env(&self, args: &[&str], system_path: bool, extra: &[(&str, &str)]) -> Output {
         let path = if system_path {
             let mut path = self.dir.as_os_str().to_os_string();
             path.push(":");
@@ -42,17 +46,20 @@ impl Fixture {
         } else {
             self.dir.as_os_str().to_os_string()
         };
-        Command::new(env!("CARGO_BIN_EXE_tuxutil"))
-            .args(args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuxutil"));
+        cmd.args(args)
             .env("PATH", path)
             .env("TUXUTIL_STUB_DIR", &self.dir)
             .env_remove("TUXUTIL_LINUXISO_INNER")
             .env_remove("TUXUTIL_LINUXISO_SCRATCH")
             .env_remove("TUXUTIL_LINUXISO_KEEP")
+            .env_remove("TUXUTIL_LINUXISO_FREE_BYTES")
             .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .output()
-            .expect("run tuxutil")
+            .env_remove("WAYLAND_DISPLAY");
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("run tuxutil")
     }
 }
 
@@ -172,7 +179,7 @@ fn dry_run_build_prints_unshare_and_leaves_existing_work() {
     std::fs::create_dir_all(keep.parent().unwrap()).unwrap();
     std::fs::write(&keep, "mine").unwrap();
     let out_iso = fx.dir.join("out.iso");
-    let out = fx.run_with(
+    let out = fx.run_env(
         &[
             "--dry-run",
             "linuxiso",
@@ -184,6 +191,7 @@ fn dry_run_build_prints_unshare_and_leaves_existing_work() {
             "--kernel-arg=console=ttyS0 quiet splash",
         ],
         false,
+        &[("TUXUTIL_LINUXISO_FREE_BYTES", "9999999999999")],
     );
     assert_eq!(
         out.status.code(),
@@ -215,6 +223,34 @@ fn dry_run_build_prints_unshare_and_leaves_existing_work() {
         !names.iter().any(|n| n.starts_with("out.iso.work-")),
         "scratch left behind: {names:?}"
     );
+}
+
+#[test]
+fn low_free_space_is_rejected_before_unshare() {
+    let fx = Fixture::new("space");
+    build_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"x").unwrap();
+    let out = fx.run_env(
+        &[
+            "--dry-run",
+            "linuxiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            fx.dir.join("out.iso").to_str().unwrap(),
+        ],
+        false,
+        &[("TUXUTIL_LINUXISO_FREE_BYTES", "0")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("Not enough disk space"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains("unshare"));
+    assert!(!fx.dir.join("ran.txt").exists());
 }
 
 #[test]

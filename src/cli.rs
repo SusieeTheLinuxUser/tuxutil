@@ -710,7 +710,7 @@ mod tests {
     #[test]
     fn linuxiso_dash_values_round_trip() {
         let args = crate::linuxiso::BuildCli {
-            iso: "./-in.iso".into(),
+            iso: "-in.iso".into(),
             output: "-out.iso".into(),
             add_pkg: vec!["-p".into()],
             remove_pkg: vec![],
@@ -739,7 +739,7 @@ mod tests {
                         ..
                     },
             }) => {
-                assert_eq!(iso, "./-in.iso");
+                assert_eq!(iso, "-in.iso");
                 assert_eq!(output, "-out.iso");
                 assert_eq!(add_pkg, vec!["-p".to_string()]);
                 assert_eq!(overlay, "-ov");

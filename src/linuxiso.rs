@@ -6,7 +6,7 @@
 //! every owner to the calling user.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -161,11 +161,11 @@ fn parent_dir(path: &Path) -> &Path {
 }
 
 /// `--flag=value` form: a value starting with "-" still parses in the inner run.
+/// The ISO path comes after `--`, so `linuxiso build -o out -- -in.iso` stays positional.
 pub fn build_inner_argv(args: &BuildCli) -> Vec<String> {
     let mut cmd = vec![
         "linuxiso".into(),
         "build".into(),
-        args.iso.clone(),
         format!("--output={}", args.output),
     ];
     for pkg in &args.add_pkg {
@@ -193,6 +193,8 @@ pub fn build_inner_argv(args: &BuildCli) -> Vec<String> {
     if !args.compression.is_empty() {
         cmd.push(format!("--compression={}", args.compression));
     }
+    cmd.push("--".into());
+    cmd.push(args.iso.clone());
     cmd
 }
 
@@ -539,6 +541,14 @@ fn py_repr(value: &str) -> String {
 }
 
 fn free_bytes(path: &Path) -> Result<u64, CliErr> {
+    // Tests set this so a dry-run plan does not depend on how full the temp filesystem is.
+    if let Ok(raw) = std::env::var("TUXUTIL_LINUXISO_FREE_BYTES") {
+        return raw.trim().parse::<u64>().map_err(|_| {
+            die(format!(
+                "TUXUTIL_LINUXISO_FREE_BYTES must be a non-negative integer, not {raw:?}"
+            ))
+        });
+    }
     let text = path_str(path)?;
     let c = std::ffi::CString::new(text).map_err(|_| die("path contains a NUL"))?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -1517,14 +1527,16 @@ fn separator_at(body: &str) -> Option<usize> {
     None
 }
 
+/// Syslinux stores the menu timeout in tenths of a second. The product is a
+/// decimal in the config file, so it is widened past `i64` instead of panicking.
+fn syslinux_tenths(seconds: i64) -> String {
+    ((seconds as i128) * 10).to_string()
+}
+
 fn set_timeout(text: &str, seconds: i64, kind: &str) -> String {
     if kind == "syslinux" {
-        return replace_timeout(
-            text,
-            &(seconds * 10).to_string(),
-            true,
-            &format!("TIMEOUT {}\n", seconds * 10),
-        );
+        let tenths = syslinux_tenths(seconds);
+        return replace_timeout(text, &tenths, true, &format!("TIMEOUT {tenths}\n"));
     }
     if kind == "loader" {
         return replace_timeout(
@@ -2241,16 +2253,26 @@ fn primary_kind(iso: &Path, paths: &[String]) -> Result<String, CliErr> {
     Ok(kind.into())
 }
 
+const SMALL_READ_LIMIT: usize = 2_000_000;
+
+/// Read at most `limit` bytes. A file named like a boot config can be huge.
+fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut data = Vec::new();
+    let mut buf = [0u8; 8192];
+    while data.len() < limit {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let room = limit - data.len();
+        data.extend_from_slice(&buf[..n.min(room)]);
+    }
+    Ok(data)
+}
+
 fn read_small(iso: &Path, inner: &str) -> Result<String, CliErr> {
-    let tmp = std::env::temp_dir().join(format!(
-        "tuxutil-linuxiso-read-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&tmp).map_err(io_err)?;
+    let tmp = make_scratch(&std::env::temp_dir(), "tuxutil-linuxiso-read-")?;
     let dest = tmp.join("f");
     let iso_s = path_str(iso)?;
     let dest_s = path_str(&dest)?;
@@ -2262,10 +2284,7 @@ fn read_small(iso: &Path, inner: &str) -> Result<String, CliErr> {
     );
     let text = match result {
         Ok(out) if out.code == 0 && dest.is_file() => {
-            let mut data = std::fs::read(&dest).unwrap_or_default();
-            if data.len() > 2_000_000 {
-                data.truncate(2_000_000);
-            }
+            let data = read_prefix(&dest, SMALL_READ_LIMIT).unwrap_or_default();
             if data.iter().take(512).any(|b| *b == 0) {
                 String::new()
             } else {
@@ -2388,7 +2407,7 @@ fn inner_build_mounted(args: &BuildCli, scratch: &Path, mounts: &mut Mounts) -> 
         system::progress(48, "installing packages inside the live root");
         run_packages(&root, &pkg_family, &args.add_pkg, &args.remove_pkg, mounts)?;
     }
-    umount_children(&root, mounts);
+    umount_children(&root, mounts)?;
     let mut kernel_args = args.kernel_arg.clone();
     if !args.hostname.is_empty() && info.squashfs.starts_with("/casper") {
         kernel_args.push(format!("hostname={}", args.hostname));
@@ -2434,8 +2453,11 @@ fn inner_build_mounted(args: &BuildCli, scratch: &Path, mounts: &mut Mounts) -> 
         &args.hostname,
     )?;
     system::progress(90, "writing ISO");
-    let partial = system::AtomicOutput::new(&out).map_err(io_err)?;
-    let partial_s = path_str(partial.partial())?;
+    // The child is pid 1 inside `unshare --pid`, so a partial named with the pid
+    // would be shared by every build of this output. The scratch directory is
+    // unique and sits next to the output, so the final rename stays atomic.
+    let partial_path = scratch.join("new.iso");
+    let partial_s = path_str(&partial_path)?;
     let iso_s = path_str(&iso)?;
     let delete_refs: Vec<&str> = deletes.iter().map(String::as_str).collect();
     let map_owned: Vec<(String, String)> = maps
@@ -2467,7 +2489,7 @@ fn inner_build_mounted(args: &BuildCli, scratch: &Path, mounts: &mut Mounts) -> 
         false,
         &[],
     )?;
-    partial.commit().map_err(io_err)?;
+    std::fs::rename(&partial_path, &out).map_err(io_err)?;
     system::progress(100, "done");
     crate::outln!("Wrote {}", out.display());
     Ok(())
@@ -2762,8 +2784,9 @@ fn patch_upper_hostname(
     compression: &str,
 ) -> Result<Vec<(String, PathBuf)>, CliErr> {
     let mut built = None;
+    let mut failure: Option<CliErr> = None;
     let _ = miso_scan(upper, |path| {
-        if built.is_some() {
+        if built.is_some() || failure.is_some() {
             return false;
         }
         let name = Path::new(path)
@@ -2772,27 +2795,40 @@ fn patch_upper_hostname(
             .unwrap_or("layer");
         let image = scratch.join(name).join("image.sfs");
         if let Some(parent) = image.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                failure = Some(io_err(err));
+                return true;
+            }
         }
-        if extract_file(iso, path, &image).is_err() {
-            return false;
+        if let Err(err) = extract_file(iso, path, &image) {
+            failure = Some(err);
+            return true;
         }
-        let listing = probe(
+        let listing = match probe(
             &argv(&["unsquashfs", "-lln", &image.to_string_lossy()]),
             &[],
-        );
-        let Ok(listing) = listing else {
-            return false;
+        ) {
+            Ok(listing) => listing,
+            Err(err) => {
+                failure = Some(err);
+                return true;
+            }
         };
+        // No /etc/hostname in this layer: keep looking. A later failure is not absence.
         if !listing_has_hostname(&listing.stdout) {
             return false;
         }
         let top = scratch.join(name).join("root");
-        let Ok((pseudo, comp, block)) = unpack_squash(&image, &top) else {
-            return false;
+        let (pseudo, comp, block) = match unpack_squash(&image, &top) {
+            Ok(unpacked) => unpacked,
+            Err(err) => {
+                failure = Some(err);
+                return true;
+            }
         };
-        if apply_identity(&top, "", hostname, "").is_err() {
-            return false;
+        if let Err(err) = apply_identity(&top, "", hostname, "") {
+            failure = Some(err);
+            return true;
         }
         let repack = Repack {
             dir: top,
@@ -2809,9 +2845,15 @@ fn patch_upper_hostname(
                 built = Some((path.to_string(), dest));
                 true
             }
-            Err(_) => false,
+            Err(err) => {
+                failure = Some(err);
+                true
+            }
         }
     });
+    if let Some(err) = failure {
+        return Err(err);
+    }
     Ok(built.into_iter().collect())
 }
 
@@ -3088,7 +3130,7 @@ fn run_packages(
         }
         Ok(())
     })();
-    let _ = restore_resolv(root, &saved);
+    let restored = restore_resolv(root, &saved);
     if let Some(path) = policy {
         if path.exists() {
             let _ = std::fs::remove_file(path);
@@ -3103,11 +3145,28 @@ fn run_packages(
         );
         let _ = std::fs::remove_dir_all(root.join("etc/pacman.d/gnupg"));
     }
-    result
+    match (result, restored) {
+        (Err(err), _) => Err(err),
+        (Ok(()), restored) => restored,
+    }
+}
+
+fn require_inside(root: &Path, path: &Path) -> Result<(), CliErr> {
+    let root_r = resolve_loose(root).map_err(io_err)?;
+    let path_r = resolve_loose(path).map_err(io_err)?;
+    if path_r.starts_with(&root_r) {
+        Ok(())
+    } else {
+        Err(die(format!(
+            "Refusing to use {}: a symlink in the image points outside it.",
+            path.display()
+        )))
+    }
 }
 
 fn mount_api(root: &Path, mounts: &mut Mounts) -> Result<(), CliErr> {
     let proc = root.join("proc");
+    require_inside(root, &proc)?;
     std::fs::create_dir_all(&proc).map_err(io_err)?;
     linux_run(
         &argv(&["mount", "-t", "proc", "proc", &path_str(&proc)?]),
@@ -3117,6 +3176,7 @@ fn mount_api(root: &Path, mounts: &mut Mounts) -> Result<(), CliErr> {
     )?;
     mounts.add(proc);
     let dev = root.join("dev");
+    require_inside(root, &dev)?;
     std::fs::create_dir_all(&dev).map_err(io_err)?;
     for name in [
         "null", "zero", "full", "random", "urandom", "tty", "console", "ptmx", "fuse",
@@ -3126,6 +3186,9 @@ fn mount_api(root: &Path, mounts: &mut Mounts) -> Result<(), CliErr> {
             continue;
         }
         let dest = dev.join(name);
+        if let Some(parent) = dest.parent() {
+            require_inside(root, parent)?;
+        }
         if dest
             .symlink_metadata()
             .map(|m| m.file_type().is_symlink())
@@ -3145,6 +3208,7 @@ fn mount_api(root: &Path, mounts: &mut Mounts) -> Result<(), CliErr> {
         mounts.add(dest);
     }
     let pts = dev.join("pts");
+    require_inside(root, &pts)?;
     std::fs::create_dir_all(&pts).map_err(io_err)?;
     let result = linux_run(
         &argv(&["mount", "-t", "devpts", "devpts", &path_str(&pts)?]),
@@ -3202,16 +3266,21 @@ fn restore_resolv(root: &Path, saved: &Path) -> Result<(), CliErr> {
     Ok(())
 }
 
-fn umount_lazy(path: &Path) {
+fn umount_lazy(path: &Path) -> bool {
     let Ok(text) = path_str(path) else {
-        return;
+        return false;
     };
-    let _ = Command::new("umount").args(["-l", &text]).status();
+    Command::new("umount")
+        .args(["-l", &text])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
-fn umount_children(root: &Path, mounts: &mut Mounts) {
+fn umount_children(root: &Path, mounts: &mut Mounts) -> Result<(), CliErr> {
     let root_r = std::fs::canonicalize(root).ok();
     let mut kept = Vec::new();
+    let mut failed = Vec::new();
     for point in mounts.points.drain(..) {
         let inside = match (&root_r, std::fs::canonicalize(&point)) {
             (Some(root_r), Ok(resolved)) => resolved.starts_with(root_r),
@@ -3222,12 +3291,28 @@ fn umount_children(root: &Path, mounts: &mut Mounts) {
             }
         };
         if inside && point != *root {
-            umount_lazy(&point);
+            if umount_lazy(&point) {
+                continue;
+            }
+            failed.push(point.clone());
+            kept.push(point);
         } else {
             kept.push(point);
         }
     }
     mounts.points = kept;
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        let names = failed
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(die(format!(
+            "Could not unmount {names} before repacking the live root."
+        )))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3366,6 +3451,10 @@ fn metadata_and_boot_with(
         std::fs::write(&host, format!("{size}\n")).map_err(io_err)?;
         upsert(&mut iso_to_host, &size_path, host);
     }
+    // Signatures of files we are about to replace are deleted. Their checksum
+    // rows have to come out of md5sum.txt first, or `md5sum -c` looks for a file
+    // the ISO no longer has.
+    let mut deletes = signature_deletes(paths, &iso_to_host, &info.squashfs);
     if paths.iter().any(|p| p == "/md5sum.txt") {
         let old = read_small(iso, "/md5sum.txt")?;
         let mut updates = Vec::new();
@@ -3375,16 +3464,42 @@ fn metadata_and_boot_with(
             }
         }
         let md5_host = work.join("md5sum.txt");
-        std::fs::write(&md5_host, render_md5sum(&old, &updates)).map_err(io_err)?;
+        let rendered = drop_md5_rows(&render_md5sum(&old, &updates), &deletes);
+        std::fs::write(&md5_host, rendered).map_err(io_err)?;
         upsert(&mut iso_to_host, "/md5sum.txt", md5_host);
     }
-    let mut changed_keys: HashSet<String> = iso_to_host.iter().map(|(k, _)| k.clone()).collect();
-    changed_keys.insert(info.squashfs.clone());
-    let deletes = stale_signature_paths(paths, &changed_keys)
-        .into_iter()
-        .filter(|path| !iso_to_host.iter().any(|(key, _)| key == path))
-        .collect();
+    deletes.retain(|path| !iso_to_host.iter().any(|(key, _)| key == path));
     Ok((deletes, iso_to_host))
+}
+
+fn signature_deletes(paths: &[String], mapped: &[(String, PathBuf)], primary: &str) -> Vec<String> {
+    let mut changed_keys: HashSet<String> = mapped.iter().map(|(key, _)| key.clone()).collect();
+    changed_keys.insert(primary.to_string());
+    stale_signature_paths(paths, &changed_keys)
+        .into_iter()
+        .filter(|path| !mapped.iter().any(|(key, _)| key == path))
+        .collect()
+}
+
+fn drop_md5_rows(text: &str, deleted: &[String]) -> String {
+    let drop: HashSet<&str> = deleted.iter().map(String::as_str).collect();
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some((_, rel)) = split_md5(line) {
+            if drop.contains(md5_key(rel).as_str()) {
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    }
 }
 
 fn upsert(map: &mut Vec<(String, PathBuf)>, key: &str, value: PathBuf) {
@@ -3416,25 +3531,58 @@ fn patch_appended_partitions(
         ]),
         &[],
     )?;
+    let iso_len = std::fs::metadata(iso).map_err(io_err)?.len();
     let mut changed = Vec::new();
     for (number, kind, first, length) in appended_partitions(&report.stdout) {
+        if !appended_range_fits(iso_len, first, length) {
+            return Err(die(format!(
+                "appended partition {number} extends past the end of the ISO"
+            )));
+        }
         let host = work.join(format!("partition{number}.img"));
-        let mut src = std::fs::File::open(iso).map_err(io_err)?;
-        src.seek(SeekFrom::Start(first)).map_err(io_err)?;
-        let mut buf = vec![0u8; length.min(usize::MAX as u64) as usize];
-        let n = src.read(&mut buf).map_err(io_err)?;
-        buf.truncate(n);
-        std::fs::write(&host, &buf).map_err(io_err)?;
-        let head = if buf.len() >= 512 {
-            &buf[..512]
-        } else {
-            &buf[..]
-        };
-        if is_fat(head) && patch_fat(&host, old_label, new_label, kernel_args, timeout, hostname)? {
+        if !copy_fat_partition(iso, &host, first, length)? {
+            continue;
+        }
+        if patch_fat(&host, old_label, new_label, kernel_args, timeout, hostname)? {
             changed.push((number, kind, host));
         }
     }
     Ok(changed)
+}
+
+fn appended_range_fits(iso_len: u64, first: u64, length: u64) -> bool {
+    length > 0 && first <= iso_len && length <= iso_len - first
+}
+
+/// Copy a FAT appended partition exactly. A non-FAT range is left uncopied.
+fn copy_fat_partition(iso: &Path, dest: &Path, first: u64, length: u64) -> Result<bool, CliErr> {
+    let mut src = std::fs::File::open(iso).map_err(io_err)?;
+    src.seek(SeekFrom::Start(first)).map_err(io_err)?;
+    let head_len = std::cmp::min(length, 512) as usize;
+    let mut head = vec![0u8; head_len];
+    src.read_exact(&mut head).map_err(short_partition)?;
+    if !is_fat(&head) {
+        return Ok(false);
+    }
+    let mut out = std::fs::File::create(dest).map_err(io_err)?;
+    out.write_all(&head).map_err(io_err)?;
+    let mut left = length - head_len as u64;
+    let mut buf = vec![0u8; 1024 * 1024];
+    while left > 0 {
+        let n = std::cmp::min(buf.len() as u64, left) as usize;
+        src.read_exact(&mut buf[..n]).map_err(short_partition)?;
+        out.write_all(&buf[..n]).map_err(io_err)?;
+        left -= n as u64;
+    }
+    Ok(true)
+}
+
+fn short_partition(err: std::io::Error) -> CliErr {
+    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+        die("appended partition ended before its declared length".to_string())
+    } else {
+        io_err(err)
+    }
 }
 
 fn patch_fat(
@@ -3454,15 +3602,7 @@ fn patch_fat(
         return Ok(false);
     }
     let mut changed = false;
-    let tmp = std::env::temp_dir().join(format!(
-        "tuxutil-linuxiso-fat-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&tmp).map_err(io_err)?;
+    let tmp = make_scratch(&std::env::temp_dir(), "tuxutil-linuxiso-fat-")?;
     let result = (|| {
         for line in listed.stdout.lines() {
             let inner = line.trim();
@@ -4015,6 +4155,21 @@ mod tests {
 
     #[test]
     fn copy_tree_ends_options_before_paths() {
+        let inner = build_inner_argv(&BuildCli {
+            iso: "-in.iso".into(),
+            output: "out.iso".into(),
+            add_pkg: vec![],
+            remove_pkg: vec![],
+            overlay: String::new(),
+            first_boot: String::new(),
+            hostname: String::new(),
+            label: String::new(),
+            kernel_arg: vec![],
+            default_timeout: None,
+            compression: String::new(),
+        });
+        assert_eq!(inner[inner.len() - 2], "--");
+        assert_eq!(inner.last().unwrap(), "-in.iso");
         let argv = copy_tree_argv("-ov", "/dst");
         let dash = argv.iter().position(|a| a == "--").unwrap();
         let path = argv.iter().position(|a| a == "-ov/.").unwrap();
@@ -4140,6 +4295,11 @@ mod tests {
             }
         )
         .contains("TIMEOUT 50"));
+        assert_eq!(syslinux_tenths(0), "0");
+        assert_eq!(
+            syslinux_tenths(i64::MAX),
+            ((i64::MAX as i128) * 10).to_string()
+        );
         assert!(patch_boot_text(
             "set timeout=30\n",
             &BootEdit {
@@ -4360,6 +4520,13 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
         assert_eq!(
             stale,
             vec!["/arch/x86_64/airootfs.sfs.ipxe.sig".to_string()]
+        );
+        assert_eq!(
+            drop_md5_rows(
+                "ccc  ./casper/filesystem.squashfs\nbbb  ./casper/filesystem.squashfs.gpg\n",
+                &["/casper/filesystem.squashfs.gpg".into()],
+            ),
+            "ccc  ./casper/filesystem.squashfs\n"
         );
         assert_eq!(
             sibling(
@@ -4622,6 +4789,38 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
             std::fs::read_to_string(&victim).unwrap(),
             "linux /vmlinuz quiet\n"
         );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn outside_mount_targets_and_short_partitions_are_refused() {
+        let folder = tempdir("guard");
+        let root = folder.join("root");
+        let outside = folder.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, root.join("dev")).unwrap();
+        assert!(require_inside(&root, &root.join("dev")).is_err());
+        assert!(require_inside(&root, &root.join("proc")).is_ok());
+
+        assert!(!appended_range_fits(100, 0, 0));
+        assert!(!appended_range_fits(100, 90, 20));
+        assert!(appended_range_fits(100, 0, 100));
+
+        let iso = folder.join("fat.iso");
+        let mut bytes = vec![0u8; 0x60];
+        bytes[0x52..0x58].copy_from_slice(b"FAT32 ");
+        std::fs::write(&iso, &bytes).unwrap();
+        let dest = folder.join("part.img");
+        assert!(copy_fat_partition(&iso, &dest, 0, 200).is_err());
+        assert!(!dest.exists());
+        assert!(copy_fat_partition(&iso, &dest, 0, 0x60).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+        let plain = folder.join("plain.iso");
+        std::fs::write(&plain, vec![0u8; 0x60]).unwrap();
+        let skipped = folder.join("skipped.img");
+        assert!(!copy_fat_partition(&plain, &skipped, 0, 0x60).unwrap());
+        assert!(!skipped.exists());
         let _ = std::fs::remove_dir_all(&folder);
     }
 

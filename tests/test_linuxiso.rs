@@ -1,0 +1,250 @@
+//! `linuxiso info/options/build` through the compiled binary.
+//! External tools are stub executables on PATH. No root, no real ISO, no network.
+//! `--dry-run` must print the unshare re-exec and must not start it.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+struct Fixture {
+    dir: PathBuf,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "tuxutil-linuxiso-it-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Fixture { dir }
+    }
+
+    fn stub(&self, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn run_with(&self, args: &[&str], system_path: bool) -> Output {
+        let path = if system_path {
+            let mut path = self.dir.as_os_str().to_os_string();
+            path.push(":");
+            if let Some(rest) = std::env::var_os("PATH") {
+                path.push(rest);
+            }
+            path
+        } else {
+            self.dir.as_os_str().to_os_string()
+        };
+        Command::new(env!("CARGO_BIN_EXE_tuxutil"))
+            .args(args)
+            .env("PATH", path)
+            .env("TUXUTIL_STUB_DIR", &self.dir)
+            .env_remove("TUXUTIL_LINUXISO_INNER")
+            .env_remove("TUXUTIL_LINUXISO_SCRATCH")
+            .env_remove("TUXUTIL_LINUXISO_KEEP")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .expect("run tuxutil")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn build_stubs(fx: &Fixture) {
+    // If a stub runs, it leaves a mark. --dry-run must not execute any of them.
+    let body = r#"echo "$0" >> "$TUXUTIL_STUB_DIR/ran.txt"; exit 0"#;
+    for name in [
+        "xorriso",
+        "unsquashfs",
+        "mksquashfs",
+        "unshare",
+        "newuidmap",
+        "newgidmap",
+        "mdir",
+        "mcopy",
+    ] {
+        fx.stub(name, body);
+    }
+}
+
+#[test]
+fn options_json_lists_build_flags() {
+    let fx = Fixture::new("options");
+    let out = fx.run_with(&["linuxiso", "options", "--json"], false);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let specs: Vec<serde_json::Value> = serde_json::from_str(&stdout(&out)).unwrap();
+    let flags: Vec<&str> = specs.iter().filter_map(|s| s["flag"].as_str()).collect();
+    assert!(!flags.contains(&"-o") && !flags.contains(&"--output"));
+    for spec in &specs {
+        for key in ["flag", "type", "label", "help", "default", "choices"] {
+            assert!(spec.get(key).is_some(), "{key} missing in {spec}");
+        }
+    }
+    for flag in [
+        "--add-pkg",
+        "--remove-pkg",
+        "--overlay",
+        "--first-boot",
+        "--hostname",
+        "--label",
+        "--kernel-arg",
+        "--default-timeout",
+        "--compression",
+    ] {
+        assert!(flags.contains(&flag), "{flag}");
+    }
+}
+
+#[test]
+fn info_json_reads_a_stub_iso() {
+    let fx = Fixture::new("info");
+    fx.stub(
+        "xorriso",
+        r#"
+set -- "$@"
+args="$*"
+case "$args" in
+  *report_lba*) exit 0 ;;
+  *-find*)
+    printf '%s\n' '/casper/filesystem.squashfs' '/boot/grub/grub.cfg' '/EFI/BOOT/BOOTX64.EFI'
+    exit 0
+    ;;
+  *pvd_info*)
+    printf '%s\n' "Volume id: 'UBUNTU'"
+    exit 0
+    ;;
+  *osirrox*)
+    dest=
+    prev=
+    inner=
+    for a in "$@"; do
+      if [ "$prev" = -extract ]; then inner=$a; fi
+      prev=$a
+      dest=$a
+    done
+    mkdir -p "$(dirname "$dest")"
+    printf '%s\n' 'linux /casper/vmlinuz boot=casper quiet ---' > "$dest"
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+    );
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"not a real iso").unwrap();
+    let out = fx.run_with(&["linuxiso", "info", iso.to_str().unwrap(), "--json"], true);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let info: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(info["family"], "ubuntu");
+    assert_eq!(info["squashfs"], "/casper/filesystem.squashfs");
+    assert_eq!(info["label"], "UBUNTU");
+    assert_eq!(info["arch"], "x86_64");
+    assert_eq!(info["supported"], true);
+}
+
+#[test]
+fn dry_run_build_prints_unshare_and_leaves_existing_work() {
+    let fx = Fixture::new("build");
+    build_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"x").unwrap();
+    let keep = fx.dir.join("out.iso.work").join("keep");
+    std::fs::create_dir_all(keep.parent().unwrap()).unwrap();
+    std::fs::write(&keep, "mine").unwrap();
+    let out_iso = fx.dir.join("out.iso");
+    let out = fx.run_with(
+        &[
+            "--dry-run",
+            "linuxiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            out_iso.to_str().unwrap(),
+            "--label=my iso",
+            "--kernel-arg=console=ttyS0 quiet splash",
+        ],
+        false,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("unshare --map-auto --map-root-user"),
+        "{text}"
+    );
+    assert!(text.contains("--mount --propagation private"), "{text}");
+    assert!(text.contains("--fork --pid --mount-proc"), "{text}");
+    assert!(text.contains("--dry-run"), "{text}");
+    assert!(text.contains("linuxiso build"), "{text}");
+    assert!(text.contains("--label=my iso"), "{text}");
+    assert!(!fx.dir.join("ran.txt").exists(), "dry-run executed a tool");
+    assert_eq!(std::fs::read_to_string(&keep).unwrap(), "mine");
+    let names: Vec<_> = std::fs::read_dir(&fx.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n == "in.iso" || n == "out.iso.work" || n.starts_with("out.iso.work-"))
+        .collect();
+    assert!(names.iter().any(|n| n == "in.iso"));
+    assert!(names.iter().any(|n| n == "out.iso.work"));
+    assert!(
+        !names.iter().any(|n| n.starts_with("out.iso.work-")),
+        "scratch left behind: {names:?}"
+    );
+}
+
+#[test]
+fn build_rejects_control_characters_and_a_missing_iso() {
+    let fx = Fixture::new("reject");
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"x").unwrap();
+    let out_iso = fx.dir.join("out.iso");
+    let bad = fx.run_with(
+        &[
+            "linuxiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            out_iso.to_str().unwrap(),
+            "--label=bad\u{7}label",
+        ],
+        false,
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        stderr(&bad).contains("control character"),
+        "{}",
+        stderr(&bad)
+    );
+    let missing = fx.run_with(&["linuxiso", "info", "/no/such/linux.iso", "--json"], false);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        stderr(&missing).contains("ISO not found"),
+        "{}",
+        stderr(&missing)
+    );
+}

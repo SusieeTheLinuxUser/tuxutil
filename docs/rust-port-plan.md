@@ -1,9 +1,10 @@
 # Rust port plan for TuxUtil
 
-Status: phases 0-1 (crate skeleton, CI Rust job, `system.rs`, CLI, doctor/update,
-read-only listings, dry-run plans) land as stacked PRs from `feat/rust-port-*`
-branches; later phases are not implemented yet. The Python app stays the shipping
-app until the phases below are done and cut over.
+Status: phases 0-3 are in the Rust tree (crate skeleton, CI Rust job, `system.rs`,
+CLI, doctor/update, read-only listings, dry-run plans, `winiso info/options/build`,
+`linuxiso info/options/build`). Later phases (flash write, mutations, the GUI,
+cutover) are not implemented yet. The Python app stays the shipping app until
+cutover.
 
 Why: TuxUtil is the only Python app left, and the rule for this user's apps is
 "no Python; Rust first". A Rust port also removes the PySide6/system-Qt dependency
@@ -234,9 +235,9 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
    and `update` do modify installed packages, exactly as the Python app does today;
    like everything else they honor `--dry-run`.
 3. **Phase 2 — `winiso info/options/build`** (priority 1), with the test file ported
-   alongside.
+   alongside. Implemented in `src/winiso.rs`.
 4. **Phase 3 — `linuxiso info/options/build`**, same approach; the `unshare`/`chroot`
-   rootfs editing is ported carefully with its tests.
+   rootfs editing is ported carefully with its tests. Implemented in `src/linuxiso.rs`.
 5. **Phase 4 — `flash list/write`** (most safety-critical): port `tests/test_flash.py`
    first, then the writer; test-mode env var keeps tests on regular files.
 6. **Phase 5 — mutations and downloads:** `apps install/remove`, `tweaks apply/undo`,

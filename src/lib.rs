@@ -8,3 +8,4 @@ pub mod isodl;
 pub mod selfupdate;
 pub mod system;
 pub mod tweaks;
+pub mod winiso;

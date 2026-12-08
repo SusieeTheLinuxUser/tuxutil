@@ -176,6 +176,16 @@ class TestResolveEdition(unittest.TestCase):
         ed = winiso._resolve_edition(self.editions, "4")
         self.assertEqual(ed.name, "Windows 11 Education")
 
+    def test_by_unicode_digit_index(self):
+        """int() accepts any Unicode decimal digit: fullwidth ６ selects index 6."""
+        ed = winiso._resolve_edition(self.editions, "６")
+        self.assertEqual(ed.name, "Windows 11 Pro for Workstations")
+        ed = winiso._resolve_edition(self.editions, " ４ ")
+        self.assertEqual(ed.name, "Windows 11 Education")
+        with self.assertRaises(SystemExit) as ctx:
+            winiso._resolve_edition(self.editions, "1_0")
+        self.assertIn("index 10", str(ctx.exception))
+
     def test_by_exact_name(self):
         ed = winiso._resolve_edition(self.editions, "Windows 11 Home")
         self.assertEqual(ed.name, "Windows 11 Home")
@@ -229,6 +239,15 @@ class TestGetAppsToRemove(unittest.TestCase):
         self.assertNotIn("Microsoft.BingNews", apps)
         # Other defaults should still be removed
         self.assertIn("Clipchamp.Clipchamp", apps)
+
+    def test_keep_apps_drops_sibling_entries_whose_pattern_matches(self):
+        """'*MicrosoftTeams*' would also remove a kept Microsoft.MicrosoftTeams."""
+        opts = winiso.BuildOptions(keep_apps=["Microsoft.MicrosoftTeams"])
+        apps = winiso._get_apps_to_remove(opts)
+        self.assertNotIn("Microsoft.MicrosoftTeams", apps)
+        self.assertNotIn("MicrosoftTeams", apps)
+        # '*MSTeams*' does not match Microsoft.MicrosoftTeams, so it stays
+        self.assertIn("MSTeams", apps)
 
     def test_empty_removal_list_removes_nothing(self):
         """--remove-apps= (an explicit empty list) must beat the default bloat list."""
@@ -740,6 +759,45 @@ class TestValidation(unittest.TestCase):
             leftovers = [n for n in os.listdir(d) if n.startswith("tuxutil-winiso-")]
             self.assertEqual(leftovers, [])
 
+    def test_driver_path_that_gains_a_quote_when_absolute_is_rejected(self):
+        """A relative driver dir under a quoted cwd must be rejected, not renamed."""
+        from tuxutil import system
+        with tempfile.TemporaryDirectory() as d:
+            iso = os.path.join(d, "in.iso")
+            open(iso, "wb").close()
+            out = os.path.join(d, "out.iso")
+            cwd = os.path.join(d, 'cq"wd')
+            os.makedirs(os.path.join(cwd, "drv"))
+            opts = winiso.BuildOptions(driver_dirs=["drv"])
+            old_cwd = os.getcwd()
+            os.chdir(cwd)
+            try:
+                with patch.object(system, "require_tools"), \
+                        patch.object(winiso, "_validate_iso"):
+                    with self.assertRaises(SystemExit) as ctx:
+                        winiso.build_iso(iso, out, opts)
+            finally:
+                os.chdir(old_cwd)
+            self.assertIn("quotes are not supported", str(ctx.exception))
+
+    def test_work_dir_containing_a_quote_is_rejected_and_cleaned_up(self):
+        """The setup-script path lives under the work dir; a quote there is unrepresentable."""
+        from tuxutil import system
+        with tempfile.TemporaryDirectory() as d:
+            iso = os.path.join(d, "in.iso")
+            open(iso, "wb").close()
+            out = os.path.join(d, "out.iso")
+            work = os.path.join(d, 'work"dir')
+            os.makedirs(work)
+            with patch.object(system, "require_tools"), \
+                    patch.object(winiso, "_validate_iso"), \
+                    patch.object(winiso, "_check_disk_space"):
+                with self.assertRaises(SystemExit) as ctx:
+                    winiso.build_iso(iso, out, winiso.BuildOptions(), work_dir=work)
+            self.assertIn("quotes are not supported", str(ctx.exception))
+            leftovers = [n for n in os.listdir(work) if n.startswith("tuxutil-winiso-")]
+            self.assertEqual(leftovers, [])
+
     def test_flat_strips_and_drops_empty_parts(self):
         self.assertEqual(winiso._flat(["a, b", " c ,"]), ["a", "b", "c"])
         self.assertIsNone(winiso._flat(None))
@@ -786,6 +844,13 @@ class TestValidateUsernameRules(unittest.TestCase):
         for bad in ("administrator", "Guest", "SYSTEM", "DefaultAccount", "WDAGUtilityAccount"):
             with self.assertRaisesRegex(SystemExit, "reserved", msg=bad):
                 winiso._validate_username(bad)
+
+    def test_xml_unrepresentable_chars_fail(self):
+        """A control char would make autounattend.xml invalid XML."""
+        for bad in ("a\x00b", "a\x01b", "a\x1fb", "\ufffe", "\uffff"):
+            with self.assertRaises(SystemExit, msg=repr(bad)):
+                winiso._validate_username(bad)
+        winiso._validate_username("A&B")  # escaped on output, still valid
 
 
 class TestAssertUnderLimit(unittest.TestCase):

@@ -529,6 +529,19 @@ pub enum RunError {
 
 /// Run an external command, echoing it. Honors DRY_RUN. Never uses a shell.
 pub fn run(cmd: &[String], check: bool, capture: bool) -> Result<Output, RunError> {
+    run_opts(cmd, check, capture, None, &[])
+}
+
+/// Like [`run`], plus optional stdin text (Python's `input=`) and extra environment
+/// variables layered on the inherited environment. `winiso` feeds `wimlib-imagex update`
+/// this way and sets `WIMLIB_IMAGEX_IGNORE_CASE`.
+pub fn run_opts(
+    cmd: &[String],
+    check: bool,
+    capture: bool,
+    stdin_text: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> Result<Output, RunError> {
     // Captured commands feed --json listings, so their echo must stay off stdout.
     let line = format!("$ {}", shell_join(cmd));
     if capture {
@@ -542,70 +555,89 @@ pub fn run(cmd: &[String], check: bool, capture: bool) -> Result<Output, RunErro
     }
     let mut command = Command::new(&cmd[0]);
     command.args(&cmd[1..]);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    if stdin_text.is_some() {
+        command.stdin(Stdio::piped());
+    }
     if capture {
-        // Like Python's stdout=PIPE: only stdout is captured; stdin/stderr inherit.
+        // Like Python's stdout=PIPE: only stdout is captured; stderr inherits.
         command.stdout(Stdio::piped());
     }
-    // capture=false inherits every stream, so the child's progress reaches the terminal.
-    let (code, stdout, stderr): (i32, Option<Vec<u8>>, Option<Vec<u8>>) = if capture {
-        // Like Python's stdout=PIPE: only stdout is captured. stdin and stderr
-        // inherit (Command::output() would pipe stderr and null stdin instead).
-        use std::io::Read;
-        let spawn = command.spawn();
-        match spawn {
-            Ok(mut child) => {
-                let mut buf = Vec::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_end(&mut buf);
-                }
-                let status = child.wait();
-                match status {
-                    Ok(s) => (s.code().unwrap_or(1), Some(buf), None),
-                    Err(_) => {
-                        return Err(RunError::Failed {
-                            code: 1,
-                            cmd: cmd.to_vec(),
-                        })
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(RunError::NotFound(cmd[0].clone()));
-            }
-            // e.g. no execute permission: Python raises and exits 1; do the same, one line.
-            Err(_) => {
-                return Err(RunError::Failed {
-                    code: 1,
-                    cmd: cmd.to_vec(),
-                })
-            }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(RunError::NotFound(cmd[0].clone()));
         }
-    } else {
-        match command.status() {
-            Ok(s) => (s.code().unwrap_or(1), None, None),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(RunError::NotFound(cmd[0].clone()));
-            }
-            Err(_) => {
-                return Err(RunError::Failed {
-                    code: 1,
-                    cmd: cmd.to_vec(),
-                })
-            }
+        // e.g. no execute permission: Python raises and exits 1; do the same, one line.
+        Err(_) => {
+            return Err(RunError::Failed {
+                code: 1,
+                cmd: cmd.to_vec(),
+            });
         }
     };
+    // Write stdin on another thread so a full stdout pipe cannot deadlock the child.
+    let writer = match stdin_text {
+        Some(text) => {
+            let sin = child.stdin.take();
+            let text = text.to_owned();
+            match std::thread::Builder::new().spawn(move || {
+                if let Some(mut sin) = sin {
+                    let _ = sin.write_all(text.as_bytes());
+                }
+            }) {
+                Ok(handle) => Some(handle),
+                Err(_) => {
+                    // No thread for the writer: terminate and reap the child,
+                    // then report through the normal command-error path.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(RunError::Failed {
+                        code: 1,
+                        cmd: cmd.to_vec(),
+                    });
+                }
+            }
+        }
+        None => None,
+    };
+    let stdout = if capture {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = out.read_to_end(&mut buf);
+        }
+        Some(buf)
+    } else {
+        None
+    };
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(_) => {
+            if let Some(writer) = writer {
+                let _ = writer.join();
+            }
+            return Err(RunError::Failed {
+                code: 1,
+                cmd: cmd.to_vec(),
+            });
+        }
+    };
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
     let out = Output {
-        code,
+        code: status.code().unwrap_or(1),
         stdout: stdout
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default(),
-        stderr: stderr
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default(),
+        stderr: String::new(),
     };
-    if check && code != 0 {
+    if check && out.code != 0 {
         return Err(RunError::Failed {
-            code,
+            code: out.code,
             cmd: cmd.to_vec(),
         });
     }

@@ -366,12 +366,19 @@ def _resolve_edition(editions: list, spec: str) -> Edition:
     )
 
 
+def _xml_char_ok(c: str) -> bool:
+    """XML 1.0 can only represent these characters; anything else makes the answer file invalid."""
+    o = ord(c)
+    return c in "\t\n\r" or 0x20 <= o <= 0xD7FF or 0xE000 <= o <= 0xFFFD or o >= 0x10000
+
+
 def _validate_username(name: str):
     """Windows rejects these in account names, and Setup fails late if they slip through."""
     # Windows rejects a name that starts or ends with a space, and Setup fails
     # only after the ISO is built. "a b" is allowed; " alice" and "alice " are not.
     if (len(name) > 20 or not name.strip() or name != name.strip() or name.endswith(".")
-            or set(name) & set('/\\[]:;|=,+*?<>"@')):
+            or set(name) & set('/\\[]:;|=,+*?<>"@')
+            or any(not _xml_char_ok(c) for c in name)):
         raise SystemExit(f"Invalid Windows username: {name!r}. Use up to 20 characters without "
                          'leading or trailing spaces, or / \\ [ ] : ; | = , + * ? < > " @')
     reserved = {"administrator", "guest", "defaultaccount", "system", "wdagutilityaccount",
@@ -384,7 +391,11 @@ def _get_apps_to_remove(opts: BuildOptions) -> list:
     if opts.remove_apps is not None:
         return list(opts.remove_apps)
     keep = {a.lower() for a in (opts.keep_apps or [])}
-    return [name for name, default in BLOAT_APPS if default and name.lower() not in keep]
+    # The setup script matches '*name*' as a substring of the package name, so a
+    # kept package whose name contains a default entry would still be removed
+    # by it (keeping Microsoft.MicrosoftTeams must also drop MicrosoftTeams).
+    return [name for name, default in BLOAT_APPS
+            if default and not any(name.lower() in k for k in keep)]
 
 
 def _check_disk_space(work_dir: str, iso_path: str):
@@ -948,6 +959,13 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
     for directory in opts.driver_dirs or []:
         if not os.path.isdir(directory):
             raise SystemExit(f"Driver directory not found: {directory}")
+        # _wim_quote cannot represent a literal quote in a WIM update path;
+        # reject it here instead of sending wimlib a different directory.
+        # Check the absolute path as well: a relative path gains a quote from
+        # the current directory when that contains one.
+        if '"' in os.path.abspath(directory):
+            raise SystemExit(f"Driver directory path cannot be used in a WIM update "
+                             f"(quotes are not supported): {directory}")
     if opts.compression not in ("solid", "lzx", "none"):
         raise SystemExit(f"Unknown compression: {opts.compression}")
 
@@ -957,6 +975,11 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
     extract_dir = os.path.join(work_dir, "extract")
 
     try:
+        # The setup-script path lives under the work dir, so a quote in
+        # --work-dir or the output parent would be stripped by _wim_quote.
+        if '"' in work_dir:
+            raise SystemExit(f"Work directory path cannot be used in a WIM update "
+                             f"(quotes are not supported): {work_dir}")
         _check_disk_space(work_dir, iso_path)
         _do_build(iso_path, output_path, opts, work_dir, extract_dir)
     except BaseException:

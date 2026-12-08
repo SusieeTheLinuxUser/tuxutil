@@ -184,7 +184,7 @@ fn info_json_accepts_squashfs_magic_at_the_reported_offset() {
 args="$*"
 case "$args" in
   *report_lba*)
-    printf '%s\n' 'File data lba: 0 , 0 ,'
+    printf '%s\n' 'File data lba: 0 , 1 ,'
     exit 0
     ;;
   *-find*)
@@ -200,8 +200,10 @@ exit 0
 "#,
     );
     let iso = fx.dir.join("in.iso");
-    let mut bytes = b"hsqs".to_vec();
-    bytes.resize(68, 0);
+    let mut bytes = vec![0u8; 2048];
+    bytes.extend(b"hsqs");
+    bytes.resize(2048 + 64, 0);
+    assert_ne!(&bytes[..4], b"hsqs");
     std::fs::write(&iso, bytes).unwrap();
     let out = fx.run_with(
         &["linuxiso", "info", iso.to_str().unwrap(), "--json"],

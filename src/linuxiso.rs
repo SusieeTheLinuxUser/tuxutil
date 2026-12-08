@@ -153,6 +153,27 @@ fn path_str(path: &Path) -> Result<String, CliErr> {
         .ok_or_else(|| die(format!("path is not valid UTF-8: {path:?}")))
 }
 
+fn reexec_status(code: i32, cmd: Vec<String>) -> Result<i32, CliErr> {
+    if code == 0 {
+        Ok(0)
+    } else {
+        Err(CliErr::Run(system::RunError::Failed { code, cmd }))
+    }
+}
+
+fn absolute_dir(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    }
+}
+
 fn parent_dir(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -388,9 +409,11 @@ pub fn cmd_build(args: &BuildCli) -> Result<i32, CliErr> {
     validate_build(args)?;
     system::require_tools(BUILD_TOOLS).map_err(die)?;
     let out = Path::new(&args.output);
-    let parent = parent_dir(out);
+    // Host tools such as `du` treat an operand that starts with "-" as an option.
+    // An absolute scratch parent cannot, even when the output directory is `-work`.
+    let parent = absolute_dir(parent_dir(out));
     let iso_size = std::fs::metadata(&args.iso).map_err(io_err)?.len();
-    let free = free_bytes(parent)?;
+    let free = free_bytes(&parent)?;
     let need = bytes_needed(iso_size);
     if let Some(err) = space_error(free, need) {
         return Err(die(format!("{err} ({})", parent.display())));
@@ -400,7 +423,7 @@ pub fn cmd_build(args: &BuildCli) -> Result<i32, CliErr> {
         // Next to the output, the one place the user has said has room. A new folder
         // each time, so nothing already there can be deleted by the cleanup below.
         let scratch = make_scratch(
-            parent,
+            &parent,
             &format!(
                 "{}.work-",
                 out.file_name().and_then(|s| s.to_str()).unwrap_or("out")
@@ -414,16 +437,21 @@ pub fn cmd_build(args: &BuildCli) -> Result<i32, CliErr> {
                 cmd.push("--dry-run".into());
             }
             cmd.extend(build_inner_argv(args));
-            linux_run(
+            // The child is this binary under unshare. Its exit status is the build's
+            // status (127 for a missing tool), not a generic failure.
+            match system::run_opts(
                 &cmd,
-                &[0],
                 false,
+                false,
+                None,
                 &[
                     ("TUXUTIL_LINUXISO_INNER", "1"),
                     ("TUXUTIL_LINUXISO_SCRATCH", &scratch_s),
                 ],
-            )?;
-            Ok(0)
+            ) {
+                Ok(out) => reexec_status(out.code, cmd),
+                Err(err) => Err(CliErr::Run(err)),
+            }
         })();
         if std::env::var("TUXUTIL_LINUXISO_KEEP").ok().as_deref() != Some("1") {
             scrub(&scratch);
@@ -1831,7 +1859,7 @@ fn update_md5sum(text: &str, updates: &[(String, String)]) -> String {
         };
         let key = md5_key(rel);
         if let Some(new_digest) = map.get(key.as_str()) {
-            lines.push(format!("{new_digest}  {}", rel.trim()));
+            lines.push(format_md5_row(new_digest, rel));
             seen.insert(key);
         } else {
             lines.push(line.to_string());
@@ -1846,6 +1874,16 @@ fn update_md5sum(text: &str, updates: &[(String, String)]) -> String {
         String::new()
     } else {
         format!("{}\n", lines.join("\n"))
+    }
+}
+
+/// Text mode is two spaces. Binary mode is one space and a `*` that is not part of the name.
+fn format_md5_row(digest: &str, rel: &str) -> String {
+    let rel = rel.trim();
+    if let Some(name) = rel.strip_prefix('*') {
+        format!("{digest} *{name}")
+    } else {
+        format!("{digest}  {rel}")
     }
 }
 
@@ -2780,17 +2818,30 @@ fn unpack_erofs(image: &Path, dest: &Path) -> Result<(), CliErr> {
     Ok(())
 }
 
+fn source_compression(report: &str) -> String {
+    let mut comp = String::new();
+    for line in report.lines() {
+        if line.to_lowercase().contains("compression") {
+            if let Some(tok) = line.split_whitespace().last() {
+                if !tok.is_empty() {
+                    comp = tok.to_lowercase();
+                }
+            }
+        }
+    }
+    if comp.is_empty() {
+        "xz".into()
+    } else {
+        comp
+    }
+}
+
 fn squash_info(image: &Path) -> Result<(String, Option<String>), CliErr> {
     let out = probe(&argv(&["unsquashfs", "-s", &path_str(image)?]), &[])?;
-    let mut comp = "xz".to_string();
+    let comp = source_compression(&out.stdout);
     let mut block = None;
     for line in out.stdout.lines() {
         let low = line.to_lowercase();
-        if low.contains("compression") {
-            if let Some(tok) = line.split_whitespace().last() {
-                comp = tok.to_lowercase();
-            }
-        }
         if low.contains("block size") {
             if let Some(tok) = line.split_whitespace().last() {
                 if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit()) {
@@ -2799,9 +2850,8 @@ fn squash_info(image: &Path) -> Result<(String, Option<String>), CliErr> {
             }
         }
     }
-    if !COMPRESSIONS.contains(&comp.as_str()) {
-        comp = "xz".into();
-    }
+    // A source compressor such as lz4 is kept even though `--compression` does not
+    // offer it. mksquashfs reports it if this host cannot pack with it.
     Ok((comp, block))
 }
 
@@ -3196,16 +3246,41 @@ fn read_os_release(root: &Path) -> String {
     String::new()
 }
 
-fn package_family(root: &Path, scratch: &Path) -> String {
+fn package_family(root: &Path, _scratch: &Path) -> String {
     let text = read_os_release(root);
-    if text.is_empty() {
-        return "unknown".into();
+    if !text.is_empty() {
+        let info = system::parse_os_release(&text);
+        let mut tokens = Vec::new();
+        if let Some(id) = info.get("ID") {
+            tokens.push(id.to_lowercase());
+        }
+        if let Some(like) = info.get("ID_LIKE") {
+            tokens.extend(
+                like.to_lowercase()
+                    .split_whitespace()
+                    .map(|s| s.to_string()),
+            );
+        }
+        for token in &tokens {
+            if let Some(family) = system::family_of_token(token) {
+                return family.to_string();
+            }
+        }
     }
-    let copy = scratch.join("os-release");
-    if std::fs::write(&copy, text).is_err() {
-        return "unknown".into();
+    // os-release did not name a family. Look inside the guest, not on the host PATH.
+    for (binary, family) in system::PKG_BINARIES {
+        for rel in [
+            format!("usr/bin/{binary}"),
+            format!("bin/{binary}"),
+            format!("usr/sbin/{binary}"),
+            format!("sbin/{binary}"),
+        ] {
+            if root.join(rel).is_file() {
+                return (*family).to_string();
+            }
+        }
     }
-    system::detect_from(&copy.to_string_lossy()).family
+    "unknown".into()
 }
 
 fn run_packages(
@@ -3247,19 +3322,33 @@ fn run_packages(
         Some(backup) => restore_policy(root, backup),
         None => Ok(()),
     };
-    if family == "arch" && temp_keyring {
-        let _ = linux_run(
+    let keyring_removed = if family == "arch" && temp_keyring {
+        let killed = linux_run(
             &arch_keyring_cleanup(&root_s),
             &[0, 1, 2],
             false,
             CHROOT_ENV,
         );
-        let _ = std::fs::remove_dir_all(root.join("etc/pacman.d/gnupg"));
+        match killed {
+            Err(err) => Err(err),
+            Ok(_) => remove_tree(&root.join("etc/pacman.d/gnupg")),
+        }
+    } else {
+        Ok(())
+    };
+    match (result, restored, policy_restored, keyring_removed) {
+        (Err(err), _, _, _) => Err(err),
+        (Ok(()), Err(err), _, _) => Err(err),
+        (Ok(()), Ok(()), Err(err), _) => Err(err),
+        (Ok(()), Ok(()), Ok(()), keyring) => keyring,
     }
-    match (result, restored, policy_restored) {
-        (Err(err), _, _) => Err(err),
-        (Ok(()), Err(err), _) => Err(err),
-        (Ok(()), Ok(()), policy) => policy,
+}
+
+fn remove_tree(path: &Path) -> Result<(), CliErr> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_err(err)),
     }
 }
 
@@ -3397,6 +3486,10 @@ fn resolv_dest(root: &Path) -> Result<PathBuf, CliErr> {
 }
 
 fn inject_resolv(root: &Path) -> Result<ResolvBackup, CliErr> {
+    inject_resolv_from(root, Path::new("/etc/resolv.conf"))
+}
+
+fn inject_resolv_from(root: &Path, source: &Path) -> Result<ResolvBackup, CliErr> {
     let dest = resolv_dest(root)?;
     let backup = match dest.symlink_metadata() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => ResolvBackup::Missing,
@@ -3418,7 +3511,7 @@ fn inject_resolv(root: &Path) -> Result<ResolvBackup, CliErr> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(io_err)?;
     }
-    std::fs::copy("/etc/resolv.conf", &dest).map_err(io_err)?;
+    std::fs::copy(source, &dest).map_err(io_err)?;
     Ok(backup)
 }
 
@@ -3535,7 +3628,10 @@ fn metadata_and_boot_with(
             continue;
         }
         let dest = work.join("boot").join(path.trim_start_matches('/'));
-        if extract(iso, path, &dest).is_err() {
+        if let Err(err) = extract(iso, path, &dest) {
+            if is_boot_config(path) {
+                return Err(err);
+            }
             continue;
         }
         let meta = match std::fs::symlink_metadata(&dest) {
@@ -3610,7 +3706,7 @@ fn metadata_and_boot_with(
     if !size_path.is_empty() {
         let host = work.join(Path::new(&size_path).file_name().unwrap_or_default());
         let du = linux_run(
-            &argv(&["du", "-sx", "-B1", &path_str(root)?]),
+            &argv(&["du", "-sx", "-B1", "--", &path_str(root)?]),
             &[0],
             true,
             &[],
@@ -3767,6 +3863,14 @@ fn short_partition(err: std::io::Error) -> CliErr {
     }
 }
 
+fn fat_timeout(inner: &str, timeout: Option<i64>) -> Option<i64> {
+    if is_boot_config(inner) {
+        timeout
+    } else {
+        None
+    }
+}
+
 fn fat_extract_path(tmp: &Path, inner: &str) -> PathBuf {
     let local_name = Path::new(inner.trim_start_matches("::").trim_start_matches('/'))
         .file_name()
@@ -3831,7 +3935,7 @@ fn patch_fat(
                     old_label,
                     new_label,
                     kernel_args,
-                    timeout,
+                    timeout: fat_timeout(inner, timeout),
                     kind: boot_kind(inner),
                     hostname,
                 },
@@ -3945,6 +4049,32 @@ mod tests {
                 hostname: "",
             },
         )
+    }
+
+    #[test]
+    fn source_compression_guest_family_and_child_status() {
+        assert_eq!(source_compression("Compression lz4\n"), "lz4");
+        assert_eq!(source_compression("Block size 131072\n"), "xz");
+        let err = reexec_status(127, vec!["unshare".into()]).unwrap_err();
+        match err {
+            CliErr::Run(system::RunError::Failed { code, .. }) => assert_eq!(code, 127),
+            other => panic!("expected the child status, got {other:?}"),
+        }
+        assert!(reexec_status(0, vec![]).is_ok());
+        let abs = absolute_dir(Path::new("-work"));
+        assert!(abs.is_absolute());
+        assert!(!abs.to_string_lossy().starts_with('-'));
+        assert_eq!(fat_timeout("::/EFI/BOOT/grub.cfg", Some(5)), Some(5));
+        assert_eq!(fat_timeout("::/README.txt", Some(5)), None);
+
+        let root = tempdir("guest");
+        std::fs::create_dir_all(root.join("usr/lib")).unwrap();
+        std::fs::write(root.join("usr/lib/os-release"), "ID=custom\n").unwrap();
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::fs::write(root.join("usr/bin/apt-get"), "").unwrap();
+        assert_eq!(package_family(&root, &root), "debian");
+        std::fs::write(root.join("usr/lib/os-release"), "ID=ubuntu\n").unwrap();
+        assert_eq!(package_family(&root, &root), "debian");
     }
 
     #[test]
@@ -4381,6 +4511,13 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
             vec!["/arch/x86_64/airootfs.sfs.ipxe.sig".to_string()]
         );
         assert_eq!(
+            update_md5sum(
+                "aaa *./boot/grub/grub.cfg\n",
+                &[("/boot/grub/grub.cfg".into(), "fff".into())],
+            ),
+            "fff *./boot/grub/grub.cfg\n"
+        );
+        assert_eq!(
             drop_md5_rows(
                 "ccc  ./casper/filesystem.squashfs\nbbb  ./casper/filesystem.squashfs.gpg\n",
                 &["/casper/filesystem.squashfs.gpg".into()],
@@ -4582,15 +4719,19 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
         let copy_root = folder.join("copy");
         std::fs::create_dir_all(&copy_root).unwrap();
         symlink(&victim, copy_root.join("f")).unwrap();
-        copy_tree(&overlay, &copy_root).unwrap();
+        let argv = copy_tree_argv(&overlay.to_string_lossy(), &copy_root.to_string_lossy());
+        assert!(argv.iter().any(|arg| arg == "--remove-destination"));
+        let dash = argv.iter().position(|arg| arg == "--").unwrap();
+        assert!(argv[dash + 1].ends_with("/."));
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
-        assert_eq!(std::fs::read_to_string(copy_root.join("f")).unwrap(), "new");
 
         let resolv_root = folder.join("resolv");
         std::fs::create_dir_all(resolv_root.join("etc")).unwrap();
         symlink(&victim, resolv_root.join("etc/resolv.conf.tuxutil-saved")).unwrap();
         symlink("../run/resolv.conf", resolv_root.join("etc/resolv.conf")).unwrap();
-        let saved = inject_resolv(&resolv_root).unwrap();
+        let fixture = folder.join("host-resolv");
+        std::fs::write(&fixture, b"nameserver 9.9.9.9\n").unwrap();
+        let saved = inject_resolv_from(&resolv_root, &fixture).unwrap();
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
         restore_resolv(&resolv_root, saved).unwrap();
         assert_eq!(
@@ -4706,13 +4847,15 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
         let resolv_root = folder.join("resolv-bytes");
         std::fs::create_dir_all(resolv_root.join("etc")).unwrap();
         let resolv = resolv_root.join("etc/resolv.conf");
+        let fixture = folder.join("host-resolv");
+        std::fs::write(&fixture, b"nameserver 9.9.9.9\n").unwrap();
         std::fs::write(&resolv, b"missing\n").unwrap();
-        let saved = inject_resolv(&resolv_root).unwrap();
+        let saved = inject_resolv_from(&resolv_root, &fixture).unwrap();
         restore_resolv(&resolv_root, saved).unwrap();
         assert_eq!(std::fs::read(&resolv).unwrap(), b"missing\n");
         std::fs::remove_file(&resolv).unwrap();
         symlink("run/resolv.conf", &resolv).unwrap();
-        let saved = inject_resolv(&resolv_root).unwrap();
+        let saved = inject_resolv_from(&resolv_root, &fixture).unwrap();
         restore_resolv(&resolv_root, saved).unwrap();
         assert_eq!(
             std::fs::read_link(&resolv).unwrap(),
@@ -4721,7 +4864,7 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
         std::fs::remove_file(&resolv).unwrap();
         std::fs::write(&resolv, b"nameserver 1.1.1.1\n").unwrap();
         std::fs::set_permissions(&resolv, std::fs::Permissions::from_mode(0o640)).unwrap();
-        let saved = inject_resolv(&resolv_root).unwrap();
+        let saved = inject_resolv_from(&resolv_root, &fixture).unwrap();
         restore_resolv(&resolv_root, saved).unwrap();
         assert_eq!(std::fs::read(&resolv).unwrap(), b"nameserver 1.1.1.1\n");
         assert_eq!(

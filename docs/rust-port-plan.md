@@ -1,9 +1,11 @@
 # Rust port plan for TuxUtil
 
-Status: phases 0-1 (crate skeleton, CI Rust job, `system.rs`, CLI, doctor/update,
-read-only listings, dry-run plans) land as stacked PRs from `feat/rust-port-*`
-branches; later phases are not implemented yet. The Python app stays the shipping
-app until the phases below are done and cut over.
+Status: phases 0-2 (crate skeleton, CI Rust job, `system.rs`, CLI, doctor/update,
+read-only listings, dry-run plans, `winiso`) are merged into `dev`. Phase 3
+(`linuxiso`) is in review on `feat/rust-linuxiso` (#83); phase 4 (`flash
+list/write`, the writer included) is in review on `feat/rust-flash`; phases 5-7
+are not implemented yet. The Python app stays the shipping app until the phases
+below are done and cut over.
 
 Why: TuxUtil is the only Python app left, and the rule for this user's apps is
 "no Python; Rust first". A Rust port also removes the PySide6/system-Qt dependency

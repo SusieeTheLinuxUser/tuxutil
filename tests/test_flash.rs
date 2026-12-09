@@ -137,6 +137,43 @@ fn dry_run_flash_list_still_reads_disks() {
 }
 
 #[test]
+fn flash_list_marks_swap_on_the_stick_unsafe() {
+    // Parity with test_flash.py's test_swap_on_usb_refused: /proc/swaps is
+    // pointed at a fixture via TUXUTIL_PROC_SWAPS.
+    let fx = Fixture::new("swap");
+    std::fs::write(
+        fx.dir.join("swaps"),
+        "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n/dev/sdb1\t\t\t\tpartition\t1024\t0\t-2\n",
+    )
+    .unwrap();
+    // sdb needs a child so /dev/sdb1 resolves to it in the inverse tree
+    let lsblk = std::fs::read_to_string(fx.dir.join("lsblk")).unwrap();
+    let patched = lsblk.replace(
+        r#"{"name":"sdb","path":"/dev/sdb","type":"disk","size":"32017047552","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],"children":[]}"#,
+        r#"{"name":"sdb","path":"/dev/sdb","type":"disk","size":"32017047552","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],"children":[{"name":"sdb1","path":"/dev/sdb1","type":"part","size":"32017000000","fstype":"swap","mountpoints":[null]}]}"#,
+    );
+    assert_ne!(patched, lsblk, "the lsblk stub should have been patched");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(fx.dir.join("lsblk"), patched).unwrap();
+    std::fs::set_permissions(fx.dir.join("lsblk"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = fx.run(&["flash", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let sdb = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["path"] == "/dev/sdb")
+        .unwrap();
+    assert_eq!(sdb["safe"], false);
+    assert!(
+        sdb["reason"].as_str().unwrap().contains("swap"),
+        "{}",
+        sdb["reason"]
+    );
+}
+
+#[test]
 fn flash_list_text_output() {
     let fx = Fixture::new("text");
     let out = fx.run(&["flash", "list"]);

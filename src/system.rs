@@ -532,6 +532,30 @@ pub fn run(cmd: &[String], check: bool, capture: bool) -> Result<Output, RunErro
     run_opts(cmd, check, capture, None, &[])
 }
 
+/// How a spawned command's stdin is wired up.
+pub enum Stdin {
+    /// Inherit the parent's (Python's default).
+    Inherit,
+    /// /dev/null, so a child tool can never block on an interactive question.
+    Null,
+    /// Piped text (Python's `input=`).
+    Text(String),
+}
+
+/// Like [`run`], plus stdin wiring and extra environment variables layered on the
+/// inherited environment. `winiso` feeds `wimlib-imagex update` this way and sets
+/// `WIMLIB_IMAGEX_IGNORE_CASE`; flash copies ISO trees with `mcopy` on a null stdin
+/// and `MTOOLS_SKIP_CHECK=1`.
+pub fn run_with(
+    cmd: &[String],
+    check: bool,
+    capture: bool,
+    stdin: Stdin,
+    extra_env: &[(&str, &str)],
+) -> Result<Output, RunError> {
+    run_inner(cmd, check, capture, stdin, extra_env)
+}
+
 /// Like [`run`], plus optional stdin text (Python's `input=`) and extra environment
 /// variables layered on the inherited environment. `winiso` feeds `wimlib-imagex update`
 /// this way and sets `WIMLIB_IMAGEX_IGNORE_CASE`.
@@ -542,6 +566,40 @@ pub fn run_opts(
     stdin_text: Option<&str>,
     extra_env: &[(&str, &str)],
 ) -> Result<Output, RunError> {
+    let stdin = match stdin_text {
+        Some(text) => Stdin::Text(text.to_string()),
+        None => Stdin::Inherit,
+    };
+    run_inner(cmd, check, capture, stdin, extra_env)
+}
+
+/// Children must not inherit this process's blocked signal mask: flash's cancel
+/// path blocks SIGTERM so it can sigwait for it, and a child that inherited the
+/// block would ignore the killpg that is supposed to stop it.
+pub(crate) fn reset_sigmask(command: &mut Command) {
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+}
+
+fn run_inner(
+    cmd: &[String],
+    check: bool,
+    capture: bool,
+    stdin: Stdin,
+    extra_env: &[(&str, &str)],
+) -> Result<Output, RunError> {
+    let stdin_text: Option<&str> = match &stdin {
+        Stdin::Text(text) => Some(text.as_str()),
+        _ => None,
+    };
     // Captured commands feed --json listings, so their echo must stay off stdout.
     let line = format!("$ {}", shell_join(cmd));
     if capture {
@@ -558,9 +616,16 @@ pub fn run_opts(
     for (key, value) in extra_env {
         command.env(key, value);
     }
-    if stdin_text.is_some() {
-        command.stdin(Stdio::piped());
+    match &stdin {
+        Stdin::Null => {
+            command.stdin(Stdio::null());
+        }
+        Stdin::Text(_) => {
+            command.stdin(Stdio::piped());
+        }
+        Stdin::Inherit => {}
     }
+    reset_sigmask(&mut command);
     if capture {
         // Like Python's stdout=PIPE: only stdout is captured; stderr inherits.
         command.stdout(Stdio::piped());
@@ -651,6 +716,7 @@ pub fn query(cmd: &[String], timeout: Duration) -> Output {
         .args(&cmd[1..])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    reset_sigmask(&mut command);
     let child = match command.spawn() {
         Ok(c) => c,
         Err(_) => return Output::not_found(),

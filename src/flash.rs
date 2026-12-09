@@ -1,11 +1,17 @@
 //! Write an ISO to a USB stick, safely. Port of `tuxutil/flash.py`.
-//! Phase 1 milestone: the read-only disk listing (`flash list`). The writer
-//! (`flash write` / `_write`) is phase 4; the safety analysis below is shared.
+//! `flash list` is the read-only disk listing; `flash write` / the hidden
+//! `flash _write` root re-exec run every safety check, then again immediately
+//! before writing, so they cannot be skipped by calling the writer directly.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::cli::CliErr;
 use crate::system;
@@ -23,10 +29,10 @@ pub fn canon(path: &str) -> String {
     if path.is_empty() {
         return path.to_string();
     }
-    match std::fs::canonicalize(path) {
-        Ok(p) => p.to_string_lossy().into_owned(),
-        Err(_) => {
-            // Like os.path.realpath falling back to normpath on error.
+    match realpath(path) {
+        Some(p) => p,
+        None => {
+            // Like os.path.realpath raising OSError (e.g. ELOOP) falling back to normpath.
             let p = Path::new(path);
             let abs = if p.is_absolute() {
                 p.to_path_buf()
@@ -35,6 +41,57 @@ pub fn canon(path: &str) -> String {
             };
             normalize(&abs)
         }
+    }
+}
+
+/// os.path.realpath: resolve symlinks component by component (parents first),
+/// succeeding even when the final target does not exist — std::fs::canonicalize
+/// would fail on it, and a dangling symlink into /dev must still resolve for
+/// is_under_dev. None on a symlink loop (ELOOP).
+fn realpath(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(p)
+    };
+    resolve(&abs, 0)
+}
+
+fn resolve(path: &Path, links: usize) -> Option<String> {
+    // A trailing .. has no file_name: resolve its parent (expanding symlinks)
+    // first, then pop — /tmp/base/link/../x with link -> /tmp/other/sub is
+    // /tmp/other/x, not /tmp/base/x.
+    if matches!(
+        path.components().next_back(),
+        Some(std::path::Component::ParentDir)
+    ) {
+        let parent = path.parent()?;
+        let mut resolved = PathBuf::from(resolve(parent, links)?);
+        resolved.pop();
+        return Some(normalize(&resolved));
+    }
+    // Resolve the parent chain first, so an intermediate symlink (say
+    // /tmp/link -> /dev) is expanded before the final component is inspected.
+    let base = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Path::new(&resolve(parent, links)?).join(name),
+        _ => path.to_path_buf(), // the root
+    };
+    match std::fs::symlink_metadata(&base) {
+        Ok(md) if md.file_type().is_symlink() => {
+            if links > 40 {
+                return None; // ELOOP
+            }
+            let target = std::fs::read_link(&base).ok()?;
+            let joined = if target.is_absolute() {
+                target
+            } else {
+                base.parent().unwrap_or(Path::new("/")).join(&target)
+            };
+            resolve(&joined, links + 1)
+        }
+        // Exists, or missing final component: keep it literally (non-strict realpath).
+        _ => Some(normalize(&base)),
     }
 }
 
@@ -782,20 +839,9 @@ pub fn is_under_work(path: &str) -> bool {
     canon(path).split('/').any(|part| part == ".work")
 }
 
-/// Like Path::resolve() without requiring the file to exist.
+/// Like Path::resolve() (strict=False): realpath, tolerating a missing target.
 fn resolve_like(path: &str) -> String {
-    match std::fs::canonicalize(path) {
-        Ok(p) => p.to_string_lossy().into_owned(),
-        Err(_) => {
-            let p = Path::new(path);
-            let abs = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                std::env::current_dir().unwrap_or_default().join(p)
-            };
-            normalize(&abs)
-        }
-    }
+    canon(path)
 }
 
 pub fn disks_holding_path(
@@ -873,11 +919,15 @@ fn block_size(path: &str, snapshot: &Snapshot) -> Result<u64, CliErr> {
         .unwrap_or(0) as u64)
 }
 
+#[derive(Debug)]
 pub struct Plan {
     pub iso: String,
     pub device: String,
     pub size: u64,
     pub block: bool,
+    /// st_rdev of the target at check time; the writer refuses if the open
+    /// device does not match it (a stick swapped onto the same path).
+    pub rdev: u64,
 }
 
 /// What prepare() needs from stat(): split out so unit tests can fake a
@@ -886,21 +936,24 @@ pub struct DeviceMeta {
     pub block: bool,
     pub file: bool,
     pub len: u64,
+    /// st_rdev for block devices: binds an open fd to the device the checks approved.
+    pub rdev: u64,
 }
 
 fn real_meta(path: &str) -> std::io::Result<DeviceMeta> {
     let md = std::fs::metadata(path)?;
     #[cfg(unix)]
-    let block = {
-        use std::os::unix::fs::FileTypeExt;
-        md.file_type().is_block_device()
+    let (block, rdev) = {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        (md.file_type().is_block_device(), md.rdev())
     };
     #[cfg(not(unix))]
-    let block = false;
+    let (block, rdev) = (false, 0);
     Ok(DeviceMeta {
         block,
         file: md.is_file(),
         len: md.len(),
+        rdev,
     })
 }
 
@@ -914,19 +967,29 @@ pub fn prepare(
     snapshot: Option<Snapshot>,
     expect_id: Option<&str>,
 ) -> Result<Plan, CliErr> {
-    prepare_with(iso, device, confirm, snapshot, expect_id, real_meta)
+    prepare_with(
+        iso,
+        device,
+        confirm,
+        snapshot,
+        expect_id,
+        test_mode(),
+        &real_meta,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_with(
     iso: &str,
     device: &str,
     confirm: &str,
     snapshot: Option<Snapshot>,
     expect_id: Option<&str>,
-    meta: impl Fn(&str) -> std::io::Result<DeviceMeta>,
+    test_mode: bool,
+    meta: &dyn Fn(&str) -> std::io::Result<DeviceMeta>,
 ) -> Result<Plan, CliErr> {
     require_confirm(device, confirm)?;
-    if test_mode() && (is_under_dev(device) || is_under_dev(&canon(device))) {
+    if test_mode && (is_under_dev(device) || is_under_dev(&canon(device))) {
         // The test-file switch never opens /dev, even if a check below would
         // have allowed that disk. Real sticks do not use this switch.
         return Err(refuse("test mode cannot target /dev".to_string()));
@@ -960,7 +1023,7 @@ fn prepare_with(
             }
         }
         block_size(&real, &snap)?
-    } else if test_mode() && md.file {
+    } else if test_mode && md.file {
         if is_under_dev(&real) || !is_under_work(&real) {
             return Err(refuse(
                 "test mode only allows a regular file under .work".to_string(),
@@ -989,6 +1052,7 @@ fn prepare_with(
         device: real,
         size,
         block: md.block,
+        rdev: md.rdev,
     })
 }
 
@@ -1058,7 +1122,1382 @@ pub fn cmd_write(args: &WriteArgs) -> Result<i32, CliErr> {
     Ok(0)
 }
 
+// ---------------------------------------------------------------------------
+// The writer: unmount, raw write / FAT copy, verify. Every check above runs
+// again immediately before any write (prepare_for_write).
+// ---------------------------------------------------------------------------
+
+pub const WORK_ENV: &str = "TUXUTIL_FLASH_WORK";
+// FAT32 cannot store a file of 4 GiB or larger (the on-disk limit is 2**32-1).
+pub const FAT32_MAX_FILE: u64 = (1u64 << 32) - 1;
+const INSTALL_NAMES: &[&str] = &["install.wim", "install.esd", "install.swm"];
+// Seconds a cancel waits for child tools to exit.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
+fn write_failed(err: std::io::Error) -> CliErr {
+    CliErr::Msg(format!("write failed: {err}"))
+}
+
+/// Ask the kernel to re-read the partition table. The write itself already
+/// succeeded (and verified), so a failed reread is reported as its own outcome:
+/// the kernel may keep the old table until the device is reconnected.
+fn reread_partition_table(device: &str) {
+    let out = system::run(
+        &["blockdev".into(), "--rereadpt".into(), device.to_string()],
+        false,
+        false,
+    );
+    match out {
+        Ok(o) if o.code == 0 => {}
+        Ok(o) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "flash: warning: blockdev --rereadpt {device} exited {}: the kernel may keep the old partition table; reconnect the device",
+                o.code
+            );
+        }
+        Err(_) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "flash: warning: blockdev --rereadpt {device} failed: the kernel may keep the old partition table; reconnect the device"
+            );
+        }
+    }
+}
+
+/// The mountpoint a live findmnt currently maps to its source device, if any.
+fn live_mountpoint_source(mountpoint: &str) -> Option<String> {
+    let out = system::query(
+        &[
+            "findmnt".into(),
+            "-rn".into(),
+            "-o".into(),
+            "SOURCE".into(),
+            "--mountpoint".into(),
+            mountpoint.into(),
+        ],
+        Duration::from_secs(30),
+    );
+    if out.code != 0 {
+        return None;
+    }
+    let source = out.stdout.trim().to_string();
+    if source.is_empty() {
+        None
+    } else {
+        Some(source)
+    }
+}
+
+/// Unmount exactly the approved mount INSTANCE: `umount <mountpoint>`, and
+/// only when a LIVE findmnt still maps that mountpoint to the approved device.
+/// Never `umount <device>` / `udisksctl -b <device>`: those can select a
+/// different (possibly protected) mount of the same device that appeared
+/// after the snapshot, and never a bare mountpoint that some other filesystem
+/// has since taken over.
+fn unmount_one(device: Option<&str>, mountpoint: Option<&str>) -> bool {
+    let (Some(dev), Some(mp)) = (device, mountpoint) else {
+        return false;
+    };
+    if mp.is_empty() || mp == "swap" || mp == "[SWAP]" || dev.is_empty() {
+        return false;
+    }
+    let approved = canon(
+        &device_from_source(&Value::String(dev.to_string())).unwrap_or_else(|| dev.to_string()),
+    );
+    let live = live_mountpoint_source(mp)
+        .map(|src| canon(&device_from_source(&Value::String(src.clone())).unwrap_or(src)));
+    if live.as_deref() != Some(approved.as_str()) {
+        return false;
+    }
+    let out = system::query(&["umount".into(), mp.into()], Duration::from_secs(30));
+    out.code == 0
+}
+
+/// Unmount filesystems that resolve onto this disk. Abort if any remain.
+pub fn unmount_target(device: &str) -> Result<(), CliErr> {
+    unmount_target_impl(device, &load_snapshot()?, &load_snapshot, &unmount_one)
+}
+
+fn unmount_target_impl(
+    device: &str,
+    snapshot: &Snapshot,
+    reload: &dyn Fn() -> Result<Snapshot, CliErr>,
+    unmount: &dyn Fn(Option<&str>, Option<&str>) -> bool,
+) -> Result<(), CliErr> {
+    let (devices, parents) = build_topology(&snapshot.0, &snapshot.1);
+    let wanted = canon(device);
+    // Apply the refusal policy to THIS (newer) snapshot before unmounting
+    // anything: a protected mount that appeared since the last check must
+    // refuse the write, not be unmounted. Data mounts stay unmountable.
+    let mounts = mounts_by_disk(&devices, &parents, &snapshot.2, &snapshot.3, &snapshot.4);
+    let bad = bad_labels(mounts.get(&wanted).unwrap_or(&HashSet::new()));
+    if !bad.is_empty() {
+        return Err(refuse(format!("{device} holds {}", bad.join(", "))));
+    }
+    let mut pending: Vec<(Option<String>, String)> = Vec::new();
+    for mount in flatten_findmnt(&snapshot.2) {
+        let dev = device_from_source(mount.get("source").unwrap_or(&Value::Null));
+        if ancestor_disks(&dev.clone().unwrap_or_default(), &devices, &parents).contains(&wanted) {
+            pending.push((
+                dev,
+                mount
+                    .get("target")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ));
+        }
+    }
+    for node in devices.values() {
+        let path = node.get("path").and_then(|p| p.as_str()).unwrap_or("");
+        if !ancestor_disks(path, &devices, &parents).contains(&wanted) {
+            continue;
+        }
+        for label in mount_labels(node) {
+            if label == "swap" || label == "[SWAP]" {
+                continue;
+            }
+            pending.push((
+                node.get("path").and_then(|p| p.as_str()).map(String::from),
+                label,
+            ));
+        }
+    }
+    // Key by resolved device identity: findmnt may report a /dev/disk/by-uuid
+    // alias where lsblk reports the /dev/sdXN node for the same mountpoint.
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for (dev, mountpoint) in pending {
+        let key = (
+            dev.as_deref().map(canon).unwrap_or_default(),
+            mountpoint.clone(),
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        if !unmount(dev.as_deref(), Some(&mountpoint)) {
+            return Err(refuse(format!(
+                "could not unmount {} from {device}",
+                if mountpoint.is_empty() {
+                    dev.clone().unwrap_or_default()
+                } else {
+                    mountpoint.clone()
+                }
+            )));
+        }
+    }
+    if seen.is_empty() {
+        return Ok(());
+    }
+    let again = reload()?;
+    let (devices, parents) = build_topology(&again.0, &again.1);
+    for mount in flatten_findmnt(&again.2) {
+        let dev =
+            device_from_source(mount.get("source").unwrap_or(&Value::Null)).unwrap_or_default();
+        if ancestor_disks(&dev, &devices, &parents).contains(&wanted) {
+            return Err(refuse(format!(
+                "{} is still mounted on {device}",
+                mount.get("target").and_then(|t| t.as_str()).unwrap_or("")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Check, unmount, then check again immediately before any write.
+pub fn prepare_for_write(
+    iso: &str,
+    device: &str,
+    confirm: &str,
+    expect_id: Option<&str>,
+) -> Result<Plan, CliErr> {
+    prepare_for_write_with(
+        iso,
+        device,
+        confirm,
+        None,
+        None,
+        expect_id,
+        test_mode(),
+        &real_meta,
+        &unmount_target,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_for_write_with(
+    iso: &str,
+    device: &str,
+    confirm: &str,
+    first: Option<Snapshot>,
+    second: Option<Snapshot>,
+    expect_id: Option<&str>,
+    test_mode: bool,
+    meta: &dyn Fn(&str) -> std::io::Result<DeviceMeta>,
+    unmount: &dyn Fn(&str) -> Result<(), CliErr>,
+) -> Result<Plan, CliErr> {
+    let plan = prepare_with(iso, device, confirm, first, expect_id, test_mode, meta)?;
+    if plan.block {
+        unmount(&plan.device)?;
+    }
+    prepare_with(iso, device, confirm, second, expect_id, test_mode, meta)
+}
+
+/// Last check before a byte is written. Test mode never opens /dev or a block device.
+pub fn assert_writable_target(path: &str, block: bool) -> Result<String, CliErr> {
+    assert_writable_target_with(path, block, test_mode(), &real_meta)
+}
+
+fn assert_writable_target_with(
+    path: &str,
+    block: bool,
+    test_mode: bool,
+    meta: &dyn Fn(&str) -> std::io::Result<DeviceMeta>,
+) -> Result<String, CliErr> {
+    let real = canon(path);
+    let under_dev = is_under_dev(&real);
+    // Before stat: a /dev path must be refused even when it does not exist.
+    if test_mode && (block || under_dev) {
+        return Err(refuse("test mode cannot target /dev".to_string()));
+    }
+    let info =
+        meta(&real).map_err(|e| CliErr::Msg(format!("write failed: cannot stat {path}: {e}")))?;
+    if test_mode && info.block {
+        return Err(refuse("test mode cannot target /dev".to_string()));
+    }
+    if block {
+        if !info.block || !under_dev {
+            return Err(refuse(format!("{real} is not a /dev block device")));
+        }
+        return Ok(real);
+    }
+    if !test_mode || under_dev || !info.file || !is_under_work(&real) {
+        return Err(refuse(if under_dev {
+            "test mode cannot target /dev".to_string()
+        } else {
+            format!("{real} is not a test file under .work")
+        }));
+    }
+    Ok(real)
+}
+
+/// Kernel check, then keep other writers away while writing. An O_RDWR|O_EXCL
+/// open fails with EBUSY if anything still holds an exclusive claim on the
+/// disk (md, LVM, btrfs member — things no lsblk mountpoint shows).
+///
+/// `exclusive` selects what is HELD after the probe:
+/// - raw writes (exclusive=true) keep the O_EXCL fd itself: nothing reopens
+///   the device by path during a raw write, so the kernel-level claim is the
+///   strongest hold and a mount racing the probe cannot slip in.
+/// - the FAT tool path (exclusive=false) must let the child tools reopen the
+///   device through /proc/<pid>/fd/N — mkfs.vfat opens its target
+///   O_RDWR|O_EXCL, which an exclusive claim would refuse with EBUSY — so it
+///   probes with O_EXCL, then holds a non-exclusive O_RDWR fd + flock.
+///
+/// Both opens are rdev-checked against the device the checks approved.
+#[derive(Debug)]
+pub struct HeldDevice {
+    // One flocked fd: the kernel probe and all destructive I/O go through this
+    // same open, so a device swapped onto the path after the checks cannot be
+    // claimed or written by mistake.
+    file: Option<std::fs::File>,
+}
+
+impl HeldDevice {
+    pub fn acquire(
+        path: &str,
+        block: bool,
+        expect_rdev: u64,
+        exclusive: bool,
+    ) -> Result<HeldDevice, CliErr> {
+        if !block {
+            return Ok(HeldDevice { file: None });
+        }
+        let c =
+            std::ffi::CString::new(path).map_err(|e| CliErr::Msg(format!("write failed: {e}")))?;
+        // Probe: an exclusive open only succeeds when nothing else claims the
+        // device, so a still-mounted or member disk is refused right here.
+        let probe = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_EXCL) };
+        if probe < 0 {
+            return Err(refuse(format!(
+                "{path} is in use: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(probe, &mut st) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(probe) };
+            return Err(write_failed(err));
+        }
+        if expect_rdev != 0 && st.st_rdev as u64 != expect_rdev {
+            unsafe { libc::close(probe) };
+            return Err(refuse(format!(
+                "{path} changed since the safety checks (device identity mismatch); refusing"
+            )));
+        }
+        if exclusive {
+            // Keep the exclusive fd itself as the hold (raw path).
+            if unsafe { libc::flock(probe, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::close(probe) };
+                return Err(refuse(format!("{path} is in use: {err}")));
+            }
+            return Ok(HeldDevice {
+                file: Some(unsafe { std::fs::File::from_raw_fd(probe) }),
+            });
+        }
+        unsafe { libc::close(probe) };
+        // FAT tool path: non-exclusive hold so the child tools can reopen the
+        // device through this fd, flocked so cooperative writers stay out.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
+        if fd < 0 {
+            return Err(refuse(format!(
+                "{path} cannot be opened for writing: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // Bind THIS open to the device the safety checks approved.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(write_failed(err));
+        }
+        if expect_rdev != 0 && st.st_rdev as u64 != expect_rdev {
+            unsafe { libc::close(fd) };
+            return Err(refuse(format!(
+                "{path} changed since the safety checks (device identity mismatch); refusing"
+            )));
+        }
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(refuse(format!("{path} is in use: {err}")));
+        }
+        Ok(HeldDevice {
+            file: Some(unsafe { std::fs::File::from_raw_fd(fd) }),
+        })
+    }
+
+    /// The held device, for writing and read-back through the same open.
+    pub fn file(&self) -> Option<&std::fs::File> {
+        self.file.as_ref()
+    }
+
+    /// Path of the held device for external (child) tools: /proc/<our pid>/fd/N
+    /// resolves to this same open in the child, so a tool invoked with it
+    /// cannot be redirected to a replacement device that took over the /dev
+    /// path. (/proc/self would resolve in the CHILD, so the pid is required.)
+    /// None for test files.
+    pub fn device_path(&self) -> Option<String> {
+        self.file
+            .as_ref()
+            .map(|f| format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()))
+    }
+
+    /// Re-check that the held fd is still the approved device (st_rdev).
+    pub fn check_rdev(&self, expect_rdev: u64) -> Result<(), CliErr> {
+        let Some(f) = &self.file else {
+            return Ok(());
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+            return Err(write_failed(std::io::Error::last_os_error()));
+        }
+        if expect_rdev != 0 && st.st_rdev as u64 != expect_rdev {
+            return Err(refuse(
+                "the held device changed identity since the safety checks (st_rdev mismatch); refusing"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn fd_is_block(fd: libc::c_int) -> bool {
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::fstat(fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFBLK
+    }
+}
+
+// BLKFLSBUF, _IO(0x12, 97) — not exposed by the libc crate.
+const BLKFLSBUF: libc::c_ulong = 0x1261;
+
+/// Drop the page cache for this open. On a block device also flush the kernel's
+/// buffer cache through the fd itself (ioctl), never by re-resolving a path.
+fn drop_cache(fd: libc::c_int) {
+    unsafe {
+        libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+    if fd_is_block(fd) {
+        unsafe {
+            libc::ioctl(fd, BLKFLSBUF);
+        }
+    }
+}
+
+/// Read until the buffer is full or EOF (Python's file.read(n) on a regular file).
+fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+fn hex_of(hasher: Sha256) -> String {
+    format!("{:x}", hasher.finalize())
+}
+
+/// Hash a reader in 1 MiB blocks; with `length`, a short read is refused.
+fn sha256_reader(
+    reader: &mut impl Read,
+    length: Option<u64>,
+    mut on_progress: Option<&mut dyn FnMut(u64)>,
+    what: &str,
+) -> Result<String, CliErr> {
+    let mut digest = Sha256::new();
+    let mut remaining = length;
+    let mut done: u64 = 0;
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let chunk_n = match remaining {
+            None => buf.len(),
+            Some(r) => std::cmp::min(buf.len() as u64, r) as usize,
+        };
+        if chunk_n == 0 {
+            break;
+        }
+        let n = read_up_to(reader, &mut buf[..chunk_n])
+            .map_err(|e| refuse(format!("cannot read {what}: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+        done += n as u64;
+        if let Some(r) = remaining.as_mut() {
+            *r -= n as u64;
+        }
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(done);
+        }
+    }
+    if let Some(len) = length {
+        if done != len {
+            return Err(refuse(format!(
+                "short read of {what}: got {done} of {len} bytes"
+            )));
+        }
+    }
+    Ok(hex_of(digest))
+}
+
+pub fn sha256_file(
+    path: &str,
+    length: Option<u64>,
+    on_progress: Option<&mut dyn FnMut(u64)>,
+) -> Result<String, CliErr> {
+    let mut file = std::fs::File::open(path).map_err(write_failed)?;
+    sha256_reader(&mut file, length, on_progress, path)
+}
+
+/// Read from an fd at a cursor (pread), for read-back through the held device.
+struct FdReader<'a> {
+    file: &'a std::fs::File,
+    pos: u64,
+}
+
+impl Read for FdReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let n = self.file.read_at(buf, self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+/// Raw write in 1 MiB blocks, sha256 read-back verify unless `verify` is false.
+/// Test mode and the approved device identity are passed explicitly so tests
+/// need no process env changes. `target_size` is the capacity the checks
+/// validated; the open image's size is re-validated against it before a single
+/// byte is written. `expect_rdev` is the st_rdev the checks approved (0 for a
+/// regular file): the write binds its open fd to that identity.
+pub fn write_raw_with(
+    iso: &str,
+    target: &str,
+    block: bool,
+    verify: bool,
+    test_mode: bool,
+    target_size: u64,
+    expect_rdev: u64,
+) -> Result<(), CliErr> {
+    let dst_path = assert_writable_target_with(target, block, test_mode, &real_meta)?;
+    let mut written: u64 = 0;
+    let mut source_hash = Sha256::new();
+    let step: u64 = 64 * 1024 * 1024;
+    let mut src = std::fs::File::open(iso).map_err(write_failed)?;
+    // Validate the OPEN source's size against the target capacity before
+    // writing anything: if the ISO grew since the checks, refuse now
+    // instead of writing past the validated length.
+    let total = {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(src.as_raw_fd(), &mut st) } != 0 {
+            return Err(write_failed(std::io::Error::last_os_error()));
+        }
+        st.st_size as u64
+    };
+    if total == 0 {
+        return Err(refuse("ISO is empty".to_string()));
+    }
+    if target_size != u64::MAX && total > target_size {
+        return Err(refuse(format!(
+            "ISO is {total} bytes but the target is {target_size} bytes"
+        )));
+    }
+    {
+        // One open, bound to the approved device, is used for the write AND
+        // the read-back: no pathname is reopened in between.
+        let held = HeldDevice::acquire(target, block, expect_rdev, true)?; // raw: keep the O_EXCL claim
+        held.check_rdev(expect_rdev)?;
+        let owned_dst;
+        let dst: &std::fs::File = match held.file() {
+            Some(f) => f,
+            None => {
+                owned_dst = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&dst_path)
+                    .map_err(write_failed)?;
+                &owned_dst
+            }
+        };
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            // Copy at most the validated image length: if the ISO grows mid-write
+            // the extra bytes are never written and the target is not extended.
+            let remaining = total - written;
+            if remaining == 0 {
+                break;
+            }
+            let want = std::cmp::min(buf.len() as u64, remaining) as usize;
+            let n = read_up_to(&mut src, &mut buf[..want]).map_err(write_failed)?;
+            if n == 0 {
+                break; // premature EOF: caught by the short-write check below
+            }
+            (&*dst).write_all(&buf[..n]).map_err(write_failed)?;
+            source_hash.update(&buf[..n]);
+            let previous = written;
+            written += n as u64;
+            if written / step != previous / step {
+                // Sync as we go, or the bar races through RAM and then sits at 70%.
+                (&*dst).flush().map_err(write_failed)?;
+                if unsafe { libc::fdatasync(dst.as_raw_fd()) } != 0 {
+                    return Err(write_failed(std::io::Error::last_os_error()));
+                }
+                system::progress(std::cmp::min(70, (written * 70 / total) as i64), "writing");
+            }
+        }
+        (&*dst).flush().map_err(write_failed)?;
+        if unsafe { libc::fsync(dst.as_raw_fd()) } != 0 {
+            return Err(write_failed(std::io::Error::last_os_error()));
+        }
+        if verify {
+            drop_cache(dst.as_raw_fd());
+            system::progress(75, "verifying");
+            let readback = match held.file() {
+                Some(f) => sha256_reader(
+                    &mut FdReader { file: f, pos: 0 },
+                    Some(total),
+                    Some(&mut |done: u64| {
+                        if total > 0 && (done == total || done % (32 * 1024 * 1024) < 1024 * 1024) {
+                            system::progress((75 + 25 * done / total) as i64, "verifying");
+                        }
+                    }),
+                    target,
+                )?,
+                None => sha256_file(
+                    target,
+                    Some(total),
+                    Some(&mut |done: u64| {
+                        if total > 0 && (done == total || done % (32 * 1024 * 1024) < 1024 * 1024) {
+                            system::progress((75 + 25 * done / total) as i64, "verifying");
+                        }
+                    }),
+                )?,
+            };
+            if readback != hex_of(source_hash) {
+                return Err(refuse(
+                    "SHA-256 of the target does not match the ISO".to_string(),
+                ));
+            }
+            crate::outln!("flash: verified raw write {readback}");
+        }
+    }
+    if written != total {
+        return Err(refuse(format!("short write: {written} of {total} bytes")));
+    }
+    if !verify {
+        system::progress(100, "written");
+        return Ok(());
+    }
+    system::progress(100, "verified");
+    Ok(())
+}
+
+// --- ISO inspection: hybrid boot detection and Windows install files ---
+
+/// An image that is both hybrid and a Windows ISO is raw-copied.
+pub fn mode_from_flags(hybrid: bool, has_windows: bool) -> &'static str {
+    if hybrid {
+        "raw"
+    } else if has_windows {
+        "windows"
+    } else {
+        "raw"
+    }
+}
+
+fn is_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// \b(MBR|GPT)\b in the text after "System area summary:" (regex `.` stays on one line).
+fn hybrid_summary_line_has_boot(text: &str) -> bool {
+    const MARKER: &str = "System area summary:";
+    for line in text.lines() {
+        if let Some(idx) = line.find(MARKER) {
+            let rest = &line[idx + MARKER.len()..];
+            for needle in ["MBR", "GPT"] {
+                let bytes = rest.as_bytes();
+                let needle = needle.as_bytes();
+                let Some(max) = bytes.len().checked_sub(needle.len()) else {
+                    continue;
+                };
+                for i in 0..=max {
+                    if &bytes[i..i + needle.len()] == needle {
+                        let before_ok = i == 0 || !is_word_char(bytes[i - 1]);
+                        let after_ok = i + needle.len() >= bytes.len()
+                            || !is_word_char(bytes[i + needle.len()]);
+                        if before_ok && after_ok {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Decide from xorriso's exit code and combined output whether the ISO has an
+/// MBR or GPT system area (isohybrid, grub2-mbr, ...). Microsoft ISOs have no
+/// system area; their files are read with 7z.
+fn hybrid_boot_from_output(code: i32, text: &str, iso: &str) -> Result<bool, CliErr> {
+    if code != 0
+        && !text.to_lowercase().contains("isohybrid")
+        && !text.contains("System area")
+        && !text.contains("No System Area")
+    {
+        return Err(refuse(format!(
+            "xorriso could not inspect {iso}: {}",
+            text.trim()
+        )));
+    }
+    Ok(hybrid_summary_line_has_boot(text))
+}
+
+pub fn hybrid_boot(iso: &str) -> Result<bool, CliErr> {
+    let out = system::query(
+        &[
+            "xorriso".into(),
+            "-osirrox".into(),
+            "on".into(),
+            "-indev".into(),
+            iso.into(),
+            "-report_system_area".into(),
+            "plain".into(),
+        ],
+        Duration::from_secs(120),
+    );
+    let text = format!("{}\n{}", out.stdout, out.stderr);
+    hybrid_boot_from_output(out.code, &text, iso)
+}
+
+pub fn parse_7z_slt(text: &str) -> Vec<HashMap<String, String>> {
+    let mut records = Vec::new();
+    let mut current: HashMap<String, String> = HashMap::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                records.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(" = ") {
+            current.insert(key.to_string(), value.to_string());
+        }
+    }
+    if !current.is_empty() {
+        records.push(current);
+    }
+    records
+}
+
+/// (path, size) of the install images under sources/ in a 7z listing.
+pub fn windows_install_files(records: &[HashMap<String, String>]) -> Vec<(String, u64)> {
+    let mut found = Vec::new();
+    for record in records {
+        if record.get("Folder").map(|s| s.as_str()) == Some("+") {
+            continue;
+        }
+        // lstrip("./") strips every leading '.' and '/'.
+        let path = record
+            .get("Path")
+            .cloned()
+            .unwrap_or_default()
+            .replace('\\', "/");
+        let path = path.trim_start_matches(['.', '/']).to_string();
+        let (parent, name) = match path.rfind('/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => ("", path.as_str()),
+        };
+        let parent = parent.to_lowercase();
+        if parent != "sources" && !parent.ends_with("/sources") {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        if !INSTALL_NAMES.contains(&lower.as_str())
+            && !(lower.starts_with("install") && lower.ends_with(".swm"))
+        {
+            continue;
+        }
+        let size = record
+            .get("Size")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        found.push((path, size));
+    }
+    found
+}
+
+pub fn list_iso(iso: &str) -> Result<Vec<HashMap<String, String>>, CliErr> {
+    system::require_tools(&["7z"]).map_err(refuse)?;
+    let out = system::query(
+        &[
+            "7z".into(),
+            "l".into(),
+            "-slt".into(),
+            "-ba".into(),
+            iso.into(),
+        ],
+        Duration::from_secs(300),
+    );
+    // 7z uses exit status 1 for warnings (for example a quirky El Torito image).
+    if out.code > 1 {
+        return Err(refuse(format!(
+            "7z could not list {iso}: {}",
+            out.stderr.trim()
+        )));
+    }
+    Ok(parse_7z_slt(&out.stdout))
+}
+
+/// What detect_mode decided: the write mode and the install files found.
+pub type Mode = (&'static str, Vec<(String, u64)>);
+
+pub fn detect_mode(iso: &str) -> Result<Mode, CliErr> {
+    system::require_tools(&["xorriso", "7z"]).map_err(refuse)?;
+    let files = windows_install_files(&list_iso(iso)?);
+    let hybrid = hybrid_boot(iso)?;
+    let mode = mode_from_flags(hybrid, !files.is_empty());
+    if mode == "windows" {
+        crate::outln!("flash: mode windows (UEFI FAT32 copy; ISO has no hybrid boot)");
+    } else if hybrid {
+        crate::outln!("flash: mode raw (hybrid ISO)");
+    } else {
+        crate::outln!(
+            "flash: warning: not a hybrid ISO and not Windows, so it may not boot from USB"
+        );
+    }
+    Ok((mode, files))
+}
+
+// --- the Windows (non-hybrid) path: extract, FAT32 partition, mtools copy ---
+
+/// The root-side writer's scratch dir, so a SIGTERM can clean it up.
+static SCRATCH_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+fn make_scratch() -> Result<PathBuf, CliErr> {
+    // /var/tmp because the extract is ISO sized, and /tmp is usually RAM.
+    let base = std::env::var(WORK_ENV).unwrap_or_else(|_| "/var/tmp".into());
+    let template = format!("{base}/tuxutil-flash-XXXXXX");
+    let mut bytes = template.into_bytes();
+    bytes.push(0);
+    let made = unsafe { libc::mkdtemp(bytes.as_mut_ptr() as *mut libc::c_char) };
+    if made.is_null() {
+        return Err(CliErr::Msg(format!(
+            "write failed: cannot create a scratch dir in {base}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(PathBuf::from(
+        unsafe { std::ffi::CStr::from_ptr(made) }
+            .to_string_lossy()
+            .into_owned(),
+    ))
+}
+
+struct ScratchGuard(PathBuf);
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn rglob_files(root: &Path) -> Vec<PathBuf> {
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(ft) if ft.is_dir() => visit(&path, out),
+                    Ok(ft) if ft.is_file() => out.push(path),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, &mut out);
+    out
+}
+
+/// Return (mkfs.vfat --offset, byte offset). sfdisk's start and mkfs.vfat
+/// --offset both count the disk's logical sectors. --offset is not a count of
+/// 512-byte sectors: mkfs multiplies it by the sector size, so on a 4096-byte
+/// disk that conversion formats 56 MiB past the partition. mtools still needs
+/// the byte offset.
+pub fn vfat_offset_arg(start: u64, sector_size: u64) -> Result<(u64, u64), CliErr> {
+    if sector_size < 512 || !sector_size.is_multiple_of(512) {
+        return Err(refuse(format!("unexpected sector size {sector_size}")));
+    }
+    Ok((start, start * sector_size))
+}
+
+/// MBR with one FAT32 partition (type 0x0C), formatted in place. No loop device.
+/// Not an EFI System Partition: Windows does not mount those, so Setup boots
+/// and then cannot find its own files ("a media driver is missing").
+/// ponytail: UEFI only, using the ISO's own Secure Boot loader. No BIOS boot
+/// code, no third-party bootloader. Partitions are capped at 2 TiB by MBR.
+/// --no-tell-kernel keeps partition nodes from appearing mid-write.
+pub fn partition_and_format(target: &str, block: bool) -> Result<(u64, u64), CliErr> {
+    partition_and_format_with(target, block, test_mode())
+}
+
+/// Same, with test mode passed explicitly so tests need no process env changes.
+pub fn partition_and_format_with(
+    target: &str,
+    block: bool,
+    test_mode: bool,
+) -> Result<(u64, u64), CliErr> {
+    partition_and_format_on(target, target, block, test_mode)
+}
+
+/// Partition and format `tool_path`, after asserting on `assert_path`. For a
+/// block device the writer passes the held fd's /proc/self/fd/N as tool_path,
+/// so the tools operate on the very open that was checked — never on a
+/// re-resolved pathname.
+pub fn partition_and_format_on(
+    assert_path: &str,
+    tool_path: &str,
+    block: bool,
+    test_mode: bool,
+) -> Result<(u64, u64), CliErr> {
+    let _asserted = assert_writable_target_with(assert_path, block, test_mode, &real_meta)?;
+    let target = tool_path.to_string();
+    system::run_opts(
+        &[
+            "sfdisk".into(),
+            "--wipe".into(),
+            "always".into(),
+            "--wipe-partitions".into(),
+            "always".into(),
+            "--no-reread".into(),
+            "--no-tell-kernel".into(),
+            target.clone(),
+        ],
+        true,
+        false,
+        Some("label: dos\nstart=2048, type=c, bootable\n"),
+        &[],
+    )?;
+    let out = capture(&["sfdisk".into(), "--json".into(), target.clone()])?;
+    let table: Value = serde_json::from_str(&out)
+        .map_err(|e| refuse(format!("sfdisk did not print JSON: {e}")))?;
+    let table = &table["partitiontable"];
+    let parts = table
+        .get("partitions")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if parts.len() != 1 {
+        return Err(refuse(format!(
+            "expected one partition, sfdisk produced {}",
+            parts.len()
+        )));
+    }
+    let sector = table
+        .get("sectorsize")
+        .and_then(|s| s.as_u64())
+        .unwrap_or(512);
+    let start = parts[0].get("start").and_then(|s| s.as_u64()).unwrap_or(0);
+    let psize = parts[0].get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+    let (mkfs_offset, offset) = vfat_offset_arg(start, sector)?;
+    let length = psize * sector;
+    // -I: the kernel still lists the old partitions (--no-tell-kernel), and
+    // mkfs would refuse a disk with children. We already checked this target.
+    system::run(
+        &[
+            "mkfs.vfat".into(),
+            "-I".into(),
+            "-F".into(),
+            "32".into(),
+            "-n".into(),
+            "TUXUTIL".into(),
+            format!("--offset={mkfs_offset}"),
+            target.clone(),
+            (length / 1024).to_string(),
+        ],
+        true,
+        false,
+    )?;
+    Ok((offset, length))
+}
+
+fn image_spec(target: &str, offset: u64) -> String {
+    format!("{target}@@{offset}")
+}
+
+pub fn copy_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    entries.sort();
+    let files = rglob_files(src);
+    if files.is_empty() {
+        return Err(refuse("ISO extract has no files".to_string()));
+    }
+    // -o: don't prompt when a name already exists. stdin is /dev/null so mtools
+    // cannot fall back to an interactive question.
+    let mut cmd = vec![
+        "mcopy".into(),
+        "-b".into(),
+        "-s".into(),
+        "-n".into(),
+        "-o".into(),
+        "-i".into(),
+        image_spec(target, offset),
+    ];
+    cmd.extend(entries.iter().map(|p| p.to_string_lossy().into_owned()));
+    cmd.push("::/".into());
+    system::run_with(
+        &cmd,
+        true,
+        false,
+        system::Stdin::Null,
+        &[("MTOOLS_SKIP_CHECK", "1")],
+    )?;
+    Ok(())
+}
+
+pub fn verify_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> {
+    let spec = image_spec(target, offset);
+    let files = rglob_files(src);
+    let total: u64 = files
+        .iter()
+        .map(|f| f.metadata().map(|m| m.len()).unwrap_or(0))
+        .sum::<u64>()
+        .max(1);
+    let mut done: u64 = 0;
+    for path in &files {
+        let rel = path
+            .strip_prefix(src)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut cmd = Command::new("mcopy");
+        cmd.args(["-n", "-i", &spec, &format!("::/{rel}"), "-"])
+            .env("MTOOLS_SKIP_CHECK", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        system::reset_sigmask(&mut cmd);
+        let mut child = system::spawn_tracked(&mut cmd).map_err(write_failed)?;
+        let child_id = child.id();
+        let mut digest = Sha256::new();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = read_up_to(&mut stdout, &mut buf).map_err(write_failed)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
+        let status = child.wait().map_err(write_failed)?;
+        system::unregister_child(child_id);
+        let mut stderr = child.stderr.take().unwrap();
+        let mut err = String::new();
+        let _ = stderr.read_to_string(&mut err);
+        if !status.success() {
+            return Err(refuse(format!("could not read back {rel}: {}", err.trim())));
+        }
+        let want = sha256_file(&path.to_string_lossy(), None, None)?;
+        if hex_of(digest) != want {
+            return Err(refuse(format!("verify failed for {rel}")));
+        }
+        done += path.metadata().map(|m| m.len()).unwrap_or(0);
+        system::progress((80 + 20 * done / total) as i64, "verifying");
+    }
+    crate::outln!("flash: verified {} files", files.len());
+    Ok(())
+}
+
+/// Case-insensitive lookup of a '/'-separated relative path under root.
+pub fn find_named(root: &Path, relative: &str) -> Option<PathBuf> {
+    let mut current = root.to_path_buf();
+    for part in relative.split('/') {
+        if !current.is_dir() {
+            return None;
+        }
+        let mut found = None;
+        if let Ok(rd) = std::fs::read_dir(&current) {
+            for entry in rd.flatten() {
+                if entry.file_name().to_string_lossy().to_lowercase() == part.to_lowercase() {
+                    found = Some(entry.path());
+                    break;
+                }
+            }
+        }
+        current = found?;
+    }
+    Some(current)
+}
+
+pub fn split_oversized_wims(tree: &Path) -> Result<(), CliErr> {
+    let Some(sources) = find_named(tree, "sources") else {
+        return Err(refuse("Windows ISO has no sources directory".to_string()));
+    };
+    let wim = find_named(&sources, "install.wim");
+    let wim_size = wim
+        .as_ref()
+        .filter(|w| w.is_file())
+        .and_then(|w| w.metadata().ok())
+        .map(|m| m.len());
+    if wim_size.map(|s| s > FAT32_MAX_FILE).unwrap_or(false) {
+        let wim = wim.unwrap();
+        system::require_tools(&["wimlib-imagex"]).map_err(refuse)?;
+        let dest = wim.parent().unwrap().join("install.swm");
+        crate::outln!(
+            "flash: splitting {} ({} bytes) into 4000 MiB SWM parts",
+            wim.file_name().unwrap_or_default().to_string_lossy(),
+            wim.metadata().map(|m| m.len()).unwrap_or(0)
+        );
+        system::run(
+            &[
+                "wimlib-imagex".into(),
+                "split".into(),
+                wim.to_string_lossy().into_owned(),
+                dest.to_string_lossy().into_owned(),
+                "4000".into(),
+            ],
+            true,
+            false,
+        )?;
+        std::fs::remove_file(&wim).map_err(write_failed)?;
+        let mut parts: Vec<PathBuf> = std::fs::read_dir(&sources)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .map(|n| {
+                                let n = n.to_string_lossy().to_lowercase();
+                                n.starts_with("install") && n.ends_with(".swm")
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        parts.sort();
+        if parts.is_empty() {
+            return Err(refuse(
+                "wimlib-imagex split produced no .swm files".to_string(),
+            ));
+        }
+        for part in &parts {
+            let size = part.metadata().map(|m| m.len()).unwrap_or(0);
+            if size > FAT32_MAX_FILE {
+                return Err(refuse(format!(
+                    "{} is still over the FAT32 limit",
+                    part.file_name().unwrap_or_default().to_string_lossy()
+                )));
+            }
+            crate::outln!(
+                "flash: {} {} bytes",
+                part.file_name().unwrap_or_default().to_string_lossy(),
+                size
+            );
+        }
+        system::run(
+            &[
+                "wimlib-imagex".into(),
+                "info".into(),
+                parts[0].to_string_lossy().into_owned(),
+            ],
+            true,
+            false,
+        )?;
+    } else if let Some(esd) = find_named(&sources, "install.esd") {
+        let size = esd.metadata().map(|m| m.len()).unwrap_or(0);
+        if esd.is_file() && size > FAT32_MAX_FILE {
+            return Err(refuse(format!(
+                "{} is {size} bytes, over the FAT32 limit, and is not a split WIM",
+                esd.file_name().unwrap_or_default().to_string_lossy()
+            )));
+        }
+    }
+    for path in rglob_files(tree) {
+        if path.metadata().map(|m| m.len()).unwrap_or(0) > FAT32_MAX_FILE {
+            return Err(refuse(format!(
+                "{} is over the FAT32 4 GiB limit",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn extract_iso(iso: &str, dest: &Path) -> Result<(), CliErr> {
+    system::require_tools(&["7z"]).map_err(refuse)?;
+    if dest.exists() {
+        std::fs::remove_dir_all(dest).map_err(write_failed)?;
+    }
+    std::fs::create_dir_all(dest).map_err(write_failed)?;
+    system::progress(5, "extracting ISO");
+    system::run_with(
+        &[
+            "7z".into(),
+            "x".into(),
+            "-y".into(),
+            format!("-o{}", dest.display()),
+            iso.into(),
+        ],
+        true,
+        false,
+        system::Stdin::Null,
+        &[],
+    )?;
+    Ok(())
+}
+
+/// 7z usually extracts the ISO root directly. Sometimes it adds one directory.
+pub fn extracted_root(dest: &Path) -> PathBuf {
+    if find_named(dest, "sources").is_some() || find_named(dest, "efi").is_some() {
+        return dest.to_path_buf();
+    }
+    let dirs: Vec<PathBuf> = std::fs::read_dir(dest)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    if dirs.len() == 1
+        && (find_named(&dirs[0], "sources").is_some() || find_named(&dirs[0], "efi").is_some())
+    {
+        return dirs[0].clone();
+    }
+    dest.to_path_buf()
+}
+
+pub fn write_windows(
+    iso: &str,
+    device: &str,
+    confirm: &str,
+    verify: bool,
+    expect_id: Option<&str>,
+) -> Result<(), CliErr> {
+    system::require_tools(&["7z", "sfdisk", "mkfs.vfat", "mcopy", "wimlib-imagex"])
+        .map_err(refuse)?;
+    // Create AND publish the scratch dir under the same lock the reaper's
+    // cleanup takes, refusing if cancellation already began: the reaper then
+    // either sees the path and removes it, or no dir is created at all.
+    let work = {
+        let mut guard = SCRATCH_DIR
+            .lock()
+            .map_err(|_| CliErr::Msg("flash: scratch lock poisoned".to_string()))?;
+        if system::shutdown_started() {
+            return Err(CliErr::Msg("flash: cancelled".to_string()));
+        }
+        let w = make_scratch()?;
+        *guard = Some(w.clone());
+        w
+    };
+    let _scratch = ScratchGuard(work.clone());
+    let tree = work.join("extract");
+    extract_iso(iso, &tree)?;
+    let root = extracted_root(&tree);
+    // 7z invents this for the El Torito image. It is not on the ISO's filesystem.
+    let _ = std::fs::remove_dir_all(root.join("[BOOT]"));
+    system::progress(30, "preparing install images");
+    split_oversized_wims(&root)?;
+    // Extract can take a long time. Unmount and check again before touching the disk.
+    let plan = prepare_for_write(iso, device, confirm, expect_id)?;
+    let payload: u64 = rglob_files(&root)
+        .iter()
+        .map(|f| f.metadata().map(|m| m.len()).unwrap_or(0))
+        .sum();
+    // ponytail: 5% is a rough allowance for FAT tables and cluster slack.
+    if payload as f64 > plan.size as f64 * 0.95 {
+        return Err(refuse(format!(
+            "files are {payload} bytes and the target is {} bytes",
+            plan.size
+        )));
+    }
+    {
+        let held = HeldDevice::acquire(&plan.device, plan.block, plan.rdev, false)?; // FAT tools reopen via /proc/<pid>/fd/N
+                                                                                     // Every destructive tool runs through the held open: /proc/<pid>/fd/N
+                                                                                     // for a block device (a pathname could be re-resolved to a replacement
+                                                                                     // stick between check and write), the plain path for a test file.
+        let tool_path = held.device_path().unwrap_or_else(|| plan.device.clone());
+        held.check_rdev(plan.rdev)?;
+        let _held = held;
+        system::progress(45, "partitioning");
+        let (offset, _length) =
+            partition_and_format_on(&plan.device, &tool_path, plan.block, test_mode())?;
+        system::progress(55, "copying files");
+        copy_tree(&root, &tool_path, offset)?;
+        // fsync/drop the held fd itself — no pathname reopen.
+        if let Some(f) = _held.file() {
+            let fd = f.as_raw_fd();
+            let sync = unsafe { libc::fsync(fd) };
+            let sync_err = std::io::Error::last_os_error();
+            drop_cache(fd);
+            if sync != 0 {
+                return Err(write_failed(sync_err));
+            }
+        }
+        if verify {
+            system::progress(80, "verifying");
+            verify_tree(&root, &tool_path, offset)?;
+        }
+    }
+    if plan.block {
+        // The lock is gone, so the kernel can now see the finished table.
+        reread_partition_table(&plan.device);
+    }
+    system::progress(100, if verify { "verified" } else { "written" });
+    Ok(())
+}
+
+// --- cancellation: the GUI closes stdin to stop a root-side flash ---
+
+/// Set once the reaper has seen SIGTERM: the run is being cancelled and every
+/// exit path must report 143, not a command's failure.
+static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn cancelled() -> bool {
+    CANCELLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn block_sigterm() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+}
+
+/// Block SIGTERM everywhere and handle it on a dedicated thread. Python runs its
+/// SIGTERM handler on the main thread, where SystemExit unwinds through the
+/// finally blocks; a Rust signal handler cannot run cleanup safely, so the reaper
+/// thread sigwaits for the signal and does the shutdown in normal thread context.
+fn start_sigterm_reaper() {
+    block_sigterm();
+    std::thread::spawn(|| unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        let mut sig = 0;
+        libc::sigwait(&set, &mut sig);
+        CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Refuse any further tool spawns FIRST, so a spawn racing this point is
+        // either already registered below or never starts at all.
+        system::begin_shutdown();
+        // Signal ONLY the child tools this writer spawned, each through its
+        // pidfd — never a process-group broadcast and never a bare PID, which
+        // could reach an unrelated process that reused it. And never reap them:
+        // each child's exit status belongs to the code that spawned it.
+        system::signal_tracked_children(libc::SIGTERM);
+        let deadline = std::time::Instant::now() + STOP_WAIT;
+        while system::children_alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // A tool that ignored SIGTERM must not keep writing after we exit and
+        // drop the lock: escalate to SIGKILL and give it a moment to die.
+        if system::children_alive() {
+            system::signal_tracked_children(libc::SIGKILL);
+            let kill_deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while system::children_alive() && std::time::Instant::now() < kill_deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if let Ok(mut guard) = SCRATCH_DIR.lock() {
+            if let Some(dir) = guard.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        std::process::exit(143);
+    });
+}
+
+/// Stop this process and its children when stdin closes. The GUI cancels this
+/// way, as it can't signal a process running as root.
+pub fn cancel_on_stdin_eof() {
+    std::thread::spawn(|| {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        crate::outln!("flash: cancelled; flash the stick again before using it.");
+        // Repeated, as one that lands just before the reaper starts waiting
+        // wouldn't wake it.
+        loop {
+            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+}
+
 pub fn cmd_write_root(args: &WriteArgs) -> Result<i32, CliErr> {
+    // The root child repeats every safety check, so calling the writer
+    // directly skips nothing.
     let plan = prepare(
         &args.iso,
         &args.device,
@@ -1070,12 +2509,55 @@ pub fn cmd_write_root(args: &WriteArgs) -> Result<i32, CliErr> {
         crate::outln!("flash: dry-run; not unmounting or writing {}", plan.device);
         return Ok(0);
     }
-    // Phase 4 ports the actual writer (unmount, raw write, verify, recheck).
-    // Until then the Rust binary refuses to write anything.
-    Err(CliErr::Msg(
-        "flash _write is not ported to Rust yet (phase 4); refusing to write. Use the Python app."
-            .to_string(),
-    ))
+    start_sigterm_reaper();
+    // Opt-in only: stdin is /dev/null under cron or a script, and that must not abort the flash.
+    if args.cancel_on_eof {
+        cancel_on_stdin_eof();
+    }
+    let result: Result<(), CliErr> = (|| {
+        let (mode, _files) = detect_mode(&plan.iso)?;
+        if mode == "windows" {
+            write_windows(
+                &args.iso,
+                &args.device,
+                &args.confirm,
+                !args.no_verify,
+                args.expect_id.as_deref(),
+            )
+        } else {
+            // Check, unmount, then check again immediately before the raw write.
+            let plan = prepare_for_write(
+                &args.iso,
+                &args.device,
+                &args.confirm,
+                args.expect_id.as_deref(),
+            )?;
+            write_raw_with(
+                &plan.iso,
+                &plan.device,
+                plan.block,
+                !args.no_verify,
+                test_mode(),
+                plan.size,
+                plan.rdev,
+            )?;
+            if plan.block {
+                // The lock is gone, so the kernel can now see the new layout.
+                reread_partition_table(&plan.device);
+            }
+            Ok(())
+        }
+    })();
+    if cancelled() {
+        // The reaper owns exit(143) and the scratch cleanup; park here so this
+        // thread cannot exit first and leak the scratch dir. CANCELLED is only
+        // ever set by the reaper, which always exits the process.
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+    result?;
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -1528,6 +3010,7 @@ mod write_tests {
                 block: true,
                 file: false,
                 len: 0,
+                rdev: 0,
             })
         } else {
             real_meta(path)
@@ -1596,7 +3079,8 @@ mod write_tests {
             TEST_DISK,
             Some(snap),
             None,
-            fake_block_meta,
+            false,
+            &fake_block_meta,
         ));
         assert!(
             err.contains(&format!("refusing: {TEST_DISK}: holds swap")),
@@ -1618,7 +3102,8 @@ mod write_tests {
             TEST_DISK,
             Some(block_snap(findmnt, empty_swaps)),
             Some("32017047552:Other:X"),
-            fake_block_meta,
+            false,
+            &fake_block_meta,
         ));
         assert!(err.contains("no longer the disk you picked"), "{err}");
         // The matching id passes and yields a block plan of the lsblk size.
@@ -1628,7 +3113,8 @@ mod write_tests {
             TEST_DISK,
             Some(block_snap(findmnt, empty_swaps)),
             Some("32017047552:Stick:S2"),
-            fake_block_meta,
+            false,
+            &fake_block_meta,
         ));
         assert!(plan.block);
         assert_eq!(plan.size, 32017047552);
@@ -1640,9 +3126,988 @@ mod write_tests {
             TEST_DISK,
             Some(block_snap(findmnt, empty_swaps)),
             None,
-            fake_block_meta,
+            false,
+            &fake_block_meta,
         ));
         assert!(plan.block);
         let _ = std::fs::remove_file(&iso);
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+
+    fn v(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tuxutil-flashw-{}-{}-{}",
+                tag,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // --- mode detection ---
+
+    #[test]
+    fn mode_prefers_hybrid_raw() {
+        assert_eq!(mode_from_flags(true, true), "raw");
+        assert_eq!(mode_from_flags(true, false), "raw");
+        assert_eq!(mode_from_flags(false, true), "windows");
+        assert_eq!(mode_from_flags(false, false), "raw");
+    }
+
+    #[test]
+    fn hybrid_summaries_match_xorriso_output() {
+        // Summaries are xorriso's real output for the ISO named.
+        for (text, want) in [
+            (
+                "System area summary: MBR isohybrid cyl-align-off GPT\n",
+                true,
+            ), // Arch
+            (
+                "System area summary: MBR protective-msdos-label grub2-mbr cyl-align-off GPT\n",
+                true,
+            ), // Ubuntu
+            ("System area summary: MBR grub2-mbr cyl-align-off\n", true), // Manjaro
+            ("xorriso : NOTE : No System Area was loaded\n", false),      // Windows 11, Tails
+        ] {
+            assert_eq!(
+                hybrid_boot_from_output(0, text, "x.iso").unwrap(),
+                want,
+                "{text}"
+            );
+        }
+        // word boundaries: "MBRS" is not an MBR summary
+        assert!(!hybrid_summary_line_has_boot(
+            "System area summary: MBRS GPTX\n"
+        ));
+        // a failed xorriso that still explains itself is not a refusal
+        assert!(!hybrid_boot_from_output(1, "No System Area was loaded\n", "x.iso").unwrap());
+        let err = hybrid_boot_from_output(2, "some other failure\n", "x.iso").unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("xorriso could not inspect x.iso"), "{m}"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn parse_7z_slt_splits_records_on_blank_lines() {
+        let text = "Path = a.txt\nSize = 10\nFolder = -\n\nPath = dir/b.txt\nSize = 20\n\n";
+        let records = parse_7z_slt(text);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].get("Path").unwrap(), "a.txt");
+        assert_eq!(records[1].get("Size").unwrap(), "20");
+        assert!(parse_7z_slt("").is_empty());
+        // a trailing record without a blank line still counts
+        assert_eq!(parse_7z_slt("Path = x\n").len(), 1);
+    }
+
+    #[test]
+    fn windows_install_names_and_sizes() {
+        let records = parse_7z_slt(
+            "Path = README.TXT\nSize = 10\n\n\
+             Path = sources\\install.wim\nSize = 8158846937\n\n\
+             Path = sources/boot.wim\nSize = 100\n\n\
+             Path = ./sources/install.swm\nSize = 20\nFolder = -\n\n",
+        );
+        let found = windows_install_files(&records);
+        assert_eq!(
+            found.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            ["sources/install.wim", "sources/install.swm"]
+        );
+        assert!(found[0].1 > FAT32_MAX_FILE);
+        // a folder record is skipped even if its path looks like an install file
+        let records = parse_7z_slt("Path = sources/install.wim\nFolder = +\nSize = 5\n\n");
+        assert!(windows_install_files(&records).is_empty());
+    }
+
+    // --- FAT path helpers ---
+
+    #[test]
+    fn vfat_offset_stays_in_logical_sectors_on_a_4k_disk() {
+        // mkfs.vfat --offset uses the disk's logical sectors, same as sfdisk
+        // start. On a 4096-byte disk, start 2048 is 8 MiB. Telling mkfs 16384
+        // would format 64 MiB in, 56 MiB past the partition, while mtools
+        // copies at 8 MiB.
+        assert_eq!(vfat_offset_arg(2048, 512).unwrap(), (2048, 2048 * 512));
+        assert_eq!(vfat_offset_arg(2048, 4096).unwrap(), (2048, 2048 * 4096));
+        assert!(vfat_offset_arg(2048, 513).is_err());
+        assert!(vfat_offset_arg(2048, 0).is_err());
+    }
+
+    #[test]
+    fn image_spec_is_target_at_byte_offset() {
+        assert_eq!(image_spec("/dev/sdb", 1048576), "/dev/sdb@@1048576");
+    }
+
+    #[test]
+    fn find_named_matches_case_insensitively() {
+        let tmp = TempDir::new("findnamed");
+        std::fs::create_dir_all(tmp.path().join("Sources")).unwrap();
+        std::fs::write(tmp.path().join("Sources/install.wim"), b"w").unwrap();
+        assert_eq!(
+            find_named(tmp.path(), "sources/install.wim"),
+            Some(tmp.path().join("Sources/install.wim"))
+        );
+        assert_eq!(
+            find_named(tmp.path(), "SOURCES/INSTALL.WIM").unwrap(),
+            tmp.path().join("Sources/install.wim")
+        );
+        assert!(find_named(tmp.path(), "sources/boot.wim").is_none());
+        assert!(find_named(tmp.path(), "nope/x").is_none());
+    }
+
+    #[test]
+    fn split_oversized_wims_refusals() {
+        let tmp = TempDir::new("splitwim");
+        // no sources directory
+        let err = split_oversized_wims(tmp.path()).unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("no sources directory"), "{m}"),
+            _ => panic!(),
+        }
+        // an oversized esd is refused because it is not a split wim (sparse: no real 4 GiB)
+        let tree = tmp.path().join("esd");
+        std::fs::create_dir_all(tree.join("sources")).unwrap();
+        let esd = tree.join("sources/install.esd");
+        let f = std::fs::File::create(&esd).unwrap();
+        f.set_len(FAT32_MAX_FILE + 1).unwrap();
+        drop(f);
+        let err = split_oversized_wims(&tree).unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("not a split WIM"), "{m}"),
+            _ => panic!(),
+        }
+        // any other file over the FAT32 limit is refused
+        let tree = tmp.path().join("bigfile");
+        std::fs::create_dir_all(tree.join("sources")).unwrap();
+        std::fs::write(tree.join("sources/install.wim"), b"w").unwrap();
+        let big = tree.join("bigfile.bin");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(FAT32_MAX_FILE + 1).unwrap();
+        drop(f);
+        let err = split_oversized_wims(&tree).unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("over the FAT32 4 GiB limit"), "{m}"),
+            _ => panic!(),
+        }
+        // a small install image is left alone (no wimlib needed)
+        let tree = tmp.path().join("small");
+        std::fs::create_dir_all(tree.join("Sources")).unwrap();
+        let wim = tree.join("Sources/install.wim");
+        std::fs::write(&wim, b"w").unwrap();
+        split_oversized_wims(&tree).unwrap();
+        assert!(wim.is_file());
+    }
+
+    // --- sha256 ---
+
+    #[test]
+    fn sha256_reader_hashes_everything_and_reports_progress() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let mut cursor = std::io::Cursor::new(data.clone());
+        let mut seen = Vec::new();
+        let got = sha256_reader(
+            &mut cursor,
+            Some(data.len() as u64),
+            Some(&mut |d| seen.push(d)),
+            "data.bin",
+        )
+        .unwrap();
+        let mut expect = Sha256::new();
+        expect.update(&data);
+        assert_eq!(got, hex_of(expect));
+        assert_eq!(seen, vec![data.len() as u64]);
+    }
+
+    #[test]
+    fn sha256_reader_refuses_a_short_read() {
+        let mut cursor = std::io::Cursor::new(vec![b'x'; 100]);
+        let err = sha256_reader(&mut cursor, Some(101), None, "data.bin").unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(
+                m.contains("short read of data.bin: got 100 of 101 bytes"),
+                "{m}"
+            ),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn sha256_file_hashes_a_real_file() {
+        let tmp = TempDir::new("sha");
+        let path = tmp.path().join("data.bin");
+        std::fs::write(&path, b"hello flash").unwrap();
+        let got = sha256_file(path.to_str().unwrap(), None, None).unwrap();
+        let mut expect = Sha256::new();
+        expect.update(b"hello flash");
+        assert_eq!(got, hex_of(expect));
+    }
+
+    // --- the last check before a byte is written ---
+
+    #[test]
+    fn assert_writable_target_block_must_be_a_dev_block_device() {
+        let tmp = TempDir::new("awt");
+        let fake_disk = tmp.path().join("disk.img");
+        std::fs::write(&fake_disk, vec![0u8; 64]).unwrap();
+        let err = assert_writable_target_with(fake_disk.to_str().unwrap(), true, false, &real_meta)
+            .unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("is not a /dev block device"), "{m}"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn assert_writable_target_test_mode_needs_a_work_file() {
+        let tmp = TempDir::new("awt2");
+        let work = tmp.path().join(".work");
+        std::fs::create_dir_all(&work).unwrap();
+        let allowed = work.join("disk.img");
+        std::fs::write(&allowed, vec![0u8; 64]).unwrap();
+        // test mode: a regular file under .work is fine
+        assert_eq!(
+            assert_writable_target_with(allowed.to_str().unwrap(), false, true, &real_meta)
+                .unwrap(),
+            canon(allowed.to_str().unwrap())
+        );
+        // outside .work: refused
+        let outside = tmp.path().join("disk.img");
+        std::fs::write(&outside, vec![0u8; 64]).unwrap();
+        let err = assert_writable_target_with(outside.to_str().unwrap(), false, true, &real_meta)
+            .unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("is not a test file under .work"), "{m}"),
+            _ => panic!(),
+        }
+        // without test mode a regular file is never written
+        let err = assert_writable_target_with(allowed.to_str().unwrap(), false, false, &real_meta)
+            .unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("is not a test file under .work"), "{m}"),
+            _ => panic!(),
+        }
+        // test mode never targets /dev, even through a symlink
+        let link = work.join("stick");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/dev/sda", &link).unwrap();
+        let err = assert_writable_target_with(link.to_str().unwrap(), false, true, &real_meta)
+            .unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("test mode cannot target /dev"), "{m}"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn canon_resolves_symlinks_like_realpath() {
+        let tmp = TempDir::new("realpath");
+        // a dangling symlink into /dev still resolves (CI runners have no such
+        // /dev node; fs::canonicalize would fail and is_under_dev would miss it)
+        let link = tmp.path().join("stick");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/dev/does-not-exist-xyz", &link).unwrap();
+        assert_eq!(canon(link.to_str().unwrap()), "/dev/does-not-exist-xyz");
+        assert!(is_under_dev(link.to_str().unwrap()));
+        // an intermediate symlink is expanded too
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let dirlink = tmp.path().join("dirlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &dirlink).unwrap();
+        assert_eq!(
+            canon(dirlink.join("sub/f.txt").to_str().unwrap()),
+            real.join("sub/f.txt").to_str().unwrap().to_string()
+        );
+        // a relative symlink target resolves against the link's parent
+        let rel = tmp.path().join("rel");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("real", &rel).unwrap();
+        assert_eq!(
+            canon(rel.to_str().unwrap()),
+            real.to_str().unwrap().to_string()
+        );
+        // a symlink loop falls back to normpath, like realpath's OSError path
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&b, &a).unwrap();
+            std::os::unix::fs::symlink(&a, &b).unwrap();
+        }
+        assert_eq!(canon(a.to_str().unwrap()), a.to_str().unwrap());
+        // plain paths are unchanged
+        assert_eq!(canon("/dev/../dev/sda"), "/dev/sda");
+        assert_eq!(canon(""), "");
+    }
+
+    #[test]
+    fn is_under_dev_catches_dotdot_and_symlinks() {
+        assert!(is_under_dev("/dev"));
+        assert!(is_under_dev("/dev/sda"));
+        assert!(is_under_dev("/dev/../dev/sda"));
+        assert!(!is_under_dev("/devx"));
+        assert!(!is_under_dev("/home/user"));
+        assert!(!is_under_dev(""));
+        let tmp = TempDir::new("underdev");
+        let link = tmp.path().join("stick");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/dev", &link).unwrap();
+        assert!(is_under_dev(link.to_str().unwrap()));
+    }
+
+    // --- unmount + the recheck before writing ---
+
+    fn stick_snap(mounts: &str, swaps: &str) -> Snapshot {
+        let normal = v(r#"{"blockdevices":[
+            {"name":"tuxutiltest0","path":"/dev/tuxutiltest0","type":"disk","size":"8589934592","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],
+             "children":[{"name":"tuxutiltest0p1","path":"/dev/tuxutiltest0p1","type":"part","size":"8589000000","fstype":"vfat","mountpoints":["/run/media/user/STICK"]}]}
+        ]}"#);
+        let inverse = v(r#"{"blockdevices":[
+            {"name":"tuxutiltest0","path":"/dev/tuxutiltest0","type":"disk","children":[]},
+            {"name":"tuxutiltest0p1","path":"/dev/tuxutiltest0p1","type":"part","children":[{"name":"tuxutiltest0","path":"/dev/tuxutiltest0"}]}
+        ]}"#);
+        (normal, inverse, v(mounts), swaps.to_string(), Vec::new())
+    }
+
+    const TEST_DISK: &str = "/dev/tuxutiltest0"; // cannot exist on a real host
+
+    fn fake_block_meta(path: &str) -> std::io::Result<DeviceMeta> {
+        if path.starts_with("/dev/") {
+            Ok(DeviceMeta {
+                block: true,
+                file: false,
+                len: 0,
+                rdev: 0,
+            })
+        } else {
+            real_meta(path)
+        }
+    }
+
+    fn temp_iso(dir: &Path) -> PathBuf {
+        let path = dir.join("x.iso");
+        std::fs::write(&path, vec![0u8; 1024]).unwrap();
+        path
+    }
+
+    #[test]
+    fn unmount_target_refuses_when_a_mount_cannot_be_unmounted() {
+        let snap = stick_snap(
+            r#"{"filesystems":[{"target":"/run/media/user/STICK","source":"/dev/tuxutiltest0p1","fstype":"vfat"}]}"#,
+            "",
+        );
+        let again = stick_snap(r#"{"filesystems":[]}"#, "");
+        let calls = std::cell::RefCell::new(Vec::new());
+        let err = unmount_target_impl(TEST_DISK, &snap, &|| Ok(again.clone()), &|dev, mp| {
+            calls
+                .borrow_mut()
+                .push((dev.map(String::from), mp.map(String::from)));
+            false
+        })
+        .unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(
+                m.contains("could not unmount /run/media/user/STICK from /dev/tuxutiltest0"),
+                "{m}"
+            ),
+            _ => panic!(),
+        }
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[(
+                Some("/dev/tuxutiltest0p1".to_string()),
+                Some("/run/media/user/STICK".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn unmount_target_refuses_a_mount_that_survives_the_recheck() {
+        let mounted = stick_snap(
+            r#"{"filesystems":[{"target":"/run/media/user/STICK","source":"/dev/tuxutiltest0p1","fstype":"vfat"}]}"#,
+            "",
+        );
+        let still = stick_snap(
+            r#"{"filesystems":[{"target":"/run/media/user/STICK","source":"/dev/tuxutiltest0p1","fstype":"vfat"}]}"#,
+            "",
+        );
+        let err = unmount_target_impl(TEST_DISK, &mounted, &|| Ok(still.clone()), &|_, _| true)
+            .unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(
+                m.contains("/run/media/user/STICK is still mounted on /dev/tuxutiltest0"),
+                "{m}"
+            ),
+            _ => panic!(),
+        }
+        // once nothing is mounted anymore, the recheck passes
+        let empty = stick_snap(r#"{"filesystems":[]}"#, "");
+        unmount_target_impl(TEST_DISK, &mounted, &|| Ok(empty.clone()), &|_, _| true).unwrap();
+    }
+
+    #[test]
+    fn a_swap_during_unmount_is_refused_by_the_recheck() {
+        // Picked stick A, unmount ran, then stick B was plugged in and got the
+        // same path: the second prepare must refuse.
+        let tmp = TempDir::new("swaprecheck");
+        let iso = temp_iso(tmp.path());
+        let stick = |model, serial| {
+            let normal = v(&format!(
+                r#"{{"blockdevices":[{{"name":"tuxutiltest0","path":"/dev/tuxutiltest0","type":"disk","size":"8589934592","tran":"usb","rm":true,"model":"{model}","serial":"{serial}","fstype":null,"mountpoints":[null],"children":[]}}]}}"#
+            ));
+            (
+                normal.clone(),
+                normal,
+                v(r#"{"filesystems":[]}"#),
+                String::new(),
+                Vec::new(),
+            )
+        };
+        let picked = disk_id(&v(r#"{"size":"8589934592","model":"A","serial":"1"}"#));
+        let unmounted = std::cell::Cell::new(false);
+        let err = prepare_for_write_with(
+            iso.to_str().unwrap(),
+            TEST_DISK,
+            TEST_DISK,
+            Some(stick("A", "1")),
+            Some(stick("B", "2")),
+            Some(&picked),
+            false,
+            &fake_block_meta,
+            &|dev| {
+                unmounted.set(true);
+                assert_eq!(dev, TEST_DISK);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(unmounted.get(), "the first check passed, so unmount ran");
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("no longer the disk you picked"), "{m}"),
+            _ => panic!(),
+        }
+    }
+
+    // --- listing parity with tests/test_flash.py's SafetyTest ---
+
+    fn disk_node(
+        name: &str,
+        path: &str,
+        size: u64,
+        tran: &str,
+        rm: bool,
+        model: &str,
+        children: Value,
+    ) -> Value {
+        json!({"name": name, "path": path, "pkname": null, "type": "disk", "size": size.to_string(),
+               "tran": tran, "rm": rm, "model": model, "serial": null, "fstype": null, "mountpoints": [], "children": children})
+    }
+
+    fn part_node(
+        name: &str,
+        path: &str,
+        parent: &str,
+        fstype: Option<&str>,
+        mountpoints: Value,
+    ) -> Value {
+        json!({"name": name, "path": path, "pkname": parent, "type": "part", "size": "1024",
+               "tran": null, "rm": false, "model": null, "fstype": fstype, "mountpoints": mountpoints})
+    }
+
+    fn empty_snap() -> (Value, Value, Value, String) {
+        (
+            v(r#"{"blockdevices":[]}"#),
+            v(r#"{"blockdevices":[]}"#),
+            v(r#"{"filesystems":[]}"#),
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn luks_lvm_root_on_usb_is_refused_via_the_inverse_tree() {
+        // Normal lsblk shows a bare USB disk. The root mount is on a LUKS/LVM
+        // child that only `lsblk -s` connects back to that disk.
+        let normal = v(r#"{"blockdevices":[
+            {"name":"sdb","path":"/dev/sdb","type":"disk","size":"32000000000","tran":"usb","rm":true,"model":"Cruzer","serial":null,"mountpoints":[]}
+        ]}"#);
+        let inverse = v(r#"{"blockdevices":[{
+            "name":"vg-root","path":"/dev/mapper/vg-root","type":"lvm","size":"1000",
+            "children":[{"name":"luks","path":"/dev/mapper/luks","type":"crypt",
+                "children":[{"name":"sdb1","path":"/dev/sdb1","type":"part",
+                    "children":[{"name":"sdb","path":"/dev/sdb","type":"disk","size":"32000000000","tran":"usb","rm":true}]}]}]}]}"#);
+        let mounts =
+            v(r#"{"filesystems":[{"target":"/","source":"/dev/mapper/vg-root","fstype":"ext4"}]}"#);
+        let reason = reason_for(
+            "/dev/sdb",
+            &(
+                normal.clone(),
+                inverse.clone(),
+                mounts.clone(),
+                String::new(),
+                Vec::new(),
+            ),
+            None,
+        );
+        assert_eq!(reason, "holds /");
+        let rows = list_disks(&normal, &inverse, &mounts, "", &[]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["safe"], false);
+    }
+
+    #[test]
+    fn btrfs_subvolume_mounts_are_refused() {
+        let normal = v(r#"{"blockdevices":[
+            {"name":"nvme0n1","path":"/dev/nvme0n1","type":"disk","size":"4000","tran":"nvme","rm":false,"model":"SSD","serial":null,"mountpoints":[],
+             "children":[
+                {"name":"nvme0n1p1","path":"/dev/nvme0n1p1","type":"part","size":"1024","fstype":"vfat","mountpoints":[]},
+                {"name":"nvme0n1p2","path":"/dev/nvme0n1p2","type":"part","size":"1024","fstype":"btrfs","mountpoints":[]}]}
+        ]}"#);
+        let inverse = v(r#"{"blockdevices":[]}"#);
+        let mounts = v(r#"{"filesystems":[{
+            "target":"/","source":"/dev/nvme0n1p2[/@]","fstype":"btrfs",
+            "children":[
+                {"target":"/home","source":"/dev/nvme0n1p2[/@home]","fstype":"btrfs"},
+                {"target":"/var","source":"/dev/nvme0n1p2[/@var]","fstype":"btrfs"},
+                {"target":"/boot","source":"/dev/nvme0n1p1","fstype":"vfat"}]}]}"#);
+        let reason = reason_for(
+            "/dev/nvme0n1",
+            &(normal, inverse, mounts, String::new(), Vec::new()),
+            None,
+        );
+        let held: Vec<&str> = reason.strip_prefix("holds ").unwrap().split(", ").collect();
+        let mut held: Vec<&str> = held.to_vec();
+        held.sort_unstable();
+        assert_eq!(held, ["/", "/boot", "/home", "/var"]);
+    }
+
+    #[test]
+    fn empty_card_reader_rom_and_partitions_are_refused() {
+        let (mut normal, inverse, mounts, swaps) = empty_snap();
+        normal["blockdevices"] = json!([
+            disk_node("sda", "/dev/sda", 0, "usb", true, "Mass-Storage", json!([])),
+            disk_node(
+                "sdc",
+                "/dev/sdc",
+                16_000_000_000,
+                "usb",
+                true,
+                "Ultra",
+                json!([part_node("sdc1", "/dev/sdc1", "sdc", None, json!([]))])
+            ),
+            json!({"name":"sr0","path":"/dev/sr0","type":"rom","size":"100","tran":"usb","rm":true,"model":"DVD","mountpoints":[]})
+        ]);
+        let rows = list_disks(&normal, &inverse, &mounts, &swaps, &[]);
+        // the rom is not even listed; the zero-size reader is unsafe
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["path"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["/dev/sda", "/dev/sdc"]
+        );
+        let sda = rows.iter().find(|r| r["path"] == "/dev/sda").unwrap();
+        assert_eq!(sda["safe"], false);
+        assert!(
+            sda["reason"].as_str().unwrap().contains("zero-size"),
+            "{}",
+            sda["reason"]
+        );
+        assert_eq!(sda["size_bytes"], 0);
+        // a partition is not a whole disk
+        let snap = (normal, inverse, mounts, swaps, Vec::new());
+        assert_eq!(reason_for("/dev/sdc1", &snap, None), "not a whole disk");
+    }
+
+    #[test]
+    fn opt_mount_on_usb_is_refused() {
+        let normal = v(r#"{"blockdevices":[
+            {"name":"sde","path":"/dev/sde","type":"disk","size":"8000","tran":"usb","rm":true,"model":null,"serial":null,"mountpoints":[],
+             "children":[{"name":"sde1","path":"/dev/sde1","type":"part","size":"1024","fstype":null,"mountpoints":["/opt"]}]}
+        ]}"#);
+        let (inverse, mounts, swaps) = (
+            v(r#"{"blockdevices":[]}"#),
+            v(r#"{"filesystems":[]}"#),
+            String::new(),
+        );
+        let snap = (normal, inverse, mounts, swaps, Vec::new());
+        assert_eq!(reason_for("/dev/sde", &snap, None), "holds /opt");
+    }
+
+    #[test]
+    fn raid_across_two_disks_blocks_both() {
+        let inverse = v(r#"{"blockdevices":[{
+            "name":"md0","path":"/dev/md0","type":"raid1","size":"100",
+            "children":[
+                {"name":"nvme0n1","path":"/dev/nvme0n1","type":"disk","size":"100","tran":"nvme","rm":false},
+                {"name":"sdb","path":"/dev/sdb","type":"disk","size":"100","tran":"usb","rm":true}]}]}"#);
+        let normal = v(r#"{"blockdevices":[
+            {"name":"nvme0n1","path":"/dev/nvme0n1","type":"disk","size":"100","tran":"nvme","rm":false,"model":null,"serial":null,"mountpoints":[]},
+            {"name":"sdb","path":"/dev/sdb","type":"disk","size":"100","tran":"usb","rm":true,"model":null,"serial":null,"mountpoints":[]}
+        ]}"#);
+        let mounts = v(r#"{"filesystems":[{"target":"/","source":"/dev/md0","fstype":"ext4"}]}"#);
+        let snap = (normal, inverse, mounts, String::new(), Vec::new());
+        assert_eq!(reason_for("/dev/sdb", &snap, None), "holds /");
+    }
+
+    #[test]
+    fn loop_mount_does_not_block() {
+        let normal = v(r#"{"blockdevices":[
+            {"name":"sdb","path":"/dev/sdb","type":"disk","size":"100","tran":"usb","rm":true,"model":null,"serial":null,"mountpoints":[]},
+            {"name":"loop0","path":"/dev/loop0","type":"loop","size":"10","tran":null,"rm":false,"model":null,"serial":null,"mountpoints":[]}
+        ]}"#);
+        let inverse = v(r#"{"blockdevices":[]}"#);
+        let mounts = v(
+            r#"{"filesystems":[{"target":"/opt/iso","source":"/dev/loop0","fstype":"iso9660"}]}"#,
+        );
+        let rows = list_disks(&normal, &inverse, &mounts, "", &[]);
+        let sdb = rows.iter().find(|r| r["path"] == "/dev/sdb").unwrap();
+        assert_eq!(sdb["safe"], true, "{}", sdb["reason"]);
+    }
+
+    #[test]
+    fn zram_backing_by_id_symlink_resolves_to_its_disk() {
+        // /dev/disk/by-id/... is a symlink to the partition node. canon
+        // (realpath) must resolve it, or the label lands nowhere and blocks
+        // every disk instead of just its own.
+        let tmp = TempDir::new("zramlink");
+        let sdb2 = tmp.path().join("sdb2");
+        std::fs::write(&sdb2, b"").unwrap();
+        let by_id = tmp.path().join("by-id");
+        std::fs::create_dir_all(&by_id).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sdb2, by_id.join("usb-Ultra_0001-part2")).unwrap();
+        let sdb2_str = sdb2.to_str().unwrap();
+        let by_id_str = by_id
+            .join("usb-Ultra_0001-part2")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let normal = v(&format!(
+            r#"{{"blockdevices":[
+                {{"name":"sdb","path":"{sdb2_str}/..","type":"disk","size":"16000000000","tran":"usb","rm":true,"model":"Ultra","serial":null,"mountpoints":[],
+                 "children":[{{"name":"sdb2","path":"{sdb2_str}","type":"part","size":"100","fstype":null,"mountpoints":[]}}]}},
+                {{"name":"sdc","path":"/dev/sdc","type":"disk","size":"8000","tran":"usb","rm":true,"model":"Other","serial":null,"mountpoints":[]}}
+            ]}}"#
+        ));
+        let sdb_path = format!("{sdb2_str}/..");
+        let inverse = v(&format!(
+            r#"{{"blockdevices":[{{"name":"sdb2","path":"{sdb2_str}","type":"part","children":[{{"name":"sdb","path":"{sdb_path}"}}]}}]}}"#
+        ));
+        let mounts = v(r#"{"filesystems":[]}"#);
+        let rows = list_disks(&normal, &inverse, &mounts, "", &[by_id_str]);
+        let by_disk: HashMap<&str, &Value> = rows
+            .iter()
+            .map(|r| (r["path"].as_str().unwrap(), r))
+            .collect();
+        let sdb = by_disk[&sdb_path.as_str()];
+        assert_eq!(sdb["safe"], false, "{sdb}");
+        assert!(
+            sdb["reason"].as_str().unwrap().contains("zram writeback"),
+            "{}",
+            sdb["reason"]
+        );
+        let sdc = by_disk["/dev/sdc"];
+        assert_eq!(sdc["safe"], true, "{sdc}");
+    }
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+
+    fn v(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tuxutil-flashrf-{}-{}-{}",
+                tag,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn canon_resolves_dotdot_after_a_symlink() {
+        // /base/link -> /other/sub, so /base/link/../image.iso is /other/image.iso
+        let tmp = TempDir::new("dotdot");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(other.join("sub")).unwrap();
+        let base = tmp.path().join("base");
+        std::fs::create_dir_all(&base).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(other.join("sub"), base.join("link")).unwrap();
+        let got = canon(base.join("link/../image.iso").to_str().unwrap());
+        assert_eq!(
+            got,
+            other.join("image.iso").to_str().unwrap().to_string(),
+            "the .. must resolve against the symlink target, not the link's parent"
+        );
+    }
+
+    #[test]
+    fn hybrid_summary_with_an_empty_flag_list_does_not_panic() {
+        assert!(!hybrid_summary_line_has_boot("System area summary:\n"));
+        assert!(!hybrid_summary_line_has_boot("System area summary: M\n"));
+        assert!(hybrid_summary_line_has_boot("System area summary: MBR\n"));
+    }
+
+    #[test]
+    fn held_device_refuses_a_device_identity_mismatch() {
+        // A regular file stands in for a block device here (never a real /dev
+        // node): with an expected rdev that cannot match, the open is refused.
+        let tmp = TempDir::new("held");
+        let f = tmp.path().join("disk.img");
+        std::fs::write(&f, vec![0u8; 64]).unwrap();
+        let err = match HeldDevice::acquire(f.to_str().unwrap(), true, 0xdeadbeef, true) {
+            Err(e) => e,
+            Ok(_) => panic!("expected a refusal"),
+        };
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("device identity mismatch"), "{m}"),
+            _ => panic!(),
+        }
+        // no expectation: the open succeeds and is flocked (regular files allow it)
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true).unwrap();
+        assert!(held.file().is_some());
+        // test files hold nothing
+        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false).unwrap();
+        assert!(held.file().is_none());
+    }
+
+    #[test]
+    fn unmount_target_refuses_a_protected_mount_seen_in_the_newer_snapshot() {
+        // The stick was fine at the first check, but by the time unmount_target
+        // reads its snapshot a system mount has appeared on it: refuse, do not
+        // unmount it.
+        let normal = v(r#"{"blockdevices":[
+            {"name":"tuxutiltest0","path":"/dev/tuxutiltest0","type":"disk","size":"8589934592","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],
+             "children":[{"name":"tuxutiltest0p1","path":"/dev/tuxutiltest0p1","type":"part","size":"8589000000","fstype":"ext4","mountpoints":[null]}]}
+        ]}"#);
+        let inverse = v(r#"{"blockdevices":[
+            {"name":"tuxutiltest0","path":"/dev/tuxutiltest0","type":"disk","children":[]},
+            {"name":"tuxutiltest0p1","path":"/dev/tuxutiltest0p1","type":"part","children":[{"name":"tuxutiltest0","path":"/dev/tuxutiltest0"}]}
+        ]}"#);
+        let mounts = v(
+            r#"{"filesystems":[{"target":"/home","source":"/dev/tuxutiltest0p1","fstype":"ext4"}]}"#,
+        );
+        let snap = (normal, inverse, mounts, String::new(), Vec::new());
+        let again = snap.clone();
+        let unmounted = std::cell::Cell::new(false);
+        let err = unmount_target_impl(
+            "/dev/tuxutiltest0",
+            &snap,
+            &|| Ok(again.clone()),
+            &|_, _| {
+                unmounted.set(true);
+                true
+            },
+        )
+        .unwrap_err();
+        assert!(
+            !unmounted.get(),
+            "no unmount may run once a protected mount is seen"
+        );
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("holds /home"), "{m}"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn unmount_dedup_uses_the_resolved_device_identity() {
+        // findmnt reports a by-uuid-style alias, lsblk the sdXN node: one unmount.
+        // The alias must look like a device path (device_from_source requires the
+        // /dev/ prefix) yet resolve to the same file: "/dev/../<real path>" does
+        // exactly that, since canon resolves the ".." like os.path.realpath.
+        let tmp = TempDir::new("dedup");
+        let part = tmp.path().join("sdb1");
+        std::fs::write(&part, b"").unwrap();
+        let part = std::fs::canonicalize(&part).unwrap();
+        let part_str = part.to_str().unwrap();
+        let alias_str = format!("/dev/../{part_str}");
+        let normal = v(&format!(
+            r#"{{"blockdevices":[{{"name":"sdb","path":"{part_str}/..","type":"disk","size":"8589934592","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],
+             "children":[{{"name":"sdb1","path":"{part_str}","type":"part","size":"8589000000","fstype":"vfat","mountpoints":["/run/media/user/STICK"]}}]}}]}}"#
+        ));
+        let disk_path = format!("{part_str}/..");
+        let inverse = v(&format!(
+            r#"{{"blockdevices":[{{"name":"sdb1","path":"{part_str}","type":"part","children":[{{"name":"sdb","path":"{disk_path}"}}]}}]}}"#
+        ));
+        let mounts = v(&format!(
+            r#"{{"filesystems":[{{"target":"/run/media/user/STICK","source":"{alias_str}","fstype":"vfat"}}]}}"#
+        ));
+        let snap = (normal, inverse, mounts, String::new(), Vec::new());
+        let again = (
+            v(r#"{"blockdevices":[]}"#),
+            v(r#"{"blockdevices":[]}"#),
+            v(r#"{"filesystems":[]}"#),
+            String::new(),
+            Vec::new(),
+        );
+        let calls = std::cell::RefCell::new(Vec::new());
+        unmount_target_impl(&disk_path, &snap, &|| Ok(again.clone()), &|dev, mp| {
+            calls
+                .borrow_mut()
+                .push((dev.map(String::from), mp.map(String::from)));
+            true
+        })
+        .unwrap();
+        // the by-uuid alias and the lsblk node resolved to the same device:
+        // exactly one unmount for the one mountpoint, and the alias itself is
+        // what reached the dedup (proving both aliases were considered)
+        assert_eq!(calls.borrow().len(), 1, "{:?}", calls.borrow());
+        assert_eq!(
+            calls.borrow()[0].0.as_deref(),
+            Some(alias_str.as_str()),
+            "the findmnt alias must be the entry that reached the dedup"
+        );
+    }
+}
+
+#[cfg(test)]
+mod toctou_fix_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tuxutil-toctou-{}-{}-{}",
+                tag,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn held_device_exposes_its_fd_as_a_tool_path() {
+        // A regular file stands in for the block device (never a real /dev
+        // node): the held open must be usable as /proc/self/fd/N by tools.
+        let tmp = TempDir::new("fdpath");
+        let work = tmp.path().join(".work");
+        std::fs::create_dir_all(&work).unwrap();
+        let f = work.join("disk.img");
+        std::fs::write(&f, b"device-bytes").unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true).unwrap();
+        let fd_path = held.device_path().expect("block holds have a device_path");
+        // /proc/<pid>/fd/N, not /proc/self (that would resolve in the tool child)
+        let expected = format!("/proc/{}/fd/", std::process::id());
+        assert!(fd_path.starts_with(&expected), "{fd_path}");
+        // reading through the fd path yields the same file, not something else
+        let via_fd = std::fs::read(&fd_path).unwrap();
+        assert_eq!(via_fd, b"device-bytes");
+        // identity re-check: a wrong expected rdev is refused
+        let err = held.check_rdev(0xdeadbeef).unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("st_rdev mismatch"), "{m}"),
+            _ => panic!(),
+        }
+        held.check_rdev(0).unwrap();
+        // test files expose no device path
+        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false).unwrap();
+        assert!(held.device_path().is_none());
+    }
+
+    #[test]
+    fn write_raw_refuses_an_oversized_open_iso_before_writing_a_byte() {
+        // The ISO grew past the capacity the checks validated: refuse before
+        // any write, and the target stays untouched.
+        let tmp = TempDir::new("bound");
+        let work = tmp.path().join(".work");
+        std::fs::create_dir_all(&work).unwrap();
+        let iso = work.join("big.iso");
+        std::fs::write(&iso, vec![0xAB; 100]).unwrap();
+        let target = work.join("stick.img");
+        std::fs::write(&target, vec![0u8; 1000]).unwrap();
+        let before = std::fs::read(&target).unwrap();
+        let err = write_raw_with(
+            iso.to_str().unwrap(),
+            target.to_str().unwrap(),
+            false,
+            true,
+            true, // test mode
+            50,   // validated capacity: smaller than the 100-byte ISO
+            0,    // regular file: no rdev binding
+        )
+        .unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(
+                m.contains("refusing: ISO is 100 bytes but the target is 50 bytes"),
+                "{m}"
+            ),
+            _ => panic!(),
+        }
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            before,
+            "no byte was written"
+        );
+        // with the correct capacity the same write succeeds and verifies
+        write_raw_with(
+            iso.to_str().unwrap(),
+            target.to_str().unwrap(),
+            false,
+            true,
+            true,
+            1000,
+            0,
+        )
+        .unwrap();
+        let got = std::fs::read(&target).unwrap();
+        assert_eq!(&got[..100], &vec![0xABu8; 100][..]);
     }
 }

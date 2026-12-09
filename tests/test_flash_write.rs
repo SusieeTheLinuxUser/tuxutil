@@ -375,6 +375,8 @@ fn raw_write_no_verify_skips_the_readback() {
 fn write_raw_library_round_trip() {
     // The same round trip through the library, like Python's
     // test_raw_write_round_trip calling flash.write_raw directly.
+    let _g = env_lock();
+    unsafe { std::env::set_var("TUXUTIL_FLASH_TEST_FILE", "1") };
     let dir = std::env::temp_dir().join(format!(
         "tuxutil-flashlib-{}-{}",
         std::process::id(),
@@ -393,6 +395,7 @@ fn write_raw_library_round_trip() {
     tuxutil::flash::write_raw(iso.to_str().unwrap(), target.to_str().unwrap(), false, true)
         .unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), payload);
+    unsafe { std::env::remove_var("TUXUTIL_FLASH_TEST_FILE") };
     let _ = std::fs::remove_dir_all(&dir);
 }
 

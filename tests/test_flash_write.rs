@@ -801,9 +801,11 @@ fn windows_fat_path_end_to_end_with_stubs() {
         "{}@@1048576",
         tuxutil::flash::canon(stick.to_str().unwrap())
     );
-    assert!(
-        records.len() >= 2,
-        "expected copy and read-back -i specs, got {i_args:?}"
+    // exactly one copy call plus one read-back per file (2 files) = 3 records
+    assert_eq!(
+        records.len(),
+        3,
+        "expected one copy + two read-back -i specs, got {i_args:?}"
     );
     assert!(
         records.iter().all(|r| *r == expected),

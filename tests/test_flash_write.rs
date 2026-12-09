@@ -398,6 +398,7 @@ fn write_raw_library_round_trip() {
         true,
         true, // test mode, explicit
         payload.len() as u64,
+        0, // regular file: no rdev binding
     )
     .unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), payload);
@@ -486,7 +487,9 @@ fn closing_stdin_stops_the_writer_when_asked() {
     write_stub(
         &fx.dir,
         "xorriso",
-        r#"touch "$TUXUTIL_STUB_MARKER"; sleep 60"#,
+        // exec: the tracked PID must BE the blocking process, not a shell
+        // whose child (sleep) would survive the reaper's SIGTERM.
+        r#"touch "$TUXUTIL_STUB_MARKER"; exec sleep 60"#,
     );
     let mut child = spawn_writer_env(
         &fx,
@@ -601,12 +604,21 @@ fn have_tools(tools: &[&str]) -> bool {
 /// only when explicitly opted in: TUXUTIL_FLASH_REAL_FAT_TEST=1 cargo test.
 #[test]
 fn fat_partition_copy_and_verify_on_an_image_file() {
-    if std::env::var("TUXUTIL_FLASH_REAL_FAT_TEST").as_deref() != Ok("1")
-        || !have_tools(&["sfdisk", "mkfs.vfat", "mcopy"])
-    {
-        eprintln!("skipping: set TUXUTIL_FLASH_REAL_FAT_TEST=1 (and install sfdisk, mkfs.vfat, mcopy) to run");
+    let opted_in = std::env::var("TUXUTIL_FLASH_REAL_FAT_TEST").as_deref() == Ok("1");
+    if !opted_in {
+        eprintln!("skipping: set TUXUTIL_FLASH_REAL_FAT_TEST=1 to run");
         return;
     }
+    // Explicitly requested but not runnable: fail, don't silently pass.
+    let missing: Vec<&str> = ["sfdisk", "mkfs.vfat", "mcopy"]
+        .into_iter()
+        .filter(|t| !have_tools(&[*t]))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "TUXUTIL_FLASH_REAL_FAT_TEST=1 but these tools are not on PATH: {}",
+        missing.join(", ")
+    );
     let dir = std::env::temp_dir().join(format!(
         "tuxutil-fatcopy-{}-{}",
         std::process::id(),
@@ -725,10 +737,14 @@ fn windows_fat_path_end_to_end_with_stubs() {
         r#"printf '%s\n' "$@" > "$TUXUTIL_STUB_DIR/mkfs.args"; exit 0"#,
     );
     // mcopy: read-back mode (last arg "-") cats the stub tree file; copy mode records args+env.
+    // Both modes record the -i image spec so the test can check that copy and
+    // read-back addressed the SAME image at the SAME offset.
     write_stub(
         &fx.dir,
         "mcopy",
-        r#"rel=""; last=""; for a in "$@"; do last="$a"; case "$a" in ::/*) rel="$a";; esac; done
+        r#"rel=""; last=""; spec=""; prev=""
+           for a in "$@"; do last="$a"; [ "$prev" = "-i" ] && spec="$a"; case "$a" in ::/*) rel="$a";; esac; prev="$a"; done
+           printf '%s\n' "$spec" >> "$TUXUTIL_STUB_DIR/mcopy-i.args"
            if [ "$last" = "-" ]; then cat "$TUXUTIL_STUB_TREE/${rel#::/}"; exit 0; fi
            printf '%s\n' "$@" > "$TUXUTIL_STUB_DIR/mcopy-copy.args"
            printf '%s\n' "$MTOOLS_SKIP_CHECK" > "$TUXUTIL_STUB_DIR/mcopy-env"
@@ -775,6 +791,22 @@ fn windows_fat_path_end_to_end_with_stubs() {
             .unwrap()
             .trim(),
         "1"
+    );
+    // copy and read-back both used the same FAT image spec (target@@offset)
+    let i_args = std::fs::read_to_string(stub_dir.join("mcopy-i.args")).unwrap();
+    let specs: Vec<&str> = i_args.lines().filter(|l| !l.is_empty()).collect();
+    assert!(
+        specs.len() >= 2,
+        "expected copy and read-back -i specs, got {i_args:?}"
+    );
+    assert!(
+        specs.iter().all(|s| *s == specs[0]),
+        "copy and read-back used different image specs: {specs:?}"
+    );
+    assert!(
+        specs[0].ends_with("@@1048576"),
+        "the image spec must address the partition at the 1 MiB offset: {}",
+        specs[0]
     );
     // scratch cleaned up
     let leftovers: Vec<_> = std::fs::read_dir(&fx.work)

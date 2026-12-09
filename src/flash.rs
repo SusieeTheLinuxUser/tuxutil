@@ -1138,30 +1138,109 @@ fn write_failed(err: std::io::Error) -> CliErr {
     CliErr::Msg(format!("write failed: {err}"))
 }
 
+/// Ask the kernel to re-read the partition table. The write itself already
+/// succeeded (and verified), so a failed reread is reported as its own outcome:
+/// the kernel may keep the old table until the device is reconnected.
+fn reread_partition_table(device: &str) {
+    let out = system::run(
+        &["blockdev".into(), "--rereadpt".into(), device.to_string()],
+        false,
+        false,
+    );
+    match out {
+        Ok(o) if o.code == 0 => {}
+        Ok(o) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "flash: warning: blockdev --rereadpt {device} exited {}: the kernel may keep the old partition table; reconnect the device",
+                o.code
+            );
+        }
+        Err(_) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "flash: warning: blockdev --rereadpt {device} failed: the kernel may keep the old partition table; reconnect the device"
+            );
+        }
+    }
+}
+
+/// The mountpoint a live findmnt currently maps to its source device, if any.
+fn live_mountpoint_source(mountpoint: &str) -> Option<String> {
+    let out = system::query(
+        &[
+            "findmnt".into(),
+            "-rn".into(),
+            "-o".into(),
+            "SOURCE".into(),
+            "--mountpoint".into(),
+            mountpoint.into(),
+        ],
+        Duration::from_secs(30),
+    );
+    if out.code != 0 {
+        return None;
+    }
+    let source = out.stdout.trim().to_string();
+    if source.is_empty() {
+        None
+    } else {
+        Some(source)
+    }
+}
+
 fn unmount_one(device: Option<&str>, mountpoint: Option<&str>) -> bool {
     if let Some(dev) = device {
-        if system::which("udisksctl").is_some() {
-            let out = system::query(
-                &[
-                    "udisksctl".into(),
-                    "unmount".into(),
-                    "-b".into(),
-                    dev.into(),
-                ],
-                Duration::from_secs(30),
-            );
+        if !dev.is_empty() && dev != "swap" && dev != "[SWAP]" {
+            if system::which("udisksctl").is_some() {
+                let out = system::query(
+                    &[
+                        "udisksctl".into(),
+                        "unmount".into(),
+                        "-b".into(),
+                        dev.into(),
+                    ],
+                    Duration::from_secs(30),
+                );
+                if out.code == 0 {
+                    return true;
+                }
+            }
+            // umount by device can only detach a filesystem ON that device,
+            // wherever it is mounted — never an unrelated occupant.
+            let out = system::query(&["umount".into(), dev.into()], Duration::from_secs(30));
             if out.code == 0 {
                 return true;
             }
         }
     }
-    for target in [mountpoint, device].into_iter().flatten() {
-        if target.is_empty() || target == "swap" || target == "[SWAP]" {
-            continue;
-        }
-        let out = system::query(&["umount".into(), target.into()], Duration::from_secs(30));
-        if out.code == 0 {
-            return true;
+    // Last resort: umount by mountpoint. Only do that when a LIVE findmnt still
+    // maps the mountpoint to the approved device — otherwise some other
+    // filesystem may have taken the mountpoint since our snapshot, and
+    // unmounting the bare path would detach that stranger.
+    if let Some(mp) = mountpoint {
+        if !mp.is_empty() && mp != "swap" && mp != "[SWAP]" {
+            let approved = device
+                .map(|dev| {
+                    device_from_source(&Value::String(dev.to_string()))
+                        .unwrap_or_else(|| dev.to_string())
+                })
+                .map(|d| canon(&d));
+            let live = live_mountpoint_source(mp)
+                .map(|src| canon(&device_from_source(&Value::String(src.clone())).unwrap_or(src)));
+            let may_unmount = match (approved, live) {
+                (Some(approved), Some(live)) => approved == live,
+                // No device to verify against (non-device source): keep the old
+                // behavior; such mounts never resolve onto the target disk.
+                (None, _) => true,
+                (_, None) => false,
+            };
+            if may_unmount {
+                let out = system::query(&["umount".into(), mp.into()], Duration::from_secs(30));
+                if out.code == 0 {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -1529,12 +1608,27 @@ pub fn write_raw(iso: &str, target: &str, block: bool, verify: bool) -> Result<(
     } else {
         std::fs::metadata(target).map_err(write_failed)?.len()
     };
-    write_raw_with(iso, target, block, verify, test_mode(), target_size)
+    let expect_rdev = if block {
+        real_meta(target).map_err(write_failed)?.rdev
+    } else {
+        0
+    };
+    write_raw_with(
+        iso,
+        target,
+        block,
+        verify,
+        test_mode(),
+        target_size,
+        expect_rdev,
+    )
 }
 
-/// Same, with test mode passed explicitly so tests need no process env changes.
-/// `target_size` is the capacity the checks validated; the open image's size is
-/// re-validated against it before a single byte is written.
+/// Same, with test mode and the approved device identity passed explicitly so
+/// tests need no process env changes. `target_size` is the capacity the checks
+/// validated; the open image's size is re-validated against it before a single
+/// byte is written. `expect_rdev` is the st_rdev the checks approved (0 for a
+/// regular file): the write binds its open fd to that identity.
 pub fn write_raw_with(
     iso: &str,
     target: &str,
@@ -1542,13 +1636,9 @@ pub fn write_raw_with(
     verify: bool,
     test_mode: bool,
     target_size: u64,
+    expect_rdev: u64,
 ) -> Result<(), CliErr> {
     let dst_path = assert_writable_target_with(target, block, test_mode, &real_meta)?;
-    let expect_rdev = if block {
-        real_meta(&dst_path).map_err(write_failed)?.rdev
-    } else {
-        0
-    };
     let mut written: u64 = 0;
     let mut source_hash = Sha256::new();
     let step: u64 = 64 * 1024 * 1024;
@@ -2050,8 +2140,7 @@ pub fn verify_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> 
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         system::reset_sigmask(&mut cmd);
-        let mut child = cmd.spawn().map_err(write_failed)?;
-        system::register_child(child.id());
+        let mut child = system::spawn_tracked(&mut cmd).map_err(write_failed)?;
         let child_id = child.id();
         let mut digest = Sha256::new();
         let mut stdout = child.stdout.take().unwrap();
@@ -2306,11 +2395,7 @@ pub fn write_windows(
     }
     if plan.block {
         // The lock is gone, so the kernel can now see the finished table.
-        let _ = system::run(
-            &["blockdev".into(), "--rereadpt".into(), plan.device.clone()],
-            false,
-            false,
-        )?;
+        reread_partition_table(&plan.device);
     }
     system::progress(100, if verify { "verified" } else { "written" });
     Ok(())
@@ -2348,10 +2433,13 @@ fn start_sigterm_reaper() {
         let mut sig = 0;
         libc::sigwait(&set, &mut sig);
         CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Signal ONLY the child tools this writer spawned, by PID — never a
-        // process-group broadcast, which could reach unrelated processes that
-        // share the group. And never reap them: each child's exit status
-        // belongs to the code that spawned it, so poll /proc instead of waitpid.
+        // Refuse any further tool spawns FIRST, so a spawn racing this point is
+        // either already registered below or never starts at all.
+        system::begin_shutdown();
+        // Signal ONLY the child tools this writer spawned, each through its
+        // pidfd — never a process-group broadcast and never a bare PID, which
+        // could reach an unrelated process that reused it. And never reap them:
+        // each child's exit status belongs to the code that spawned it.
         system::signal_tracked_children(libc::SIGTERM);
         let deadline = std::time::Instant::now() + STOP_WAIT;
         while system::children_alive() && std::time::Instant::now() < deadline {
@@ -2432,14 +2520,11 @@ pub fn cmd_write_root(args: &WriteArgs) -> Result<i32, CliErr> {
                 !args.no_verify,
                 test_mode(),
                 plan.size,
+                plan.rdev,
             )?;
             if plan.block {
                 // The lock is gone, so the kernel can now see the new layout.
-                let _ = system::run(
-                    &["blockdev".into(), "--rereadpt".into(), plan.device.clone()],
-                    false,
-                    false,
-                )?;
+                reread_partition_table(&plan.device);
             }
             Ok(())
         }
@@ -3847,16 +3932,16 @@ mod review_fix_tests {
 
     #[test]
     fn unmount_dedup_uses_the_resolved_device_identity() {
-        // findmnt reports a by-uuid alias, lsblk the sdXN node: one unmount.
+        // findmnt reports a by-uuid-style alias, lsblk the sdXN node: one unmount.
+        // The alias must look like a device path (device_from_source requires the
+        // /dev/ prefix) yet resolve to the same file: "/dev/../<real path>" does
+        // exactly that, since canon resolves the ".." like os.path.realpath.
         let tmp = TempDir::new("dedup");
         let part = tmp.path().join("sdb1");
         std::fs::write(&part, b"").unwrap();
-        let alias = tmp.path().join("by-uuid/ALIAS");
-        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&part, &alias).unwrap();
+        let part = std::fs::canonicalize(&part).unwrap();
         let part_str = part.to_str().unwrap();
-        let alias_str = alias.to_str().unwrap();
+        let alias_str = format!("/dev/../{part_str}");
         let normal = v(&format!(
             r#"{{"blockdevices":[{{"name":"sdb","path":"{part_str}/..","type":"disk","size":"8589934592","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],
              "children":[{{"name":"sdb1","path":"{part_str}","type":"part","size":"8589000000","fstype":"vfat","mountpoints":["/run/media/user/STICK"]}}]}}]}}"#
@@ -3885,8 +3970,14 @@ mod review_fix_tests {
         })
         .unwrap();
         // the by-uuid alias and the lsblk node resolved to the same device:
-        // exactly one unmount for the one mountpoint
+        // exactly one unmount for the one mountpoint, and the alias itself is
+        // what reached the dedup (proving both aliases were considered)
         assert_eq!(calls.borrow().len(), 1, "{:?}", calls.borrow());
+        assert_eq!(
+            calls.borrow()[0].0.as_deref(),
+            Some(alias_str.as_str()),
+            "the findmnt alias must be the entry that reached the dedup"
+        );
     }
 }
 
@@ -3967,6 +4058,7 @@ mod toctou_fix_tests {
             true,
             true, // test mode
             50,   // validated capacity: smaller than the 100-byte ISO
+            0,    // regular file: no rdev binding
         )
         .unwrap_err();
         match err {
@@ -3989,6 +4081,7 @@ mod toctou_fix_tests {
             true,
             true,
             1000,
+            0,
         )
         .unwrap();
         let got = std::fs::read(&target).unwrap();

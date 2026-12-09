@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
@@ -574,50 +574,133 @@ pub fn run_opts(
     run_inner(cmd, check, capture, stdin, extra_env)
 }
 
-/// PIDs of children this process spawned that have not been reaped yet. The
-/// flash cancel reaper polls this via /proc so it can wait for child tools
-/// WITHOUT waitpid: each child's exit status belongs to the code that spawned it.
-static CHILDREN: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+/// A child this process spawned that has not been reaped yet. The pidfd binds
+/// the entry to the exact process, so the flash cancel reaper can never signal
+/// an unrelated process that reused the PID (the kill(pid) reuse race).
+#[derive(Clone)]
+struct TrackedChild {
+    pid: libc::pid_t,
+    pidfd: libc::c_int,
+}
+
+/// Children this process spawned that have not been reaped yet. The flash
+/// cancel reaper polls this so it can wait for child tools WITHOUT waitpid:
+/// each child's exit status belongs to the code that spawned it.
+static CHILDREN: Mutex<Vec<TrackedChild>> = Mutex::new(Vec::new());
+/// Serializes "check shutdown -> spawn -> register" so a cancellation that
+/// lands in the middle cannot slip past the reaper (the spawn/register gap).
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+fn pidfd_open(pid: libc::pid_t) -> libc::c_int {
+    unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int }
+}
+
+/// Deliver `sig` to the process behind `pidfd`; signal 0 only probes liveness.
+fn pidfd_send_signal(pidfd: libc::c_int, sig: libc::c_int) -> bool {
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd,
+            sig,
+            std::ptr::null::<libc::c_void>(),
+            0,
+        ) == 0
+    }
+}
 
 pub(crate) fn register_child(pid: u32) {
+    let pid = pid as libc::pid_t;
+    let pidfd = pidfd_open(pid);
     if let Ok(mut guard) = CHILDREN.lock() {
-        guard.push(pid as libc::pid_t);
+        guard.push(TrackedChild { pid, pidfd });
     }
 }
 
 pub(crate) fn unregister_child(pid: u32) {
+    let pid = pid as libc::pid_t;
     if let Ok(mut guard) = CHILDREN.lock() {
-        guard.retain(|p| *p != pid as libc::pid_t);
+        if let Some(pos) = guard.iter().position(|c| c.pid == pid) {
+            let entry = guard.remove(pos);
+            if entry.pidfd >= 0 {
+                unsafe { libc::close(entry.pidfd) };
+            }
+        }
     }
 }
 
-/// True while any spawned child is still running (checked via /proc, no reaping).
+/// True while any spawned child is still running. With a pidfd this is a
+/// kernel probe of that exact process (signal 0); without one, fall back to /proc.
 pub fn children_alive() -> bool {
     let Ok(guard) = CHILDREN.lock() else {
         return false;
     };
-    guard
-        .iter()
-        .any(|pid| Path::new(&format!("/proc/{pid}")).exists())
+    guard.iter().any(|c| {
+        if c.pidfd >= 0 {
+            pidfd_send_signal(c.pidfd, 0)
+        } else {
+            Path::new(&format!("/proc/{}", c.pid)).exists()
+        }
+    })
 }
 
 /// The tracked child PIDs (a snapshot; the reaper signals exactly these).
 pub fn tracked_children() -> Vec<libc::pid_t> {
-    CHILDREN.lock().map(|g| g.clone()).unwrap_or_default()
+    CHILDREN
+        .lock()
+        .map(|g| g.iter().map(|c| c.pid).collect())
+        .unwrap_or_default()
 }
 
 /// Signal exactly the tracked children — never a whole process group, which
-/// could reach unrelated processes sharing it.
+/// could reach unrelated processes sharing it. Each signal goes through the
+/// child's pidfd, so it reaches the exact process even if the PID was reused.
 pub fn signal_tracked_children(sig: libc::c_int) {
-    for pid in tracked_children() {
-        unsafe { libc::kill(pid, sig) };
+    let snapshot = CHILDREN.lock().map(|g| g.clone()).unwrap_or_default();
+    for c in snapshot {
+        if c.pidfd >= 0 {
+            pidfd_send_signal(c.pidfd, sig);
+        } else {
+            unsafe { libc::kill(c.pid, sig) };
+        }
     }
+}
+
+/// True once cancellation has begun; from then on new tool spawns are refused.
+pub fn shutdown_started() -> bool {
+    SHUTDOWN.load(Ordering::SeqCst)
+}
+
+/// Begin shutdown: refuse all further tool spawns. The flash cancel reaper
+/// calls this before signaling so no tool can start after the signal round.
+pub fn begin_shutdown() {
+    let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+/// Spawn a command and register it as a tracked child atomically with respect
+/// to cancellation: either shutdown has not begun and the child is registered
+/// before this returns, or it has and no child is started at all.
+pub(crate) fn spawn_tracked(command: &mut Command) -> std::io::Result<Child> {
+    let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if SHUTDOWN.load(Ordering::SeqCst) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "cancel: shutdown in progress, refusing to start a new tool",
+        ));
+    }
+    let child = command.spawn()?;
+    register_child(child.id());
+    Ok(child)
 }
 
 /// Children must not inherit this process's blocked signal mask: flash's cancel
 /// path blocks SIGTERM so it can sigwait for it, and a child that inherited the
 /// block would ignore the killpg that is supposed to stop it.
 pub(crate) fn reset_sigmask(command: &mut Command) {
+    // LOCK_BLOCK_DEVICE=1 would make sfdisk try to take the block-device lock
+    // this process already holds on the target and hang; never let it reach a child.
+    command.env_remove("LOCK_BLOCK_DEVICE");
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -671,13 +754,18 @@ fn run_inner(
         // Like Python's stdout=PIPE: only stdout is captured; stderr inherits.
         command.stdout(Stdio::piped());
     }
-    let mut child = match command.spawn() {
-        Ok(child) => {
-            register_child(child.id());
-            child
-        }
+    let mut child = match spawn_tracked(&mut command) {
+        Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(RunError::NotFound(cmd[0].clone()));
+        }
+        // Cancellation began before this tool could start: report 143 like a
+        // killed command; the caller's cancel path exits 143 as well.
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            return Err(RunError::Failed {
+                code: 143,
+                cmd: cmd.to_vec(),
+            });
         }
         // e.g. no execute permission: Python raises and exits 1; do the same, one line.
         Err(_) => {
@@ -765,11 +853,8 @@ pub fn query(cmd: &[String], timeout: Duration) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     reset_sigmask(&mut command);
-    let child = match command.spawn() {
-        Ok(c) => {
-            register_child(c.id());
-            c
-        }
+    let child = match spawn_tracked(&mut command) {
+        Ok(c) => c,
         Err(_) => return Output::not_found(),
     };
     let pid = child.id();
@@ -1200,15 +1285,31 @@ mod tests {
         );
         with_path(tmp.path(), || {
             let mut child = Command::new("stub-forever").spawn().unwrap();
-            register_child(child.id());
+            let pid = child.id();
+            register_child(pid);
+            // Another test's wait thread may still hold its own registration,
+            // so never assert the registry equals exactly this child.
+            struct Unregister(u32);
+            impl Drop for Unregister {
+                fn drop(&mut self) {
+                    unregister_child(self.0);
+                }
+            }
+            let _unreg = Unregister(pid);
             assert!(children_alive(), "the child must be tracked as alive");
-            assert_eq!(tracked_children(), vec![child.id() as libc::pid_t]);
+            assert!(
+                tracked_children().contains(&(pid as libc::pid_t)),
+                "the child must be tracked"
+            );
             signal_tracked_children(libc::SIGTERM);
             // the OWNER reaps it: wait() must return the signal status
             let status = child.wait().unwrap();
             assert!(!status.success());
-            unregister_child(child.id());
-            assert!(!children_alive());
+            drop(_unreg);
+            assert!(
+                !tracked_children().contains(&(pid as libc::pid_t)),
+                "the child must be unregistered"
+            );
         });
     }
 

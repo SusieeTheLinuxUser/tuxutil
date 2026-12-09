@@ -1387,6 +1387,35 @@ impl HeldDevice {
     pub fn file(&self) -> Option<&std::fs::File> {
         self.file.as_ref()
     }
+
+    /// Path of the held device for external (child) tools: /proc/<our pid>/fd/N
+    /// resolves to this same open in the child, so a tool invoked with it
+    /// cannot be redirected to a replacement device that took over the /dev
+    /// path. (/proc/self would resolve in the CHILD, so the pid is required.)
+    /// None for test files.
+    pub fn device_path(&self) -> Option<String> {
+        self.file
+            .as_ref()
+            .map(|f| format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()))
+    }
+
+    /// Re-check that the held fd is still the approved device (st_rdev).
+    pub fn check_rdev(&self, expect_rdev: u64) -> Result<(), CliErr> {
+        let Some(f) = &self.file else {
+            return Ok(());
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+            return Err(write_failed(std::io::Error::last_os_error()));
+        }
+        if expect_rdev != 0 && st.st_rdev as u64 != expect_rdev {
+            return Err(refuse(
+                "the held device changed identity since the safety checks (st_rdev mismatch); refusing"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn fd_is_block(fd: libc::c_int) -> bool {
@@ -1495,18 +1524,25 @@ impl Read for FdReader<'_> {
 
 /// Raw write in 1 MiB blocks, sha256 read-back verify unless `verify` is false.
 pub fn write_raw(iso: &str, target: &str, block: bool, verify: bool) -> Result<(), CliErr> {
-    write_raw_with(iso, target, block, verify, test_mode())
+    let target_size = if block {
+        u64::MAX // block capacity comes from lsblk in prepare; cmd_write_root passes plan.size
+    } else {
+        std::fs::metadata(target).map_err(write_failed)?.len()
+    };
+    write_raw_with(iso, target, block, verify, test_mode(), target_size)
 }
 
 /// Same, with test mode passed explicitly so tests need no process env changes.
+/// `target_size` is the capacity the checks validated; the open image's size is
+/// re-validated against it before a single byte is written.
 pub fn write_raw_with(
     iso: &str,
     target: &str,
     block: bool,
     verify: bool,
     test_mode: bool,
+    target_size: u64,
 ) -> Result<(), CliErr> {
-    let total = std::fs::metadata(iso).map_err(write_failed)?.len();
     let dst_path = assert_writable_target_with(target, block, test_mode, &real_meta)?;
     let expect_rdev = if block {
         real_meta(&dst_path).map_err(write_failed)?.rdev
@@ -1516,11 +1552,30 @@ pub fn write_raw_with(
     let mut written: u64 = 0;
     let mut source_hash = Sha256::new();
     let step: u64 = 64 * 1024 * 1024;
+    let mut src = std::fs::File::open(iso).map_err(write_failed)?;
+    // Validate the OPEN source's size against the target capacity before
+    // writing anything: if the ISO grew since the checks, refuse now
+    // instead of writing past the validated length.
+    let total = {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(src.as_raw_fd(), &mut st) } != 0 {
+            return Err(write_failed(std::io::Error::last_os_error()));
+        }
+        st.st_size as u64
+    };
+    if total == 0 {
+        return Err(refuse("ISO is empty".to_string()));
+    }
+    if target_size != u64::MAX && total > target_size {
+        return Err(refuse(format!(
+            "ISO is {total} bytes but the target is {target_size} bytes"
+        )));
+    }
     {
         // One open, bound to the approved device, is used for the write AND
         // the read-back: no pathname is reopened in between.
         let held = HeldDevice::acquire(target, block, expect_rdev)?;
-        let mut src = std::fs::File::open(iso).map_err(write_failed)?;
+        held.check_rdev(expect_rdev)?;
         let owned_dst;
         let dst: &std::fs::File = match held.file() {
             Some(f) => f,
@@ -1863,7 +1918,21 @@ pub fn partition_and_format_with(
     block: bool,
     test_mode: bool,
 ) -> Result<(u64, u64), CliErr> {
-    let target = assert_writable_target_with(target, block, test_mode, &real_meta)?;
+    partition_and_format_on(target, target, block, test_mode)
+}
+
+/// Partition and format `tool_path`, after asserting on `assert_path`. For a
+/// block device the writer passes the held fd's /proc/self/fd/N as tool_path,
+/// so the tools operate on the very open that was checked — never on a
+/// re-resolved pathname.
+pub fn partition_and_format_on(
+    assert_path: &str,
+    tool_path: &str,
+    block: bool,
+    test_mode: bool,
+) -> Result<(u64, u64), CliErr> {
+    let _asserted = assert_writable_target_with(assert_path, block, test_mode, &real_meta)?;
+    let target = tool_path.to_string();
     system::run_opts(
         &[
             "sfdisk".into(),
@@ -2209,40 +2278,30 @@ pub fn write_windows(
     }
     {
         let held = HeldDevice::acquire(&plan.device, plan.block, plan.rdev)?;
-        // The FAT tools need a pathname; under the exclusive hold, re-check
-        // that the path still names the device we claimed.
-        if plan.block {
-            let now = real_meta(&plan.device).map_err(write_failed)?;
-            if now.rdev != plan.rdev {
-                return Err(refuse(format!(
-                    "{} changed since the safety checks (device identity mismatch); refusing",
-                    plan.device
-                )));
-            }
-        }
+        // Every destructive tool runs through the held open: /proc/self/fd/N
+        // for a block device (a pathname could be re-resolved to a replacement
+        // stick between check and write), the plain path for a test file.
+        let tool_path = held.device_path().unwrap_or_else(|| plan.device.clone());
+        held.check_rdev(plan.rdev)?;
         let _held = held;
         system::progress(45, "partitioning");
-        let (offset, _length) = partition_and_format(&plan.device, plan.block)?;
+        let (offset, _length) =
+            partition_and_format_on(&plan.device, &tool_path, plan.block, test_mode())?;
         system::progress(55, "copying files");
-        copy_tree(&root, &plan.device, offset)?;
-        let c = std::ffi::CString::new(plan.device.clone())
-            .map_err(|e| CliErr::Msg(format!("write failed: {e}")))?;
-        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
-        if fd < 0 {
-            return Err(write_failed(std::io::Error::last_os_error()));
-        }
-        let sync = unsafe { libc::fsync(fd) };
-        let sync_err = std::io::Error::last_os_error();
-        unsafe {
+        copy_tree(&root, &tool_path, offset)?;
+        // fsync/drop the held fd itself — no pathname reopen.
+        if let Some(f) = _held.file() {
+            let fd = f.as_raw_fd();
+            let sync = unsafe { libc::fsync(fd) };
+            let sync_err = std::io::Error::last_os_error();
             drop_cache(fd, &plan.device);
-            libc::close(fd);
-        }
-        if sync != 0 {
-            return Err(write_failed(sync_err));
+            if sync != 0 {
+                return Err(write_failed(sync_err));
+            }
         }
         if verify {
             system::progress(80, "verifying");
-            verify_tree(&root, &plan.device, offset)?;
+            verify_tree(&root, &tool_path, offset)?;
         }
     }
     if plan.block {
@@ -2282,15 +2341,6 @@ fn block_sigterm() {
 /// thread sigwaits for the signal and does the shutdown in normal thread context.
 fn start_sigterm_reaper() {
     block_sigterm();
-    // Own process group, so the group broadcast below can only ever reach this
-    // writer and the children it started — never a pipeline peer. (The GUI
-    // cancels via stdin EOF, not a terminal signal, so this changes nothing
-    // for the normal cancel path.)
-    unsafe {
-        if libc::getpgrp() != libc::getpid() {
-            libc::setpgid(0, 0);
-        }
-    }
     std::thread::spawn(|| unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -2298,10 +2348,11 @@ fn start_sigterm_reaper() {
         let mut sig = 0;
         libc::sigwait(&set, &mut sig);
         CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Signal the child tools (their mask is reset at spawn) and wait for
-        // them — but never reap them: each child's status belongs to the code
-        // that spawned it, so poll /proc instead of waitpid.
-        libc::killpg(0, libc::SIGTERM);
+        // Signal ONLY the child tools this writer spawned, by PID — never a
+        // process-group broadcast, which could reach unrelated processes that
+        // share the group. And never reap them: each child's exit status
+        // belongs to the code that spawned it, so poll /proc instead of waitpid.
+        system::signal_tracked_children(libc::SIGTERM);
         let deadline = std::time::Instant::now() + STOP_WAIT;
         while system::children_alive() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
@@ -2374,7 +2425,14 @@ pub fn cmd_write_root(args: &WriteArgs) -> Result<i32, CliErr> {
                 &args.confirm,
                 args.expect_id.as_deref(),
             )?;
-            write_raw(&plan.iso, &plan.device, plan.block, !args.no_verify)?;
+            write_raw_with(
+                &plan.iso,
+                &plan.device,
+                plan.block,
+                !args.no_verify,
+                test_mode(),
+                plan.size,
+            )?;
             if plan.block {
                 // The lock is gone, so the kernel can now see the new layout.
                 let _ = system::run(
@@ -3829,5 +3887,111 @@ mod review_fix_tests {
         // the by-uuid alias and the lsblk node resolved to the same device:
         // exactly one unmount for the one mountpoint
         assert_eq!(calls.borrow().len(), 1, "{:?}", calls.borrow());
+    }
+}
+
+#[cfg(test)]
+mod toctou_fix_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tuxutil-toctou-{}-{}-{}",
+                tag,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn held_device_exposes_its_fd_as_a_tool_path() {
+        // A regular file stands in for the block device (never a real /dev
+        // node): the held open must be usable as /proc/self/fd/N by tools.
+        let tmp = TempDir::new("fdpath");
+        let work = tmp.path().join(".work");
+        std::fs::create_dir_all(&work).unwrap();
+        let f = work.join("disk.img");
+        std::fs::write(&f, b"device-bytes").unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0).unwrap();
+        let fd_path = held.device_path().expect("block holds have a device_path");
+        // /proc/<pid>/fd/N, not /proc/self (that would resolve in the tool child)
+        let expected = format!("/proc/{}/fd/", std::process::id());
+        assert!(fd_path.starts_with(&expected), "{fd_path}");
+        // reading through the fd path yields the same file, not something else
+        let via_fd = std::fs::read(&fd_path).unwrap();
+        assert_eq!(via_fd, b"device-bytes");
+        // identity re-check: a wrong expected rdev is refused
+        let err = held.check_rdev(0xdeadbeef).unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("st_rdev mismatch"), "{m}"),
+            _ => panic!(),
+        }
+        held.check_rdev(0).unwrap();
+        // test files expose no device path
+        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0).unwrap();
+        assert!(held.device_path().is_none());
+    }
+
+    #[test]
+    fn write_raw_refuses_an_oversized_open_iso_before_writing_a_byte() {
+        // The ISO grew past the capacity the checks validated: refuse before
+        // any write, and the target stays untouched.
+        let tmp = TempDir::new("bound");
+        let work = tmp.path().join(".work");
+        std::fs::create_dir_all(&work).unwrap();
+        let iso = work.join("big.iso");
+        std::fs::write(&iso, vec![0xAB; 100]).unwrap();
+        let target = work.join("stick.img");
+        std::fs::write(&target, vec![0u8; 1000]).unwrap();
+        let before = std::fs::read(&target).unwrap();
+        let err = write_raw_with(
+            iso.to_str().unwrap(),
+            target.to_str().unwrap(),
+            false,
+            true,
+            true, // test mode
+            50,   // validated capacity: smaller than the 100-byte ISO
+        )
+        .unwrap_err();
+        match err {
+            CliErr::Msg(m) => assert!(
+                m.contains("refusing: ISO is 100 bytes but the target is 50 bytes"),
+                "{m}"
+            ),
+            _ => panic!(),
+        }
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            before,
+            "no byte was written"
+        );
+        // with the correct capacity the same write succeeds and verifies
+        write_raw_with(
+            iso.to_str().unwrap(),
+            target.to_str().unwrap(),
+            false,
+            true,
+            true,
+            1000,
+        )
+        .unwrap();
+        let got = std::fs::read(&target).unwrap();
+        assert_eq!(&got[..100], &vec![0xABu8; 100][..]);
     }
 }

@@ -397,6 +397,7 @@ fn write_raw_library_round_trip() {
         false,
         true,
         true, // test mode, explicit
+        payload.len() as u64,
     )
     .unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), payload);
@@ -633,6 +634,27 @@ fn fat_partition_copy_and_verify_on_an_image_file() {
         true, // test mode, explicit
     )
     .unwrap();
+    // the same, but every tool runs through the held open (/proc/self/fd/N),
+    // which is how the block-device path avoids re-resolving the pathname
+    {
+        use std::os::unix::io::AsRawFd;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&target)
+            .unwrap();
+        let fd_path = format!("/proc/{}/fd/{}", std::process::id(), held.as_raw_fd());
+        let (fd_offset, _) = tuxutil::flash::partition_and_format_on(
+            target.to_str().unwrap(),
+            &fd_path,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fd_offset, offset);
+        tuxutil::flash::copy_tree(&src, &fd_path, fd_offset).unwrap();
+        tuxutil::flash::verify_tree(&src, &fd_path, fd_offset).unwrap();
+    }
     assert!(length > 32 * 1024 * 1024);
     // Windows does not mount an EFI System Partition, so Setup would fail:
     // the single partition must be type "c", on a dos label.

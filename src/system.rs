@@ -601,6 +601,19 @@ pub fn children_alive() -> bool {
         .any(|pid| Path::new(&format!("/proc/{pid}")).exists())
 }
 
+/// The tracked child PIDs (a snapshot; the reaper signals exactly these).
+pub fn tracked_children() -> Vec<libc::pid_t> {
+    CHILDREN.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Signal exactly the tracked children — never a whole process group, which
+/// could reach unrelated processes sharing it.
+pub fn signal_tracked_children(sig: libc::c_int) {
+    for pid in tracked_children() {
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
 /// Children must not inherit this process's blocked signal mask: flash's cancel
 /// path blocks SIGTERM so it can sigwait for it, and a child that inherited the
 /// block would ignore the killpg that is supposed to stop it.
@@ -1169,6 +1182,33 @@ mod tests {
                 Err(RunError::NotFound(name)) => assert_eq!(name, "no-such-binary-xyz"),
                 other => panic!("expected NotFound, got {other:?}"),
             }
+        });
+    }
+
+    #[test]
+    fn tracked_children_are_signalable_by_pid_without_a_group_broadcast() {
+        // The flash cancel reaper signals exactly these PIDs (never killpg):
+        // register a real child, confirm it is tracked and alive, signal it,
+        // and confirm the owner still reaps it.
+        let _g = env_lock();
+        let tmp = TempDir::new("children");
+        // a CPU loop, like the query timeout stub: killed long before it ends
+        write_stub(
+            tmp.path(),
+            "stub-forever",
+            "i=0; while [ $i -lt 2000000000 ]; do i=$((i+1)); done",
+        );
+        with_path(tmp.path(), || {
+            let mut child = Command::new("stub-forever").spawn().unwrap();
+            register_child(child.id());
+            assert!(children_alive(), "the child must be tracked as alive");
+            assert_eq!(tracked_children(), vec![child.id() as libc::pid_t]);
+            signal_tracked_children(libc::SIGTERM);
+            // the OWNER reaps it: wait() must return the signal status
+            let status = child.wait().unwrap();
+            assert!(!status.success());
+            unregister_child(child.id());
+            assert!(!children_alive());
         });
     }
 

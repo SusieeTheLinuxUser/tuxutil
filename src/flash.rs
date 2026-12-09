@@ -29,10 +29,10 @@ pub fn canon(path: &str) -> String {
     if path.is_empty() {
         return path.to_string();
     }
-    match std::fs::canonicalize(path) {
-        Ok(p) => p.to_string_lossy().into_owned(),
-        Err(_) => {
-            // Like os.path.realpath falling back to normpath on error.
+    match realpath(path) {
+        Some(p) => p,
+        None => {
+            // Like os.path.realpath raising OSError (e.g. ELOOP) falling back to normpath.
             let p = Path::new(path);
             let abs = if p.is_absolute() {
                 p.to_path_buf()
@@ -41,6 +41,45 @@ pub fn canon(path: &str) -> String {
             };
             normalize(&abs)
         }
+    }
+}
+
+/// os.path.realpath: resolve symlinks component by component (parents first),
+/// succeeding even when the final target does not exist — std::fs::canonicalize
+/// would fail on it, and a dangling symlink into /dev must still resolve for
+/// is_under_dev. None on a symlink loop (ELOOP).
+fn realpath(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(p)
+    };
+    resolve(&abs, 0)
+}
+
+fn resolve(path: &Path, links: usize) -> Option<String> {
+    // Resolve the parent chain first, so an intermediate symlink (say
+    // /tmp/link -> /dev) is expanded before the final component is inspected.
+    let base = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Path::new(&resolve(parent, links)?).join(name),
+        _ => path.to_path_buf(), // the root
+    };
+    match std::fs::symlink_metadata(&base) {
+        Ok(md) if md.file_type().is_symlink() => {
+            if links > 40 {
+                return None; // ELOOP
+            }
+            let target = std::fs::read_link(&base).ok()?;
+            let joined = if target.is_absolute() {
+                target
+            } else {
+                base.parent().unwrap_or(Path::new("/")).join(&target)
+            };
+            resolve(&joined, links + 1)
+        }
+        // Exists, or missing final component: keep it literally (non-strict realpath).
+        _ => Some(normalize(&base)),
     }
 }
 
@@ -788,20 +827,9 @@ pub fn is_under_work(path: &str) -> bool {
     canon(path).split('/').any(|part| part == ".work")
 }
 
-/// Like Path::resolve() without requiring the file to exist.
+/// Like Path::resolve() (strict=False): realpath, tolerating a missing target.
 fn resolve_like(path: &str) -> String {
-    match std::fs::canonicalize(path) {
-        Ok(p) => p.to_string_lossy().into_owned(),
-        Err(_) => {
-            let p = Path::new(path);
-            let abs = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                std::env::current_dir().unwrap_or_default().join(p)
-            };
-            normalize(&abs)
-        }
-    }
+    canon(path)
 }
 
 pub fn disks_holding_path(
@@ -1247,10 +1275,14 @@ fn assert_writable_target_with(
     meta: &dyn Fn(&str) -> std::io::Result<DeviceMeta>,
 ) -> Result<String, CliErr> {
     let real = canon(path);
+    let under_dev = is_under_dev(&real);
+    // Before stat: a /dev path must be refused even when it does not exist.
+    if test_mode && (block || under_dev) {
+        return Err(refuse("test mode cannot target /dev".to_string()));
+    }
     let info =
         meta(&real).map_err(|e| CliErr::Msg(format!("write failed: cannot stat {path}: {e}")))?;
-    let under_dev = is_under_dev(&real);
-    if test_mode && (block || under_dev || info.block) {
+    if test_mode && info.block {
         return Err(refuse("test mode cannot target /dev".to_string()));
     }
     if block {
@@ -3066,6 +3098,48 @@ mod writer_tests {
             CliErr::Msg(m) => assert!(m.contains("test mode cannot target /dev"), "{m}"),
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn canon_resolves_symlinks_like_realpath() {
+        let tmp = TempDir::new("realpath");
+        // a dangling symlink into /dev still resolves (CI runners have no such
+        // /dev node; fs::canonicalize would fail and is_under_dev would miss it)
+        let link = tmp.path().join("stick");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/dev/does-not-exist-xyz", &link).unwrap();
+        assert_eq!(canon(link.to_str().unwrap()), "/dev/does-not-exist-xyz");
+        assert!(is_under_dev(link.to_str().unwrap()));
+        // an intermediate symlink is expanded too
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let dirlink = tmp.path().join("dirlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &dirlink).unwrap();
+        assert_eq!(
+            canon(dirlink.join("sub/f.txt").to_str().unwrap()),
+            real.join("sub/f.txt").to_str().unwrap().to_string()
+        );
+        // a relative symlink target resolves against the link's parent
+        let rel = tmp.path().join("rel");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("real", &rel).unwrap();
+        assert_eq!(
+            canon(rel.to_str().unwrap()),
+            real.to_str().unwrap().to_string()
+        );
+        // a symlink loop falls back to normpath, like realpath's OSError path
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&b, &a).unwrap();
+            std::os::unix::fs::symlink(&a, &b).unwrap();
+        }
+        assert_eq!(canon(a.to_str().unwrap()), a.to_str().unwrap());
+        // plain paths are unchanged
+        assert_eq!(canon("/dev/../dev/sda"), "/dev/sda");
+        assert_eq!(canon(""), "");
     }
 
     #[test]

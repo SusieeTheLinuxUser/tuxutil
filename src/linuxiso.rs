@@ -7,8 +7,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use serde_json::{json, Value};
 
@@ -159,6 +161,113 @@ fn reexec_status(code: i32, cmd: Vec<String>) -> Result<i32, CliErr> {
     } else {
         Err(CliErr::Run(system::RunError::Failed { code, cmd }))
     }
+}
+
+/// The namespace job's pid, so a Ctrl+C handler can stop that process group.
+static NAMESPACE_PID: AtomicI32 = AtomicI32::new(0);
+static NAMESPACE_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_namespace_interrupt(_sig: i32) {
+    NAMESPACE_INTERRUPTED.store(true, Ordering::Relaxed);
+    // Negative pid: the job was started in its own process group.
+    if let Some(group) = interrupt_target(NAMESPACE_PID.load(Ordering::Relaxed)) {
+        unsafe {
+            libc::kill(group, libc::SIGKILL);
+        }
+    }
+}
+
+/// Process-group id to signal. `None` when no job is running.
+fn interrupt_target(pid: i32) -> Option<i32> {
+    if pid > 1 {
+        Some(-pid)
+    } else {
+        None
+    }
+}
+
+struct JobStatus {
+    code: i32,
+    interrupted: bool,
+}
+
+/// Ctrl+C exits 130 after the job has been reaped. Any other status is the child's.
+fn job_status(interrupted: bool, child_code: i32) -> JobStatus {
+    if interrupted {
+        JobStatus {
+            code: 130,
+            interrupted: true,
+        }
+    } else {
+        JobStatus {
+            code: child_code,
+            interrupted: false,
+        }
+    }
+}
+
+fn arm_namespace_interrupt(pid: i32) -> Option<libc::sigaction> {
+    NAMESPACE_INTERRUPTED.store(false, Ordering::Relaxed);
+    NAMESPACE_PID.store(pid, Ordering::Relaxed);
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_namespace_interrupt as *const () as libc::sighandler_t;
+        action.sa_flags = 0;
+        libc::sigemptyset(&mut action.sa_mask);
+        let mut previous: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGINT, &action, &mut previous) == 0 {
+            Some(previous)
+        } else {
+            NAMESPACE_PID.store(0, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+fn disarm_namespace_interrupt(previous: Option<libc::sigaction>) {
+    NAMESPACE_PID.store(0, Ordering::Relaxed);
+    if let Some(previous) = previous {
+        unsafe {
+            libc::sigaction(libc::SIGINT, &previous, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Run the unshare job in its own process group and wait for it.
+/// Ctrl+C stops that group, then the caller removes the scratch directory.
+fn run_namespace(cmd: &[String], extra_env: &[(&str, &str)]) -> Result<JobStatus, CliErr> {
+    let line = format!("$ {}", system::shell_join(cmd));
+    crate::outln!("{line}");
+    let _ = std::io::stdout().flush();
+    if system::dry_run() {
+        return Ok(job_status(false, 0));
+    }
+    let mut command = Command::new(&cmd[0]);
+    command.args(&cmd[1..]).process_group(0);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CliErr::Run(system::RunError::NotFound(cmd[0].clone())));
+        }
+        Err(_) => {
+            return Err(CliErr::Run(system::RunError::Failed {
+                code: 1,
+                cmd: cmd.to_vec(),
+            }));
+        }
+    };
+    let armed = arm_namespace_interrupt(child.id() as i32);
+    let status = child.wait();
+    disarm_namespace_interrupt(armed);
+    let interrupted = NAMESPACE_INTERRUPTED.swap(false, Ordering::Relaxed);
+    let code = match status {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(_) => 1,
+    };
+    Ok(job_status(interrupted, code))
 }
 
 fn absolute_dir(path: &Path) -> PathBuf {
@@ -437,26 +546,29 @@ pub fn cmd_build(args: &BuildCli) -> Result<i32, CliErr> {
                 cmd.push("--dry-run".into());
             }
             cmd.extend(build_inner_argv(args));
-            // The child is this binary under unshare. Its exit status is the build's
-            // status (127 for a missing tool), not a generic failure.
-            match system::run_opts(
+            // The child is this binary under unshare, in its own process group.
+            // Its exit status is the build's status (127 for a missing tool).
+            // Ctrl+C stops that group before the scratch directory is removed.
+            let status = run_namespace(
                 &cmd,
-                false,
-                false,
-                None,
                 &[
                     ("TUXUTIL_LINUXISO_INNER", "1"),
                     ("TUXUTIL_LINUXISO_SCRATCH", &scratch_s),
                 ],
-            ) {
-                Ok(out) => reexec_status(out.code, cmd),
-                Err(err) => Err(CliErr::Run(err)),
-            }
+            )?;
+            Ok((status, cmd))
         })();
         if std::env::var("TUXUTIL_LINUXISO_KEEP").ok().as_deref() != Some("1") {
             scrub(&scratch);
         }
-        return outcome;
+        return match outcome {
+            Ok((status, _)) if status.interrupted => {
+                eprintln!("Interrupted.");
+                Ok(130)
+            }
+            Ok((status, cmd)) => reexec_status(status.code, cmd),
+            Err(err) => Err(err),
+        };
     }
     if system::dry_run() {
         return Ok(0);
@@ -2375,6 +2487,30 @@ fn read_all_text(path: &Path) -> Result<String, CliErr> {
     Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
+/// Search a file for `needle` without reading it all into memory.
+fn file_contains(path: &Path, needle: &[u8]) -> Result<bool, CliErr> {
+    if needle.is_empty() {
+        return Ok(false);
+    }
+    let mut file = std::fs::File::open(path).map_err(io_err)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hold = Vec::new();
+    loop {
+        let n = file.read(&mut buf).map_err(io_err)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        hold.extend_from_slice(&buf[..n]);
+        if hold.windows(needle.len()).any(|window| window == needle) {
+            return Ok(true);
+        }
+        let keep = needle.len() - 1;
+        if hold.len() > keep {
+            hold.drain(..hold.len() - keep);
+        }
+    }
+}
+
 /// The checksum manifest is rewritten in full. A truncated read would drop
 /// entries for files that did not change.
 fn read_manifest(iso: &Path, inner: &str) -> Result<String, CliErr> {
@@ -2796,8 +2932,10 @@ fn unpack_erofs(image: &Path, dest: &Path) -> Result<(), CliErr> {
         scrub(dest);
     }
     std::fs::create_dir_all(dest).map_err(io_err)?;
-    // ponytail: fsck.erofs turns device nodes into regular files in a user
-    // namespace. Live boot mounts devtmpfs on /dev, which hides them.
+    // A skipped device node is not a failure: fsck.erofs treats that as
+    // -ECANCELED and still exits 0. Exit 1 is a fatal extract, even when
+    // `etc` was created before the failure. Live boot mounts devtmpfs on
+    // /dev, which hides any device nodes this namespace could not create.
     linux_run(
         &argv(&[
             "fsck.erofs",
@@ -2806,7 +2944,7 @@ fn unpack_erofs(image: &Path, dest: &Path) -> Result<(), CliErr> {
             "--overwrite",
             &path_str(image)?,
         ]),
-        &[0, 1],
+        &[0],
         false,
         &[],
     )?;
@@ -3641,8 +3779,11 @@ fn metadata_and_boot_with(
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        let data = std::fs::read(&dest).map_err(io_err)?;
-        if is_fat(&data) {
+        // FAT is identified from its header. A multi-gigabyte efi.img is not
+        // loaded just to decide that, and other binaries are scanned only when
+        // the volume label is changing.
+        let header = read_prefix(&dest, 0x60).map_err(io_err)?;
+        if is_fat(&header) {
             if patch_fat(
                 &dest,
                 label,
@@ -3655,29 +3796,32 @@ fn metadata_and_boot_with(
             }
             continue;
         }
-        if is_boot_config(path) && !data.iter().take(200).any(|b| *b == 0) {
-            let text = String::from_utf8_lossy(&data);
-            let updated = patch_boot_text(
-                &text,
-                &BootEdit {
-                    old_label: label,
-                    new_label,
-                    kernel_args,
-                    timeout: args.default_timeout,
-                    kind: boot_kind(path),
-                    hostname: &args.hostname,
-                },
-            );
-            if updated != text {
-                std::fs::write(&dest, updated).map_err(io_err)?;
-                upsert(&mut iso_to_host, path, dest);
+        if is_boot_config(path) {
+            let sample = read_prefix(&dest, 200).map_err(io_err)?;
+            if !sample.contains(&0) {
+                let text = read_all_text(&dest)?;
+                let updated = patch_boot_text(
+                    &text,
+                    &BootEdit {
+                        old_label: label,
+                        new_label,
+                        kernel_args,
+                        timeout: args.default_timeout,
+                        kind: boot_kind(path),
+                        hostname: &args.hostname,
+                    },
+                );
+                if updated != text {
+                    std::fs::write(&dest, updated).map_err(io_err)?;
+                    upsert(&mut iso_to_host, path, dest);
+                }
             }
             continue;
         }
         if !new_label.is_empty()
             && !label.is_empty()
             && new_label != label
-            && data.windows(label.len()).any(|w| w == label.as_bytes())
+            && file_contains(&dest, label.as_bytes())?
         {
             // ponytail: a binary can't be resized safely, so this entry may not boot.
             warn(&format!(
@@ -4066,6 +4210,33 @@ mod tests {
         assert!(!abs.to_string_lossy().starts_with('-'));
         assert_eq!(fat_timeout("::/EFI/BOOT/grub.cfg", Some(5)), Some(5));
         assert_eq!(fat_timeout("::/README.txt", Some(5)), None);
+        let stopped = job_status(true, 0);
+        assert!(stopped.interrupted && stopped.code == 130);
+        let finished = job_status(false, 7);
+        assert!(!finished.interrupted && finished.code == 7);
+        assert_eq!(interrupt_target(0), None);
+        assert_eq!(interrupt_target(4321), Some(-4321));
+        let image = tempdir("bootimg");
+        let img = image.0.join("efi.img");
+        let mut bytes = vec![0u8; 200_000];
+        bytes[0x52..0x58].copy_from_slice(b"XXXXXX");
+        let label_at = bytes.len() - 8;
+        bytes[label_at..].copy_from_slice(b"OLDLABEL");
+        std::fs::write(&img, &bytes).unwrap();
+        assert!(!is_fat(&read_prefix(&img, 0x60).unwrap()));
+        assert!(file_contains(&img, b"OLDLABEL").unwrap());
+        assert!(!file_contains(&img, b"NOLABEL").unwrap());
+        let mut span = vec![0u8; 64 * 1024 + 4];
+        span[64 * 1024 - 2..64 * 1024 + 2].copy_from_slice(b"ABCD");
+        let span_path = image.0.join("span.bin");
+        std::fs::write(&span_path, &span).unwrap();
+        assert!(file_contains(&span_path, b"ABCD").unwrap());
+        let fat = image.0.join("fat.img");
+        let mut header = vec![0u8; 0x60];
+        header[0x52..0x58].copy_from_slice(b"FAT32 ");
+        header.extend(std::iter::repeat_n(0xff, 100_000));
+        std::fs::write(&fat, &header).unwrap();
+        assert!(is_fat(&read_prefix(&fat, 0x60).unwrap()));
 
         let root = tempdir("guest");
         std::fs::create_dir_all(root.join("usr/lib")).unwrap();

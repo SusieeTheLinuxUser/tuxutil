@@ -300,6 +300,106 @@ fn low_free_space_is_rejected_before_unshare() {
 }
 
 #[test]
+fn erofs_extract_failure_does_not_repack() {
+    let fx = Fixture::new("erofs");
+    let record = r#"echo "$0" >> "$TUXUTIL_STUB_DIR/ran.txt"; exit 0"#;
+    for name in [
+        "unsquashfs",
+        "mksquashfs",
+        "newuidmap",
+        "newgidmap",
+        "mdir",
+        "mcopy",
+        "mkfs.erofs",
+    ] {
+        fx.stub(name, record);
+    }
+    fx.stub(
+        "unshare",
+        r#"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --propagation) shift 2 ;;
+    --map-auto|--map-root-user|--mount|--fork|--pid|--mount-proc) shift ;;
+    *) exec "$@" ;;
+  esac
+done
+exit 1
+"#,
+    );
+    fx.stub(
+        "xorriso",
+        r#"
+args="$*"
+case "$args" in
+  *report_lba*)
+    printf '%s\n' 'File data lba: 0 , 0 ,'
+    exit 0
+    ;;
+  *-find*)
+    printf '%s\n' '/arch/x86_64/airootfs.erofs'
+    exit 0
+    ;;
+  *pvd_info*)
+    printf '%s\n' "Volume id: 'ARCH'"
+    exit 0
+    ;;
+  *osirrox*)
+    dest=
+    for a in "$@"; do dest=$a; done
+    /bin/cp "$TUXUTIL_STUB_DIR/root.erofs" "$dest"
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+    );
+    fx.stub(
+        "fsck.erofs",
+        r#"
+echo fsck.erofs >> "$TUXUTIL_STUB_DIR/ran.txt"
+extract=
+for arg in "$@"; do
+  case "$arg" in
+    --extract=*) extract=${arg#--extract=} ;;
+  esac
+done
+mkdir -p "$extract/etc"
+exit 1
+"#,
+    );
+    let mut bytes = vec![0u8; 4096];
+    bytes[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
+    std::fs::write(fx.dir.join("root.erofs"), &bytes).unwrap();
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, &bytes).unwrap();
+    let out = fx.run_env(
+        &[
+            "linuxiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            fx.dir.join("out.iso").to_str().unwrap(),
+        ],
+        false,
+        &[("TUXUTIL_LINUXISO_FREE_BYTES", "9999999999999")],
+    );
+    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
+    let ran = std::fs::read_to_string(fx.dir.join("ran.txt")).unwrap_or_default();
+    assert!(
+        ran.contains("fsck.erofs"),
+        "extract did not run:\n{ran}\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        !ran.contains("mkfs.erofs"),
+        "repack started after a failed extract:\n{ran}\n{}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn build_rejects_control_characters_and_a_missing_iso() {
     let fx = Fixture::new("reject");
     let iso = fx.dir.join("in.iso");

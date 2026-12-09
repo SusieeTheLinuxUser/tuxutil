@@ -167,6 +167,10 @@ enum LinuxisoCommands {
         json: bool,
     },
     /// build a customized ISO
+    ///
+    /// A repeated scalar flag keeps the last value, as argparse does.
+    /// `--add-pkg`, `--remove-pkg`, and `--kernel-arg` still accumulate.
+    #[command(args_override_self = true)]
     Build {
         iso: String,
         /// output ISO path
@@ -771,6 +775,63 @@ mod tests {
             "--compression=",
         ]);
         assert!(empty.is_err(), "an explicit empty compression is rejected");
+        let repeated = Cli::try_parse_from([
+            "tuxutil",
+            "linuxiso",
+            "build",
+            "in.iso",
+            "-o",
+            "first.iso",
+            "-o",
+            "out.iso",
+            "--compression=gzip",
+            "--compression=zstd",
+            "--add-pkg=a",
+            "--add-pkg=b",
+            "--label=ONE",
+            "--label=TWO",
+        ])
+        .expect("the last valid scalar wins");
+        match repeated.command {
+            Some(Commands::Linuxiso {
+                command:
+                    LinuxisoCommands::Build {
+                        output,
+                        compression,
+                        add_pkg,
+                        label,
+                        ..
+                    },
+            }) => {
+                assert_eq!(output, "out.iso");
+                assert_eq!(compression.as_deref(), Some("zstd"));
+                assert_eq!(add_pkg, vec!["a".to_string(), "b".to_string()]);
+                assert_eq!(label, "TWO");
+            }
+            _ => panic!("expected linuxiso build"),
+        }
+        let omitted =
+            Cli::try_parse_from(["tuxutil", "linuxiso", "build", "in.iso", "-o", "out.iso"]);
+        match omitted.expect("omitted compression").command {
+            Some(Commands::Linuxiso {
+                command: LinuxisoCommands::Build { compression, .. },
+            }) => assert_eq!(compression, None),
+            _ => panic!("expected linuxiso build"),
+        }
+        let replaced_invalid = Cli::try_parse_from([
+            "tuxutil",
+            "linuxiso",
+            "build",
+            "in.iso",
+            "-o",
+            "out.iso",
+            "--compression=gzip",
+            "--compression=bzip2",
+        ]);
+        assert!(
+            replaced_invalid.is_err(),
+            "a later invalid compression is still rejected"
+        );
     }
 
     #[test]

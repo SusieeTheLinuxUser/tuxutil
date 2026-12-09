@@ -696,7 +696,7 @@ pub(crate) fn spawn_tracked(command: &mut Command) -> std::io::Result<Child> {
 
 /// Children must not inherit this process's blocked signal mask: flash's cancel
 /// path blocks SIGTERM so it can sigwait for it, and a child that inherited the
-/// block would ignore the killpg that is supposed to stop it.
+/// block would ignore the SIGTERM that is supposed to stop it.
 pub(crate) fn reset_sigmask(command: &mut Command) {
     // LOCK_BLOCK_DEVICE=1 would make sfdisk try to take the block-device lock
     // this process already holds on the target and hang; never let it reach a child.

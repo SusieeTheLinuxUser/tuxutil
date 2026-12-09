@@ -1413,14 +1413,17 @@ fn assert_writable_target_with(
     Ok(real)
 }
 
-/// Kernel check, then keep udev and desktop automounters away while writing.
-/// O_EXCL fails with EBUSY if anything still holds the disk, including an md,
-/// LVM or btrfs member that no lsblk mountpoint shows. udev skips probing a
-/// disk under an exclusive BSD lock, so a half-written stick is not automounted.
+/// Kernel check, then keep other writers away while writing. A first
+/// O_RDWR|O_EXCL probe fails with EBUSY if anything still holds an exclusive
+/// claim on the disk (md, LVM, btrfs member — things no lsblk mountpoint
+/// shows). The hold itself is a NON-exclusive O_RDWR fd plus flock: the
+/// external tools (mkfs.vfat opens its target O_RDWR|O_EXCL) must be able to
+/// open the same device through /proc/<pid>/fd/N, which an exclusive claim
+/// would refuse with EBUSY.
 #[derive(Debug)]
 pub struct HeldDevice {
-    // One O_RDWR|O_EXCL fd, flocked: the kernel check, the automounter lock and
-    // all destructive I/O go through this same open, so a device swapped onto
+    // One flocked O_RDWR fd: the kernel probe, the automounter lock and all
+    // destructive I/O go through this same open, so a device swapped onto
     // the path after the checks cannot be claimed or written by mistake.
     file: Option<std::fs::File>,
 }
@@ -1432,27 +1435,51 @@ impl HeldDevice {
         }
         let c =
             std::ffi::CString::new(path).map_err(|e| CliErr::Msg(format!("write failed: {e}")))?;
-        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_EXCL) };
-        if fd < 0 {
+        // Probe: an exclusive open only succeeds when nothing else claims the
+        // device, so a still-mounted or member disk is refused right here.
+        let probe = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_EXCL) };
+        if probe < 0 {
             return Err(refuse(format!(
                 "{path} is in use: {}",
                 std::io::Error::last_os_error()
             )));
         }
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(probe, &mut st) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(probe) };
+            return Err(write_failed(err));
+        }
+        if expect_rdev != 0 && st.st_rdev as u64 != expect_rdev {
+            unsafe { libc::close(probe) };
+            return Err(refuse(format!(
+                "{path} changed since the safety checks (device identity mismatch); refusing"
+            )));
+        }
+        unsafe { libc::close(probe) };
+        // The hold: non-exclusive so the child tools can reopen the device
+        // through this fd, flocked so cooperative writers stay out.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
+        if fd < 0 {
+            return Err(refuse(format!(
+                "{path} cannot be opened for writing: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // Bind THIS open to the device the safety checks approved.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd, &mut st) } != 0 {
             let err = std::io::Error::last_os_error();
             unsafe { libc::close(fd) };
             return Err(write_failed(err));
         }
-        // Bind the open to the device the safety checks approved.
         if expect_rdev != 0 && st.st_rdev as u64 != expect_rdev {
             unsafe { libc::close(fd) };
             return Err(refuse(format!(
                 "{path} changed since the safety checks (device identity mismatch); refusing"
             )));
         }
-        if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let err = std::io::Error::last_os_error();
             unsafe { libc::close(fd) };
             return Err(refuse(format!("{path} is in use: {err}")));
@@ -1504,15 +1531,19 @@ fn fd_is_block(fd: libc::c_int) -> bool {
     }
 }
 
-fn drop_cache(fd: libc::c_int, path: &str) {
+// BLKFLSBUF, _IO(0x12, 97) — not exposed by the libc crate.
+const BLKFLSBUF: libc::c_ulong = 0x1261;
+
+/// Drop the page cache for this open. On a block device also flush the kernel's
+/// buffer cache through the fd itself (ioctl), never by re-resolving a path.
+fn drop_cache(fd: libc::c_int) {
     unsafe {
         libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
     }
-    if fd_is_block(fd) && system::which("blockdev").is_some() {
-        let _ = system::query(
-            &["blockdev".into(), "--flushbufs".into(), path.into()],
-            Duration::from_secs(15),
-        );
+    if fd_is_block(fd) {
+        unsafe {
+            libc::ioctl(fd, BLKFLSBUF);
+        }
     }
 }
 
@@ -1602,30 +1633,8 @@ impl Read for FdReader<'_> {
 }
 
 /// Raw write in 1 MiB blocks, sha256 read-back verify unless `verify` is false.
-pub fn write_raw(iso: &str, target: &str, block: bool, verify: bool) -> Result<(), CliErr> {
-    let target_size = if block {
-        u64::MAX // block capacity comes from lsblk in prepare; cmd_write_root passes plan.size
-    } else {
-        std::fs::metadata(target).map_err(write_failed)?.len()
-    };
-    let expect_rdev = if block {
-        real_meta(target).map_err(write_failed)?.rdev
-    } else {
-        0
-    };
-    write_raw_with(
-        iso,
-        target,
-        block,
-        verify,
-        test_mode(),
-        target_size,
-        expect_rdev,
-    )
-}
-
-/// Same, with test mode and the approved device identity passed explicitly so
-/// tests need no process env changes. `target_size` is the capacity the checks
+/// Test mode and the approved device identity are passed explicitly so tests
+/// need no process env changes. `target_size` is the capacity the checks
 /// validated; the open image's size is re-validated against it before a single
 /// byte is written. `expect_rdev` is the st_rdev the checks approved (0 for a
 /// regular file): the write binds its open fd to that identity.
@@ -1709,7 +1718,7 @@ pub fn write_raw_with(
             return Err(write_failed(std::io::Error::last_os_error()));
         }
         if verify {
-            drop_cache(dst.as_raw_fd(), target);
+            drop_cache(dst.as_raw_fd());
             system::progress(75, "verifying");
             let readback = match held.file() {
                 Some(f) => sha256_reader(
@@ -2367,7 +2376,7 @@ pub fn write_windows(
     }
     {
         let held = HeldDevice::acquire(&plan.device, plan.block, plan.rdev)?;
-        // Every destructive tool runs through the held open: /proc/self/fd/N
+        // Every destructive tool runs through the held open: /proc/<pid>/fd/N
         // for a block device (a pathname could be re-resolved to a replacement
         // stick between check and write), the plain path for a test file.
         let tool_path = held.device_path().unwrap_or_else(|| plan.device.clone());
@@ -2383,7 +2392,7 @@ pub fn write_windows(
             let fd = f.as_raw_fd();
             let sync = unsafe { libc::fsync(fd) };
             let sync_err = std::io::Error::last_os_error();
-            drop_cache(fd, &plan.device);
+            drop_cache(fd);
             if sync != 0 {
                 return Err(write_failed(sync_err));
             }
@@ -2444,6 +2453,15 @@ fn start_sigterm_reaper() {
         let deadline = std::time::Instant::now() + STOP_WAIT;
         while system::children_alive() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
+        }
+        // A tool that ignored SIGTERM must not keep writing after we exit and
+        // drop the lock: escalate to SIGKILL and give it a moment to die.
+        if system::children_alive() {
+            system::signal_tracked_children(libc::SIGKILL);
+            let kill_deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while system::children_alive() && std::time::Instant::now() < kill_deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         if let Ok(mut guard) = SCRATCH_DIR.lock() {
             if let Some(dir) = guard.take() {
@@ -2530,8 +2548,12 @@ pub fn cmd_write_root(args: &WriteArgs) -> Result<i32, CliErr> {
         }
     })();
     if cancelled() {
-        // A cancel won the race with a failing step: still exit 143.
-        std::process::exit(143);
+        // The reaper owns exit(143) and the scratch cleanup; park here so this
+        // thread cannot exit first and leak the scratch dir. CANCELLED is only
+        // ever set by the reaper, which always exits the process.
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
     }
     result?;
     Ok(0)

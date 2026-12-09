@@ -1438,7 +1438,7 @@ fn patch_boot_text(text: &str, edit: &BootEdit<'_>) -> String {
         && edit.old_label != edit.new_label
         && text.contains(edit.old_label)
     {
-        text = replace_volume_label(&text, edit.old_label, edit.new_label);
+        text = replace_volume_label(&text, edit.old_label, edit.new_label, edit.kind);
     }
     // Our changes invalidate the media checksum, and on Fedora the default entry
     // halts the boot when that check fails.
@@ -1458,15 +1458,31 @@ fn patch_boot_text(text: &str, edit: &BootEdit<'_>) -> String {
     text
 }
 
-fn boot_quote(value: &str) -> String {
-    if value
+/// Serialize a value in its boot-config quoting context. GRUB expands `$`
+/// inside and outside double quotes, so for grub a label's dollar signs are
+/// backslash-escaped; the other boot kinds treat `$` literally.
+fn boot_quote(value: &str, kind: &str) -> String {
+    let grub = kind == "grub";
+    let quote = value
         .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
-    {
-        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        value.to_string()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+    if !quote && !grub {
+        return value.to_string();
     }
+    let mut out = String::new();
+    if quote {
+        out.push('"');
+    }
+    for ch in value.chars() {
+        if ch == '\\' || ch == '"' || (grub && ch == '$') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    if quote {
+        out.push('"');
+    }
+    out
 }
 
 fn label_boundary(text: &str, start: usize, len: usize) -> bool {
@@ -1480,11 +1496,11 @@ fn label_boundary(text: &str, start: usize, len: usize) -> bool {
 /// Replace a volume label without splitting a new label that contains spaces.
 /// A quoted source label is replaced as one argument. An unquoted source label
 /// is quoted when the new text needs it.
-fn replace_volume_label(text: &str, old: &str, new: &str) -> String {
+fn replace_volume_label(text: &str, old: &str, new: &str, kind: &str) -> String {
     if old.is_empty() || new.is_empty() || old == new || !text.contains(old) {
         return text.to_string();
     }
-    let replacement = boot_quote(new);
+    let replacement = boot_quote(new, kind);
     let mut out = String::new();
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -1708,19 +1724,41 @@ fn append_cmdline(body: &str, args: &[String]) -> String {
     }
 }
 
+/// A standalone, unquoted `--` (or `---`) separates kernel arguments from the
+/// rest. Quoted and escaped text is part of a value, so `test="a -- b"` does
+/// not contain a separator.
 fn separator_at(body: &str) -> Option<usize> {
     let bytes = body.as_bytes();
     let mut i = 0;
+    let mut single = false;
+    let mut double = false;
     while i < bytes.len() {
-        let boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
-        if boundary && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            let mut end = i + 2;
-            if end < bytes.len() && bytes[end] == b'-' {
-                end += 1;
-            }
-            let fourth = end < bytes.len() && bytes[end] == b'-';
-            if !fourth && (end == bytes.len() || bytes[end].is_ascii_whitespace()) {
-                return Some(i);
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if !double && b == b'\'' {
+            single = !single;
+            i += 1;
+            continue;
+        }
+        if !single && b == b'"' {
+            double = !double;
+            i += 1;
+            continue;
+        }
+        if !single && !double {
+            let boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            if boundary && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                let mut end = i + 2;
+                if end < bytes.len() && bytes[end] == b'-' {
+                    end += 1;
+                }
+                let fourth = end < bytes.len() && bytes[end] == b'-';
+                if !fourth && (end == bytes.len() || bytes[end].is_ascii_whitespace()) {
+                    return Some(i);
+                }
             }
         }
         i += 1;
@@ -1936,7 +1974,10 @@ fn take_nonspace(text: &str) -> Option<(&str, &str)> {
 fn md5_key(rel: &str) -> String {
     let rel = rel.trim();
     let rel = rel.strip_prefix('*').unwrap_or(rel);
-    let rel = rel.trim_start_matches(['.', '/']);
+    // Only the "./" path prefix goes. Dots that belong to the filename stay, so
+    // ./.grub.cfg and ./grub.cfg are distinct manifest rows.
+    let rel = rel.strip_prefix("./").unwrap_or(rel);
+    let rel = rel.strip_prefix('/').unwrap_or(rel);
     format!("/{rel}")
 }
 
@@ -2157,9 +2198,15 @@ fn nested_list_argv(offset: u64, iso: &str) -> Vec<String> {
 }
 
 fn listing_has_hostname(listing: &str) -> bool {
-    listing
-        .lines()
-        .any(|line| line.trim_end().ends_with("etc/hostname"))
+    listing.lines().any(|line| {
+        // A symlink row names its target after " -> "; the entry path before it
+        // is what decides whether this layer ships /etc/hostname.
+        let entry = match line.find(" -> ") {
+            Some(at) => &line[..at],
+            None => line,
+        };
+        entry.trim_end().ends_with("etc/hostname")
+    })
 }
 
 fn miso_scan(upper: &[String], mut accept: impl FnMut(&str) -> bool) -> Option<&str> {
@@ -2334,11 +2381,26 @@ fn list_iso_files(iso: &Path) -> Result<Vec<String>, CliErr> {
         .collect())
 }
 
-fn volume_label(iso: &Path) -> Result<String, CliErr> {
-    let iso_s = path_str(iso)?;
-    let out = probe(&argv(&["xorriso", "-indev", &iso_s, "-pvd_info"]), &[])?;
+/// A failed probe must not parse as an empty label: both boot editors would
+/// then skip the old-label rewrite while the rebuild still sets the new label.
+fn pvd_label(code: i32, stdout: &str, stderr: &str) -> Result<String, CliErr> {
+    if code != 0 {
+        let blob = if !stderr.trim().is_empty() {
+            stderr
+        } else if !stdout.trim().is_empty() {
+            stdout
+        } else {
+            "xorriso failed"
+        };
+        let line = blob
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or("xorriso failed to read the volume label");
+        return Err(die(line.to_string()));
+    }
     let mut found = String::new();
-    for line in format!("{}\n{}", out.stdout, out.stderr).lines() {
+    for line in format!("{stdout}\n{stderr}").lines() {
         if !line.to_lowercase().contains("volume id") || !line.contains(':') {
             continue;
         }
@@ -2351,6 +2413,12 @@ fn volume_label(iso: &Path) -> Result<String, CliErr> {
         }
     }
     Ok(found)
+}
+
+fn volume_label(iso: &Path) -> Result<String, CliErr> {
+    let iso_s = path_str(iso)?;
+    let out = probe(&argv(&["xorriso", "-indev", &iso_s, "-pvd_info"]), &[])?;
+    pvd_label(out.code, &out.stdout, &out.stderr)
 }
 
 fn extract_file(iso: &Path, inner: &str, dest: &Path) -> Result<(), CliErr> {
@@ -2465,6 +2533,10 @@ fn primary_kind(iso: &Path, paths: &[String]) -> Result<String, CliErr> {
 }
 
 const SMALL_READ_LIMIT: usize = 2_000_000;
+/// Boot configs are edited as whole text (and `patch_boot_text` copies again),
+/// so a file above this documented limit is rejected before its buffer is
+/// allocated instead of being read and then truncated.
+const BOOT_CONFIG_EDIT_LIMIT: usize = 1_000_000;
 
 /// Read at most `limit` bytes. A file named like a boot config can be huge.
 fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -2485,6 +2557,18 @@ fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
 fn read_all_text(path: &Path) -> Result<String, CliErr> {
     let data = std::fs::read(path).map_err(io_err)?;
     Ok(String::from_utf8_lossy(&data).into_owned())
+}
+
+/// The full text of an editable boot config, refusing oversized files first.
+fn read_boot_config(path: &Path) -> Result<String, CliErr> {
+    let size = std::fs::metadata(path).map_err(io_err)?.len();
+    if size > BOOT_CONFIG_EDIT_LIMIT as u64 {
+        return Err(die(format!(
+            "{} is {size} bytes, above the {BOOT_CONFIG_EDIT_LIMIT}-byte limit for editing boot configs.",
+            path.display()
+        )));
+    }
+    read_all_text(path)
 }
 
 /// Search a file for `needle` without reading it all into memory.
@@ -2956,29 +3040,38 @@ fn unpack_erofs(image: &Path, dest: &Path) -> Result<(), CliErr> {
     Ok(())
 }
 
-fn source_compression(report: &str) -> String {
-    let mut comp = String::new();
+fn source_compression(report: &str) -> Option<String> {
+    let mut comp = None;
     for line in report.lines() {
         if line.to_lowercase().contains("compression") {
             if let Some(tok) = line.split_whitespace().last() {
                 if !tok.is_empty() {
-                    comp = tok.to_lowercase();
+                    comp = Some(tok.to_lowercase());
                 }
             }
         }
     }
-    if comp.is_empty() {
-        "xz".into()
-    } else {
-        comp
-    }
+    comp
 }
 
-fn squash_info(image: &Path) -> Result<(String, Option<String>), CliErr> {
-    let out = probe(&argv(&["unsquashfs", "-s", &path_str(image)?]), &[])?;
-    let comp = source_compression(&out.stdout);
+/// The source compressor comes from a successful `unsquashfs -s` only. A failed
+/// probe must not be guessed as `xz`: without `--compression` the build would
+/// repack with the wrong algorithm. A reported compressor such as lz4 is kept
+/// even though `--compression` does not offer it; mksquashfs reports it if this
+/// host cannot pack with it.
+fn squash_info_report(code: i32, stdout: &str) -> Result<(String, Option<String>), CliErr> {
+    if code != 0 {
+        return Err(die(format!(
+            "unsquashfs -s failed (exit {code}); the source compressor is unknown."
+        )));
+    }
+    let Some(comp) = source_compression(stdout) else {
+        return Err(die(
+            "unsquashfs -s reported no compressor; refusing to guess one.".to_string(),
+        ));
+    };
     let mut block = None;
-    for line in out.stdout.lines() {
+    for line in stdout.lines() {
         let low = line.to_lowercase();
         if low.contains("block size") {
             if let Some(tok) = line.split_whitespace().last() {
@@ -2988,9 +3081,12 @@ fn squash_info(image: &Path) -> Result<(String, Option<String>), CliErr> {
             }
         }
     }
-    // A source compressor such as lz4 is kept even though `--compression` does not
-    // offer it. mksquashfs reports it if this host cannot pack with it.
     Ok((comp, block))
+}
+
+fn squash_info(image: &Path) -> Result<(String, Option<String>), CliErr> {
+    let out = probe(&argv(&["unsquashfs", "-s", &path_str(image)?]), &[])?;
+    squash_info_report(out.code, &out.stdout)
 }
 
 fn erofs_alg(image: &Path) -> Result<String, CliErr> {
@@ -3799,7 +3895,7 @@ fn metadata_and_boot_with(
         if is_boot_config(path) {
             let sample = read_prefix(&dest, 200).map_err(io_err)?;
             if !sample.contains(&0) {
-                let text = read_all_text(&dest)?;
+                let text = read_boot_config(&dest)?;
                 let updated = patch_boot_text(
                     &text,
                     &BootEdit {
@@ -4197,8 +4293,18 @@ mod tests {
 
     #[test]
     fn source_compression_guest_family_and_child_status() {
-        assert_eq!(source_compression("Compression lz4\n"), "lz4");
-        assert_eq!(source_compression("Block size 131072\n"), "xz");
+        assert_eq!(source_compression("Compression lz4\n"), Some("lz4".into()));
+        assert_eq!(source_compression("Block size 131072\n"), None);
+        // A failed probe or one without a compressor line is an error, not xz.
+        assert!(squash_info_report(1, "").is_err());
+        assert!(squash_info_report(0, "Block size 131072\n").is_err());
+        assert_eq!(
+            squash_info_report(0, "Compression gzip\nBlock size 131072\n").unwrap(),
+            ("gzip".to_string(), Some("131072".to_string()))
+        );
+        assert_eq!(pvd_label(0, "Volume id: 'ARCH'\n", "").unwrap(), "ARCH");
+        assert!(pvd_label(1, "", "xorriso: boom").is_err());
+        assert_eq!(pvd_label(0, "", "").unwrap(), "");
         let err = reexec_status(127, vec!["unshare".into()]).unwrap_err();
         match err {
             CliErr::Run(system::RunError::Failed { code, .. }) => assert_eq!(code, 127),
@@ -4528,6 +4634,98 @@ mod tests {
             ),
             "search --label \"my iso\"\n"
         );
+        // GRUB expands $ inside and outside double quotes, so a grub label's
+        // dollar signs are backslash-escaped; syslinux treats $ literally.
+        assert_eq!(
+            patch_boot_text(
+                "search --label OLD --set=root\n",
+                &BootEdit {
+                    old_label: "OLD",
+                    new_label: "Live $edition",
+                    kernel_args: &five,
+                    timeout: None,
+                    kind: "grub",
+                    hostname: "",
+                },
+            ),
+            "search --label \"Live \\$edition\" --set=root\n"
+        );
+        assert_eq!(
+            patch_boot_text(
+                "APPEND root=LABEL=OLD\n",
+                &BootEdit {
+                    old_label: "OLD",
+                    new_label: "Live $edition",
+                    kernel_args: &five,
+                    timeout: None,
+                    kind: "syslinux",
+                    hostname: "",
+                },
+            ),
+            "APPEND root=LABEL=\"Live $edition\"\n"
+        );
+        assert_eq!(
+            patch_boot_text(
+                "search --label OLD\n",
+                &BootEdit {
+                    old_label: "OLD",
+                    new_label: "AB$CD",
+                    kernel_args: &five,
+                    timeout: None,
+                    kind: "grub",
+                    hostname: "",
+                },
+            ),
+            "search --label AB\\$CD\n"
+        );
+        // A separator inside a quoted or escaped value is part of that value.
+        assert_eq!(
+            append_cmdline("test=\"a -- b\" quiet", &args_of(&["console=ttyS0"])),
+            "test=\"a -- b\" quiet console=ttyS0"
+        );
+        assert_eq!(
+            append_cmdline("test='a -- b' -- quiet", &args_of(&["console=ttyS0"])),
+            "test='a -- b' console=ttyS0 -- quiet"
+        );
+        assert_eq!(
+            append_cmdline("esc=\\\"--\\\" quiet --", &args_of(&["a=1"])),
+            "esc=\\\"--\\\" quiet a=1 --"
+        );
+    }
+
+    #[test]
+    fn manifest_dots_hostname_symlink_and_boot_config_limit() {
+        // Leading dots belong to the filename: ./.grub.cfg and ./grub.cfg are
+        // different rows, and only the changed file's digest is rewritten.
+        assert_eq!(md5_key("./.grub.cfg"), "/.grub.cfg");
+        assert_eq!(md5_key("./grub.cfg"), "/grub.cfg");
+        assert_eq!(md5_key("/grub.cfg"), "/grub.cfg");
+        assert_eq!(md5_key("*./x.sfs"), "/x.sfs");
+        let old = "aaa  ./.grub.cfg\nbbb  ./grub.cfg\n";
+        assert_eq!(
+            update_md5sum(old, &[("/grub.cfg".into(), "ccc".into())]),
+            "aaa  ./.grub.cfg\nccc  ./grub.cfg\n"
+        );
+        // A symlink row still means the layer ships /etc/hostname.
+        assert!(listing_has_hostname(
+            "lrwxrwxrwx 0/0 11 2026-01-01 00:00 squashfs-root/etc/hostname -> ../run/hostname\n"
+        ));
+        assert!(!listing_has_hostname(
+            "-rw-r--r-- 0/0 6 2026-01-01 00:00 squashfs-root/etc/hosts\n"
+        ));
+        // Oversized boot configs are refused before the full read.
+        let folder = tempdir("bootcfg");
+        let small = folder.0.join("grub.cfg");
+        std::fs::write(&small, "set timeout=5\n").unwrap();
+        assert_eq!(read_boot_config(&small).unwrap(), "set timeout=5\n");
+        let big = folder.0.join("huge.cfg");
+        std::fs::write(&big, vec![b'a'; BOOT_CONFIG_EDIT_LIMIT + 1]).unwrap();
+        let err = read_boot_config(&big).unwrap_err();
+        let CliErr::Msg(text) = err else {
+            panic!("expected message")
+        };
+        assert!(text.contains("byte limit"), "{text}");
+        let _ = std::fs::remove_dir_all(&folder.0);
     }
 
     #[test]
@@ -5127,5 +5325,35 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
         args.label = "my iso".into();
         assert!(validate_build(&args).is_ok());
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn validation_accepts_zero_timeout_and_rejects_negative() {
+        let folder = tempdir("timeout");
+        let iso = folder.0.join("in.iso");
+        std::fs::write(&iso, b"x").unwrap();
+        let base = || BuildCli {
+            iso: iso.display().to_string(),
+            output: folder.0.join("out.iso").display().to_string(),
+            add_pkg: vec![],
+            remove_pkg: vec![],
+            overlay: String::new(),
+            first_boot: String::new(),
+            hostname: String::new(),
+            label: String::new(),
+            kernel_arg: vec![],
+            default_timeout: None,
+            compression: String::new(),
+        };
+        let mut args = base();
+        args.default_timeout = Some(0);
+        assert!(validate_build(&args).is_ok(), "-0 parses as zero");
+        args.default_timeout = Some(-1);
+        let err = validate_build(&args).unwrap_err();
+        let CliErr::Msg(text) = err else {
+            panic!("expected message")
+        };
+        assert!(text.contains("--default-timeout"), "{text}");
+        let _ = std::fs::remove_dir_all(&folder.0);
     }
 }

@@ -197,8 +197,8 @@ enum LinuxisoCommands {
         /// kernel argument added to every boot entry; repeatable
         #[arg(long = "kernel-arg", action = clap::ArgAction::Append)]
         kernel_arg: Vec<String>,
-        /// boot menu timeout in seconds
-        #[arg(long = "default-timeout")]
+        /// boot menu timeout in seconds; `-0` parses as zero, like argparse's int
+        #[arg(long = "default-timeout", allow_negative_numbers = true)]
         default_timeout: Option<i64>,
         /// compression for the repacked root image. Omitted keeps the source algorithm.
         #[arg(long, value_parser = ["gzip", "xz", "zstd", "lzo"])]
@@ -832,6 +832,36 @@ mod tests {
             replaced_invalid.is_err(),
             "a later invalid compression is still rejected"
         );
+    }
+
+    #[test]
+    fn linuxiso_default_timeout_accepts_negative_number_tokens() {
+        let parse = |value: &str| {
+            let argv = [
+                "tuxutil",
+                "linuxiso",
+                "build",
+                "in.iso",
+                "-o",
+                "out.iso",
+                "--default-timeout",
+                value,
+            ];
+            match Cli::try_parse_from(argv).expect("the value parses").command {
+                Some(Commands::Linuxiso {
+                    command:
+                        LinuxisoCommands::Build {
+                            default_timeout, ..
+                        },
+                }) => default_timeout,
+                _ => panic!("expected linuxiso build"),
+            }
+        };
+        // argparse's int() accepts "-0" as zero; clap needs the flag for that.
+        assert_eq!(parse("-0"), Some(0));
+        // -1 parses too; the build guard rejects it below zero.
+        assert_eq!(parse("-1"), Some(-1));
+        assert_eq!(parse("5"), Some(5));
     }
 
     #[test]

@@ -347,8 +347,13 @@ case "$args" in
   *osirrox*)
     dest=
     for a in "$@"; do dest=$a; done
-    /bin/cp "$TUXUTIL_STUB_DIR/root.erofs" "$dest"
-    exit 0
+    # Fixture-only PATH: write the EROFS image with shell builtins only
+    # (1024 zero bytes, then the magic at offset 1024) and propagate failure.
+    if { i=0; while [ "$i" -lt 1024 ]; do printf '\000'; i=$((i+1)); done; printf '\342\341\365\340'; } > "$dest"; then
+      exit 0
+    fi
+    echo "xorriso stub: cannot write $dest" >&2
+    exit 1
     ;;
 esac
 exit 0
@@ -364,13 +369,16 @@ for arg in "$@"; do
     --extract=*) extract=${arg#--extract=} ;;
   esac
 done
-mkdir -p "$extract/etc"
+# Fixture-only PATH has no mkdir; creating the etc entry by redirection is
+# what the extracted-root check looks for, and proves partial extraction.
+if [ -n "$extract" ] && : > "$extract/etc"; then
+  echo partial >> "$TUXUTIL_STUB_DIR/ran.txt"
+fi
 exit 1
 "#,
     );
     let mut bytes = vec![0u8; 4096];
     bytes[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
-    std::fs::write(fx.dir.join("root.erofs"), &bytes).unwrap();
     let iso = fx.dir.join("in.iso");
     std::fs::write(&iso, &bytes).unwrap();
     let out = fx.run_env(
@@ -389,6 +397,12 @@ exit 1
     assert!(
         ran.contains("fsck.erofs"),
         "extract did not run:\n{ran}\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        ran.contains("partial"),
+        "extract did not establish partial extraction before exit 1:\n{ran}\nstdout:\n{}\nstderr:\n{}",
         stdout(&out),
         stderr(&out)
     );

@@ -5,6 +5,7 @@ pub mod apps;
 pub mod cli;
 pub mod flash;
 pub mod isodl;
+pub mod linuxiso;
 pub mod selfupdate;
 pub mod system;
 pub mod tweaks;

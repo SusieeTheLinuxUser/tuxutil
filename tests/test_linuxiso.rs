@@ -1,0 +1,446 @@
+//! `linuxiso info/options/build` through the compiled binary.
+//! External tools are stub executables on PATH. No root, no real ISO, no network.
+//! `--dry-run` must print the unshare re-exec and must not start it.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+struct Fixture {
+    dir: PathBuf,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "tuxutil-linuxiso-it-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Fixture { dir }
+    }
+
+    fn stub(&self, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn run_with(&self, args: &[&str], system_path: bool) -> Output {
+        self.run_env(args, system_path, &[])
+    }
+
+    fn run_env(&self, args: &[&str], system_path: bool, extra: &[(&str, &str)]) -> Output {
+        let path = if system_path {
+            let mut path = self.dir.as_os_str().to_os_string();
+            path.push(":");
+            if let Some(rest) = std::env::var_os("PATH") {
+                path.push(rest);
+            }
+            path
+        } else {
+            self.dir.as_os_str().to_os_string()
+        };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuxutil"));
+        cmd.args(args)
+            .env("PATH", path)
+            .env("TUXUTIL_STUB_DIR", &self.dir)
+            .env_remove("TUXUTIL_LINUXISO_INNER")
+            .env_remove("TUXUTIL_LINUXISO_SCRATCH")
+            .env_remove("TUXUTIL_LINUXISO_KEEP")
+            .env_remove("TUXUTIL_LINUXISO_FREE_BYTES")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY");
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("run tuxutil")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn build_stubs(fx: &Fixture) {
+    // If a stub runs, it leaves a mark. --dry-run must not execute any of them.
+    let body = r#"echo "$0" >> "$TUXUTIL_STUB_DIR/ran.txt"; exit 0"#;
+    for name in [
+        "xorriso",
+        "unsquashfs",
+        "mksquashfs",
+        "unshare",
+        "newuidmap",
+        "newgidmap",
+        "mdir",
+        "mcopy",
+    ] {
+        fx.stub(name, body);
+    }
+}
+
+#[test]
+fn options_json_lists_build_flags() {
+    let fx = Fixture::new("options");
+    let out = fx.run_with(&["linuxiso", "options", "--json"], false);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let specs: Vec<serde_json::Value> = serde_json::from_str(&stdout(&out)).unwrap();
+    let flags: Vec<&str> = specs.iter().filter_map(|s| s["flag"].as_str()).collect();
+    assert!(!flags.contains(&"-o") && !flags.contains(&"--output"));
+    for spec in &specs {
+        for key in ["flag", "type", "label", "help", "default", "choices"] {
+            assert!(spec.get(key).is_some(), "{key} missing in {spec}");
+        }
+    }
+    for flag in [
+        "--add-pkg",
+        "--remove-pkg",
+        "--overlay",
+        "--first-boot",
+        "--hostname",
+        "--label",
+        "--kernel-arg",
+        "--default-timeout",
+        "--compression",
+    ] {
+        assert!(flags.contains(&flag), "{flag}");
+    }
+}
+
+#[test]
+fn info_json_reads_a_stub_iso() {
+    let fx = Fixture::new("info");
+    fx.stub(
+        "xorriso",
+        r#"
+set -- "$@"
+args="$*"
+case "$args" in
+  *report_lba*) exit 0 ;;
+  *-find*)
+    printf '%s\n' '/casper/filesystem.squashfs' '/boot/grub/grub.cfg' '/EFI/BOOT/BOOTX64.EFI'
+    exit 0
+    ;;
+  *pvd_info*)
+    printf '%s\n' "Volume id: 'UBUNTU'"
+    exit 0
+    ;;
+  *osirrox*)
+    dest=
+    prev=
+    inner=
+    for a in "$@"; do
+      if [ "$prev" = -extract ]; then inner=$a; fi
+      prev=$a
+      dest=$a
+    done
+    printf '%s\n' 'linux /casper/vmlinuz boot=casper quiet ---' > "$dest"
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+    );
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"not a real iso").unwrap();
+    let out = fx.run_with(
+        &["linuxiso", "info", iso.to_str().unwrap(), "--json"],
+        false,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let info: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(info["family"], "ubuntu");
+    assert_eq!(info["squashfs"], "/casper/filesystem.squashfs");
+    assert_eq!(info["label"], "UBUNTU");
+    assert_eq!(info["arch"], "x86_64");
+    assert_eq!(info["supported"], false);
+    assert!(info["notes"]
+        .as_str()
+        .unwrap_or("")
+        .contains("not recognized"));
+}
+
+#[test]
+fn info_json_accepts_squashfs_magic_at_the_reported_offset() {
+    let fx = Fixture::new("info-ok");
+    fx.stub(
+        "xorriso",
+        r#"
+args="$*"
+case "$args" in
+  *report_lba*)
+    printf '%s\n' 'File data lba: 0 , 1 ,'
+    exit 0
+    ;;
+  *-find*)
+    printf '%s\n' '/casper/filesystem.squashfs' '/EFI/BOOT/BOOTX64.EFI'
+    exit 0
+    ;;
+  *pvd_info*)
+    printf '%s\n' "Volume id: 'UBUNTU'"
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+    );
+    let iso = fx.dir.join("in.iso");
+    let mut bytes = vec![0u8; 2048];
+    bytes.extend(b"hsqs");
+    bytes.resize(2048 + 64, 0);
+    assert_ne!(&bytes[..4], b"hsqs");
+    std::fs::write(&iso, bytes).unwrap();
+    let out = fx.run_with(
+        &["linuxiso", "info", iso.to_str().unwrap(), "--json"],
+        false,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let info: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(info["family"], "ubuntu");
+    assert_eq!(info["supported"], true, "{info}");
+}
+
+#[test]
+fn dry_run_build_prints_unshare_and_leaves_existing_work() {
+    let fx = Fixture::new("build");
+    build_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"x").unwrap();
+    let keep = fx.dir.join("out.iso.work").join("keep");
+    std::fs::create_dir_all(keep.parent().unwrap()).unwrap();
+    std::fs::write(&keep, "mine").unwrap();
+    let out_iso = fx.dir.join("out.iso");
+    let out = fx.run_env(
+        &[
+            "--dry-run",
+            "linuxiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            out_iso.to_str().unwrap(),
+            "--label=my iso",
+            "--kernel-arg=console=ttyS0 quiet splash",
+        ],
+        false,
+        &[("TUXUTIL_LINUXISO_FREE_BYTES", "9999999999999")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("unshare --map-auto --map-root-user"),
+        "{text}"
+    );
+    assert!(text.contains("--mount --propagation private"), "{text}");
+    assert!(text.contains("--fork --pid --mount-proc"), "{text}");
+    assert!(text.contains("--dry-run"), "{text}");
+    assert!(text.contains("linuxiso build"), "{text}");
+    assert!(text.contains("--label=my iso"), "{text}");
+    assert!(!fx.dir.join("ran.txt").exists(), "dry-run executed a tool");
+    assert_eq!(std::fs::read_to_string(&keep).unwrap(), "mine");
+    let names: Vec<_> = std::fs::read_dir(&fx.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n == "in.iso" || n == "out.iso.work" || n.starts_with("out.iso.work-"))
+        .collect();
+    assert!(names.iter().any(|n| n == "in.iso"));
+    assert!(names.iter().any(|n| n == "out.iso.work"));
+    assert!(
+        !names.iter().any(|n| n.starts_with("out.iso.work-")),
+        "scratch left behind: {names:?}"
+    );
+}
+
+#[test]
+fn low_free_space_is_rejected_before_unshare() {
+    let fx = Fixture::new("space");
+    build_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"x").unwrap();
+    let out = fx.run_env(
+        &[
+            "--dry-run",
+            "linuxiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            fx.dir.join("out.iso").to_str().unwrap(),
+        ],
+        false,
+        &[("TUXUTIL_LINUXISO_FREE_BYTES", "0")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("Not enough disk space"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains("unshare"));
+    assert!(!fx.dir.join("ran.txt").exists());
+}
+
+#[test]
+fn erofs_extract_failure_does_not_repack() {
+    let fx = Fixture::new("erofs");
+    let record = r#"echo "$0" >> "$TUXUTIL_STUB_DIR/ran.txt"; exit 0"#;
+    for name in [
+        "unsquashfs",
+        "mksquashfs",
+        "newuidmap",
+        "newgidmap",
+        "mdir",
+        "mcopy",
+        "mkfs.erofs",
+    ] {
+        fx.stub(name, record);
+    }
+    fx.stub(
+        "unshare",
+        r#"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --propagation) shift 2 ;;
+    --map-auto|--map-root-user|--mount|--fork|--pid|--mount-proc) shift ;;
+    *) exec "$@" ;;
+  esac
+done
+exit 1
+"#,
+    );
+    fx.stub(
+        "xorriso",
+        r#"
+args="$*"
+case "$args" in
+  *report_lba*)
+    printf '%s\n' 'File data lba: 0 , 0 ,'
+    exit 0
+    ;;
+  *-find*)
+    printf '%s\n' '/arch/x86_64/airootfs.erofs'
+    exit 0
+    ;;
+  *pvd_info*)
+    printf '%s\n' "Volume id: 'ARCH'"
+    exit 0
+    ;;
+  *osirrox*)
+    dest=
+    for a in "$@"; do dest=$a; done
+    # Fixture-only PATH: write the EROFS image with shell builtins only
+    # (1024 zero bytes, then the magic at offset 1024) and propagate failure.
+    if { i=0; while [ "$i" -lt 1024 ]; do printf '\000'; i=$((i+1)); done; printf '\342\341\365\340'; } > "$dest"; then
+      exit 0
+    fi
+    echo "xorriso stub: cannot write $dest" >&2
+    exit 1
+    ;;
+esac
+exit 0
+"#,
+    );
+    fx.stub(
+        "fsck.erofs",
+        r#"
+echo fsck.erofs >> "$TUXUTIL_STUB_DIR/ran.txt"
+extract=
+for arg in "$@"; do
+  case "$arg" in
+    --extract=*) extract=${arg#--extract=} ;;
+  esac
+done
+# Fixture-only PATH has no mkdir; creating the etc entry by redirection is
+# what the extracted-root check looks for, and proves partial extraction.
+if [ -n "$extract" ] && : > "$extract/etc"; then
+  echo partial >> "$TUXUTIL_STUB_DIR/ran.txt"
+fi
+exit 1
+"#,
+    );
+    let mut bytes = vec![0u8; 4096];
+    bytes[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, &bytes).unwrap();
+    let out = fx.run_env(
+        &[
+            "linuxiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            fx.dir.join("out.iso").to_str().unwrap(),
+        ],
+        false,
+        &[("TUXUTIL_LINUXISO_FREE_BYTES", "9999999999999")],
+    );
+    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
+    let ran = std::fs::read_to_string(fx.dir.join("ran.txt")).unwrap_or_default();
+    assert!(
+        ran.contains("fsck.erofs"),
+        "extract did not run:\n{ran}\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        ran.contains("partial"),
+        "extract did not establish partial extraction before exit 1:\n{ran}\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        !ran.contains("mkfs.erofs"),
+        "repack started after a failed extract:\n{ran}\n{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn build_rejects_control_characters_and_a_missing_iso() {
+    let fx = Fixture::new("reject");
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"x").unwrap();
+    let out_iso = fx.dir.join("out.iso");
+    let bad = fx.run_with(
+        &[
+            "linuxiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            out_iso.to_str().unwrap(),
+            "--label=bad\u{7}label",
+        ],
+        false,
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        stderr(&bad).contains("control character"),
+        "{}",
+        stderr(&bad)
+    );
+    let missing = fx.run_with(&["linuxiso", "info", "/no/such/linux.iso", "--json"], false);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        stderr(&missing).contains("ISO not found"),
+        "{}",
+        stderr(&missing)
+    );
+}

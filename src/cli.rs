@@ -52,6 +52,11 @@ enum Commands {
         #[command(subcommand)]
         command: Option<WinisoCommands>,
     },
+    /// remaster a Linux live ISO
+    Linuxiso {
+        #[command(subcommand)]
+        command: LinuxisoCommands,
+    },
     /// write an ISO to a USB stick
     Flash {
         #[command(subcommand)]
@@ -142,6 +147,62 @@ enum WinisoCommands {
         /// working directory for temp files
         #[arg(long = "work-dir")]
         work_dir: Option<String>,
+    },
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+enum LinuxisoCommands {
+    /// describe a live ISO
+    Info {
+        iso: String,
+        /// output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// list build options as JSON for the GUI
+    Options {
+        /// output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// build a customized ISO
+    ///
+    /// A repeated scalar flag keeps the last value, as argparse does.
+    /// `--add-pkg`, `--remove-pkg`, and `--kernel-arg` still accumulate.
+    #[command(args_override_self = true)]
+    Build {
+        iso: String,
+        /// output ISO path
+        #[arg(short, long)]
+        output: String,
+        /// package to install; repeatable
+        #[arg(long = "add-pkg", action = clap::ArgAction::Append)]
+        add_pkg: Vec<String>,
+        /// package to remove; repeatable
+        #[arg(long = "remove-pkg", action = clap::ArgAction::Append)]
+        remove_pkg: Vec<String>,
+        /// directory copied onto the live root
+        #[arg(long, default_value = "")]
+        overlay: String,
+        /// script run once on first boot
+        #[arg(long = "first-boot", default_value = "")]
+        first_boot: String,
+        /// hostname written to /etc/hostname
+        #[arg(long, default_value = "")]
+        hostname: String,
+        /// ISO volume label (32 bytes max)
+        #[arg(long, default_value = "")]
+        label: String,
+        /// kernel argument added to every boot entry; repeatable
+        #[arg(long = "kernel-arg", action = clap::ArgAction::Append)]
+        kernel_arg: Vec<String>,
+        /// boot menu timeout in seconds; `-0` parses as zero, like argparse's int
+        #[arg(long = "default-timeout", allow_negative_numbers = true)]
+        default_timeout: Option<i64>,
+        /// compression for the repacked root image. Omitted keeps the source algorithm.
+        #[arg(long, value_parser = ["gzip", "xz", "zstd", "lzo"])]
+        compression: Option<String>,
     },
 }
 
@@ -471,6 +532,35 @@ pub fn main() -> i32 {
                 work_dir,
             }),
         },
+        Commands::Linuxiso { command } => match command {
+            LinuxisoCommands::Info { iso, json } => crate::linuxiso::cmd_info(&iso, json),
+            LinuxisoCommands::Options { json } => crate::linuxiso::cmd_options(json),
+            LinuxisoCommands::Build {
+                iso,
+                output,
+                add_pkg,
+                remove_pkg,
+                overlay,
+                first_boot,
+                hostname,
+                label,
+                kernel_arg,
+                default_timeout,
+                compression,
+            } => crate::linuxiso::cmd_build(&crate::linuxiso::BuildCli {
+                iso,
+                output,
+                add_pkg,
+                remove_pkg,
+                overlay,
+                first_boot,
+                hostname,
+                label,
+                kernel_arg,
+                default_timeout,
+                compression: compression.unwrap_or_default(),
+            }),
+        },
         Commands::Flash { command } => match command {
             FlashCommands::List { json } => crate::flash::cmd_list(json),
             FlashCommands::Write {
@@ -585,6 +675,193 @@ mod tests {
             missing.is_empty(),
             "build flags missing from options: {missing:?}"
         );
+    }
+
+    #[test]
+    fn linuxiso_options_list_every_build_flag() {
+        use std::collections::HashSet;
+        let mut cmd = Cli::command();
+        let build = cmd
+            .find_subcommand_mut("linuxiso")
+            .unwrap()
+            .find_subcommand_mut("build")
+            .unwrap();
+        let mut accepted = HashSet::new();
+        for arg in build.get_arguments() {
+            if arg.is_global_set() {
+                continue;
+            }
+            if let Some(long) = arg.get_long() {
+                let flag = format!("--{long}");
+                if flag != "--help" && flag != "--output" {
+                    accepted.insert(flag);
+                }
+            }
+        }
+        let listed: HashSet<String> = crate::linuxiso::option_table()
+            .iter()
+            .filter_map(|opt| opt["flag"].as_str().map(str::to_string))
+            .collect();
+        let missing: Vec<_> = accepted.difference(&listed).cloned().collect();
+        assert!(
+            missing.is_empty(),
+            "build flags missing from options: {missing:?}"
+        );
+        let extra: Vec<_> = listed.difference(&accepted).cloned().collect();
+        assert!(extra.is_empty(), "options not accepted by build: {extra:?}");
+    }
+
+    #[test]
+    fn linuxiso_dash_values_round_trip() {
+        let args = crate::linuxiso::BuildCli {
+            iso: "-in.iso".into(),
+            output: "-out.iso".into(),
+            add_pkg: vec!["-p".into()],
+            remove_pkg: vec![],
+            overlay: "-ov".into(),
+            first_boot: String::new(),
+            hostname: String::new(),
+            label: "-L".into(),
+            kernel_arg: vec!["-quiet".into()],
+            default_timeout: Some(5),
+            compression: String::new(),
+        };
+        let mut argv = vec!["tuxutil".to_string()];
+        argv.extend(crate::linuxiso::build_inner_argv(&args));
+        let cli = Cli::try_parse_from(&argv).expect("inner argv must parse");
+        match cli.command {
+            Some(Commands::Linuxiso {
+                command:
+                    LinuxisoCommands::Build {
+                        iso,
+                        output,
+                        add_pkg,
+                        overlay,
+                        label,
+                        kernel_arg,
+                        default_timeout,
+                        compression,
+                        ..
+                    },
+            }) => {
+                assert_eq!(iso, "-in.iso");
+                assert_eq!(output, "-out.iso");
+                assert_eq!(add_pkg, vec!["-p".to_string()]);
+                assert_eq!(overlay, "-ov");
+                assert_eq!(label, "-L");
+                assert_eq!(kernel_arg, vec!["-quiet".to_string()]);
+                assert_eq!(default_timeout, Some(5));
+                assert_eq!(compression, None);
+            }
+            _ => panic!("expected linuxiso build"),
+        }
+        let bad = Cli::try_parse_from([
+            "tuxutil",
+            "linuxiso",
+            "build",
+            "in.iso",
+            "-o",
+            "out.iso",
+            "--compression=bzip2",
+        ]);
+        assert!(bad.is_err(), "bzip2 is not a linuxiso compression");
+        let empty = Cli::try_parse_from([
+            "tuxutil",
+            "linuxiso",
+            "build",
+            "in.iso",
+            "-o",
+            "out.iso",
+            "--compression=",
+        ]);
+        assert!(empty.is_err(), "an explicit empty compression is rejected");
+        let repeated = Cli::try_parse_from([
+            "tuxutil",
+            "linuxiso",
+            "build",
+            "in.iso",
+            "-o",
+            "first.iso",
+            "-o",
+            "out.iso",
+            "--compression=gzip",
+            "--compression=zstd",
+            "--add-pkg=a",
+            "--add-pkg=b",
+            "--label=ONE",
+            "--label=TWO",
+        ])
+        .expect("the last valid scalar wins");
+        match repeated.command {
+            Some(Commands::Linuxiso {
+                command:
+                    LinuxisoCommands::Build {
+                        output,
+                        compression,
+                        add_pkg,
+                        label,
+                        ..
+                    },
+            }) => {
+                assert_eq!(output, "out.iso");
+                assert_eq!(compression.as_deref(), Some("zstd"));
+                assert_eq!(add_pkg, vec!["a".to_string(), "b".to_string()]);
+                assert_eq!(label, "TWO");
+            }
+            _ => panic!("expected linuxiso build"),
+        }
+        let omitted =
+            Cli::try_parse_from(["tuxutil", "linuxiso", "build", "in.iso", "-o", "out.iso"]);
+        match omitted.expect("omitted compression").command {
+            Some(Commands::Linuxiso {
+                command: LinuxisoCommands::Build { compression, .. },
+            }) => assert_eq!(compression, None),
+            _ => panic!("expected linuxiso build"),
+        }
+        let replaced_invalid = Cli::try_parse_from([
+            "tuxutil",
+            "linuxiso",
+            "build",
+            "in.iso",
+            "-o",
+            "out.iso",
+            "--compression=gzip",
+            "--compression=bzip2",
+        ]);
+        assert!(
+            replaced_invalid.is_err(),
+            "a later invalid compression is still rejected"
+        );
+    }
+
+    #[test]
+    fn linuxiso_default_timeout_accepts_negative_number_tokens() {
+        let parse = |value: &str| {
+            let argv = [
+                "tuxutil",
+                "linuxiso",
+                "build",
+                "in.iso",
+                "-o",
+                "out.iso",
+                "--default-timeout",
+                value,
+            ];
+            match Cli::try_parse_from(argv).expect("the value parses").command {
+                Some(Commands::Linuxiso {
+                    command:
+                        LinuxisoCommands::Build {
+                            default_timeout, ..
+                        },
+                }) => default_timeout,
+                _ => panic!("expected linuxiso build"),
+            }
+        };
+        // argparse's int() accepts "-0" as zero; clap needs the flag for that.
+        assert_eq!(parse("-0"), Some(0));
+        // -1 parses too; the build guard rejects it below zero.
+        assert_eq!(parse("-1"), Some(-1));
+        assert_eq!(parse("5"), Some(5));
     }
 
     #[test]

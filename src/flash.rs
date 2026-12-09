@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -59,6 +59,18 @@ fn realpath(path: &str) -> Option<String> {
 }
 
 fn resolve(path: &Path, links: usize) -> Option<String> {
+    // A trailing .. has no file_name: resolve its parent (expanding symlinks)
+    // first, then pop — /tmp/base/link/../x with link -> /tmp/other/sub is
+    // /tmp/other/x, not /tmp/base/x.
+    if matches!(
+        path.components().next_back(),
+        Some(std::path::Component::ParentDir)
+    ) {
+        let parent = path.parent()?;
+        let mut resolved = PathBuf::from(resolve(parent, links)?);
+        resolved.pop();
+        return Some(normalize(&resolved));
+    }
     // Resolve the parent chain first, so an intermediate symlink (say
     // /tmp/link -> /dev) is expanded before the final component is inspected.
     let base = match (path.parent(), path.file_name()) {
@@ -913,6 +925,9 @@ pub struct Plan {
     pub device: String,
     pub size: u64,
     pub block: bool,
+    /// st_rdev of the target at check time; the writer refuses if the open
+    /// device does not match it (a stick swapped onto the same path).
+    pub rdev: u64,
 }
 
 /// What prepare() needs from stat(): split out so unit tests can fake a
@@ -921,21 +936,24 @@ pub struct DeviceMeta {
     pub block: bool,
     pub file: bool,
     pub len: u64,
+    /// st_rdev for block devices: binds an open fd to the device the checks approved.
+    pub rdev: u64,
 }
 
 fn real_meta(path: &str) -> std::io::Result<DeviceMeta> {
     let md = std::fs::metadata(path)?;
     #[cfg(unix)]
-    let block = {
-        use std::os::unix::fs::FileTypeExt;
-        md.file_type().is_block_device()
+    let (block, rdev) = {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        (md.file_type().is_block_device(), md.rdev())
     };
     #[cfg(not(unix))]
-    let block = false;
+    let (block, rdev) = (false, 0);
     Ok(DeviceMeta {
         block,
         file: md.is_file(),
         len: md.len(),
+        rdev,
     })
 }
 
@@ -1034,6 +1052,7 @@ fn prepare_with(
         device: real,
         size,
         block: md.block,
+        rdev: md.rdev,
     })
 }
 
@@ -1161,6 +1180,14 @@ fn unmount_target_impl(
 ) -> Result<(), CliErr> {
     let (devices, parents) = build_topology(&snapshot.0, &snapshot.1);
     let wanted = canon(device);
+    // Apply the refusal policy to THIS (newer) snapshot before unmounting
+    // anything: a protected mount that appeared since the last check must
+    // refuse the write, not be unmounted. Data mounts stay unmountable.
+    let mounts = mounts_by_disk(&devices, &parents, &snapshot.2, &snapshot.3, &snapshot.4);
+    let bad = bad_labels(mounts.get(&wanted).unwrap_or(&HashSet::new()));
+    if !bad.is_empty() {
+        return Err(refuse(format!("{device} holds {}", bad.join(", "))));
+    }
     let mut pending: Vec<(Option<String>, String)> = Vec::new();
     for mount in flatten_findmnt(&snapshot.2) {
         let dev = device_from_source(mount.get("source").unwrap_or(&Value::Null));
@@ -1190,9 +1217,15 @@ fn unmount_target_impl(
             ));
         }
     }
-    let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+    // Key by resolved device identity: findmnt may report a /dev/disk/by-uuid
+    // alias where lsblk reports the /dev/sdXN node for the same mountpoint.
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     for (dev, mountpoint) in pending {
-        if !seen.insert((dev.clone(), mountpoint.clone())) {
+        let key = (
+            dev.as_deref().map(canon).unwrap_or_default(),
+            mountpoint.clone(),
+        );
+        if !seen.insert(key) {
             continue;
         }
         if !unmount(dev.as_deref(), Some(&mountpoint)) {
@@ -1305,46 +1338,54 @@ fn assert_writable_target_with(
 /// O_EXCL fails with EBUSY if anything still holds the disk, including an md,
 /// LVM or btrfs member that no lsblk mountpoint shows. udev skips probing a
 /// disk under an exclusive BSD lock, so a half-written stick is not automounted.
+#[derive(Debug)]
 pub struct HeldDevice {
-    fds: Vec<libc::c_int>,
+    // One O_RDWR|O_EXCL fd, flocked: the kernel check, the automounter lock and
+    // all destructive I/O go through this same open, so a device swapped onto
+    // the path after the checks cannot be claimed or written by mistake.
+    file: Option<std::fs::File>,
 }
 
 impl HeldDevice {
-    pub fn acquire(path: &str, block: bool) -> Result<HeldDevice, CliErr> {
+    pub fn acquire(path: &str, block: bool, expect_rdev: u64) -> Result<HeldDevice, CliErr> {
         if !block {
-            return Ok(HeldDevice { fds: Vec::new() });
+            return Ok(HeldDevice { file: None });
         }
         let c =
             std::ffi::CString::new(path).map_err(|e| CliErr::Msg(format!("write failed: {e}")))?;
-        let excl = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_EXCL) };
-        if excl < 0 {
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_EXCL) };
+        if fd < 0 {
             return Err(refuse(format!(
                 "{path} is in use: {}",
                 std::io::Error::last_os_error()
             )));
         }
-        let lock = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY) };
-        if lock < 0 || unsafe { libc::flock(lock, libc::LOCK_EX) } != 0 {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
             let err = std::io::Error::last_os_error();
-            unsafe {
-                libc::close(excl);
-                if lock >= 0 {
-                    libc::close(lock);
-                }
-            }
+            unsafe { libc::close(fd) };
+            return Err(write_failed(err));
+        }
+        // Bind the open to the device the safety checks approved.
+        if expect_rdev != 0 && st.st_rdev as u64 != expect_rdev {
+            unsafe { libc::close(fd) };
+            return Err(refuse(format!(
+                "{path} changed since the safety checks (device identity mismatch); refusing"
+            )));
+        }
+        if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
             return Err(refuse(format!("{path} is in use: {err}")));
         }
         Ok(HeldDevice {
-            fds: vec![excl, lock],
+            file: Some(unsafe { std::fs::File::from_raw_fd(fd) }),
         })
     }
-}
 
-impl Drop for HeldDevice {
-    fn drop(&mut self) {
-        for fd in &self.fds {
-            unsafe { libc::close(*fd) };
-        }
+    /// The held device, for writing and read-back through the same open.
+    pub fn file(&self) -> Option<&std::fs::File> {
+        self.file.as_ref()
     }
 }
 
@@ -1437,42 +1478,121 @@ pub fn sha256_file(
     sha256_reader(&mut file, length, on_progress, path)
 }
 
+/// Read from an fd at a cursor (pread), for read-back through the held device.
+struct FdReader<'a> {
+    file: &'a std::fs::File,
+    pos: u64,
+}
+
+impl Read for FdReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let n = self.file.read_at(buf, self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
 /// Raw write in 1 MiB blocks, sha256 read-back verify unless `verify` is false.
 pub fn write_raw(iso: &str, target: &str, block: bool, verify: bool) -> Result<(), CliErr> {
+    write_raw_with(iso, target, block, verify, test_mode())
+}
+
+/// Same, with test mode passed explicitly so tests need no process env changes.
+pub fn write_raw_with(
+    iso: &str,
+    target: &str,
+    block: bool,
+    verify: bool,
+    test_mode: bool,
+) -> Result<(), CliErr> {
     let total = std::fs::metadata(iso).map_err(write_failed)?.len();
+    let dst_path = assert_writable_target_with(target, block, test_mode, &real_meta)?;
+    let expect_rdev = if block {
+        real_meta(&dst_path).map_err(write_failed)?.rdev
+    } else {
+        0
+    };
     let mut written: u64 = 0;
     let mut source_hash = Sha256::new();
     let step: u64 = 64 * 1024 * 1024;
     {
-        let _held = HeldDevice::acquire(target, block)?;
+        // One open, bound to the approved device, is used for the write AND
+        // the read-back: no pathname is reopened in between.
+        let held = HeldDevice::acquire(target, block, expect_rdev)?;
         let mut src = std::fs::File::open(iso).map_err(write_failed)?;
-        let dst_path = assert_writable_target(target, block)?;
-        let mut dst = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&dst_path)
-            .map_err(write_failed)?;
+        let owned_dst;
+        let dst: &std::fs::File = match held.file() {
+            Some(f) => f,
+            None => {
+                owned_dst = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&dst_path)
+                    .map_err(write_failed)?;
+                &owned_dst
+            }
+        };
         let mut buf = vec![0u8; 1024 * 1024];
         loop {
-            let n = read_up_to(&mut src, &mut buf).map_err(write_failed)?;
-            if n == 0 {
+            // Copy at most the validated image length: if the ISO grows mid-write
+            // the extra bytes are never written and the target is not extended.
+            let remaining = total - written;
+            if remaining == 0 {
                 break;
             }
-            dst.write_all(&buf[..n]).map_err(write_failed)?;
+            let want = std::cmp::min(buf.len() as u64, remaining) as usize;
+            let n = read_up_to(&mut src, &mut buf[..want]).map_err(write_failed)?;
+            if n == 0 {
+                break; // premature EOF: caught by the short-write check below
+            }
+            (&*dst).write_all(&buf[..n]).map_err(write_failed)?;
             source_hash.update(&buf[..n]);
             let previous = written;
             written += n as u64;
             if written / step != previous / step {
                 // Sync as we go, or the bar races through RAM and then sits at 70%.
-                dst.flush().map_err(write_failed)?;
-                unsafe { libc::fdatasync(dst.as_raw_fd()) };
+                (&*dst).flush().map_err(write_failed)?;
+                if unsafe { libc::fdatasync(dst.as_raw_fd()) } != 0 {
+                    return Err(write_failed(std::io::Error::last_os_error()));
+                }
                 system::progress(std::cmp::min(70, (written * 70 / total) as i64), "writing");
             }
         }
-        dst.flush().map_err(write_failed)?;
-        unsafe { libc::fsync(dst.as_raw_fd()) };
+        (&*dst).flush().map_err(write_failed)?;
+        if unsafe { libc::fsync(dst.as_raw_fd()) } != 0 {
+            return Err(write_failed(std::io::Error::last_os_error()));
+        }
         if verify {
             drop_cache(dst.as_raw_fd(), target);
+            system::progress(75, "verifying");
+            let readback = match held.file() {
+                Some(f) => sha256_reader(
+                    &mut FdReader { file: f, pos: 0 },
+                    Some(total),
+                    Some(&mut |done: u64| {
+                        if total > 0 && (done == total || done % (32 * 1024 * 1024) < 1024 * 1024) {
+                            system::progress((75 + 25 * done / total) as i64, "verifying");
+                        }
+                    }),
+                    target,
+                )?,
+                None => sha256_file(
+                    target,
+                    Some(total),
+                    Some(&mut |done: u64| {
+                        if total > 0 && (done == total || done % (32 * 1024 * 1024) < 1024 * 1024) {
+                            system::progress((75 + 25 * done / total) as i64, "verifying");
+                        }
+                    }),
+                )?,
+            };
+            if readback != hex_of(source_hash) {
+                return Err(refuse(
+                    "SHA-256 of the target does not match the ISO".to_string(),
+                ));
+            }
+            crate::outln!("flash: verified raw write {readback}");
         }
     }
     if written != total {
@@ -1482,22 +1602,6 @@ pub fn write_raw(iso: &str, target: &str, block: bool, verify: bool) -> Result<(
         system::progress(100, "written");
         return Ok(());
     }
-    system::progress(75, "verifying");
-    let readback = sha256_file(
-        target,
-        Some(total),
-        Some(&mut |done: u64| {
-            if total > 0 && (done == total || done % (32 * 1024 * 1024) < 1024 * 1024) {
-                system::progress((75 + 25 * done / total) as i64, "verifying");
-            }
-        }),
-    )?;
-    if readback != hex_of(source_hash) {
-        return Err(refuse(
-            "SHA-256 of the target does not match the ISO".to_string(),
-        ));
-    }
-    crate::outln!("flash: verified raw write {readback}");
     system::progress(100, "verified");
     Ok(())
 }
@@ -1528,7 +1632,10 @@ fn hybrid_summary_line_has_boot(text: &str) -> bool {
             for needle in ["MBR", "GPT"] {
                 let bytes = rest.as_bytes();
                 let needle = needle.as_bytes();
-                for i in 0..=bytes.len().saturating_sub(needle.len()) {
+                let Some(max) = bytes.len().checked_sub(needle.len()) else {
+                    continue;
+                };
+                for i in 0..=max {
                     if &bytes[i..i + needle.len()] == needle {
                         let before_ok = i == 0 || !is_word_char(bytes[i - 1]);
                         let after_ok = i + needle.len() >= bytes.len()
@@ -1747,7 +1854,16 @@ pub fn vfat_offset_arg(start: u64, sector_size: u64) -> Result<(u64, u64), CliEr
 /// code, no third-party bootloader. Partitions are capped at 2 TiB by MBR.
 /// --no-tell-kernel keeps partition nodes from appearing mid-write.
 pub fn partition_and_format(target: &str, block: bool) -> Result<(u64, u64), CliErr> {
-    let target = assert_writable_target(target, block)?;
+    partition_and_format_with(target, block, test_mode())
+}
+
+/// Same, with test mode passed explicitly so tests need no process env changes.
+pub fn partition_and_format_with(
+    target: &str,
+    block: bool,
+    test_mode: bool,
+) -> Result<(u64, u64), CliErr> {
+    let target = assert_writable_target_with(target, block, test_mode, &real_meta)?;
     system::run_opts(
         &[
             "sfdisk".into(),
@@ -1866,6 +1982,8 @@ pub fn verify_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> 
             .stderr(Stdio::piped());
         system::reset_sigmask(&mut cmd);
         let mut child = cmd.spawn().map_err(write_failed)?;
+        system::register_child(child.id());
+        let child_id = child.id();
         let mut digest = Sha256::new();
         let mut stdout = child.stdout.take().unwrap();
         let mut buf = vec![0u8; 1024 * 1024];
@@ -1877,6 +1995,7 @@ pub fn verify_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> 
             digest.update(&buf[..n]);
         }
         let status = child.wait().map_err(write_failed)?;
+        system::unregister_child(child_id);
         let mut stderr = child.stderr.take().unwrap();
         let mut err = String::new();
         let _ = stderr.read_to_string(&mut err);
@@ -2089,7 +2208,19 @@ pub fn write_windows(
         )));
     }
     {
-        let _held = HeldDevice::acquire(&plan.device, plan.block)?;
+        let held = HeldDevice::acquire(&plan.device, plan.block, plan.rdev)?;
+        // The FAT tools need a pathname; under the exclusive hold, re-check
+        // that the path still names the device we claimed.
+        if plan.block {
+            let now = real_meta(&plan.device).map_err(write_failed)?;
+            if now.rdev != plan.rdev {
+                return Err(refuse(format!(
+                    "{} changed since the safety checks (device identity mismatch); refusing",
+                    plan.device
+                )));
+            }
+        }
+        let _held = held;
         system::progress(45, "partitioning");
         let (offset, _length) = partition_and_format(&plan.device, plan.block)?;
         system::progress(55, "copying files");
@@ -2100,10 +2231,14 @@ pub fn write_windows(
         if fd < 0 {
             return Err(write_failed(std::io::Error::last_os_error()));
         }
+        let sync = unsafe { libc::fsync(fd) };
+        let sync_err = std::io::Error::last_os_error();
         unsafe {
-            libc::fsync(fd);
             drop_cache(fd, &plan.device);
             libc::close(fd);
+        }
+        if sync != 0 {
+            return Err(write_failed(sync_err));
         }
         if verify {
             system::progress(80, "verifying");
@@ -2124,6 +2259,14 @@ pub fn write_windows(
 
 // --- cancellation: the GUI closes stdin to stop a root-side flash ---
 
+/// Set once the reaper has seen SIGTERM: the run is being cancelled and every
+/// exit path must report 143, not a command's failure.
+static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn cancelled() -> bool {
+    CANCELLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn block_sigterm() {
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -2139,27 +2282,29 @@ fn block_sigterm() {
 /// thread sigwaits for the signal and does the shutdown in normal thread context.
 fn start_sigterm_reaper() {
     block_sigterm();
+    // Own process group, so the group broadcast below can only ever reach this
+    // writer and the children it started — never a pipeline peer. (The GUI
+    // cancels via stdin EOF, not a terminal signal, so this changes nothing
+    // for the normal cancel path.)
+    unsafe {
+        if libc::getpgrp() != libc::getpid() {
+            libc::setpgid(0, 0);
+        }
+    }
     std::thread::spawn(|| unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, libc::SIGTERM);
         let mut sig = 0;
         libc::sigwait(&set, &mut sig);
-        // Forward to the child tools (their signal mask is reset at spawn), then
-        // wait for them so the scratch folder is not removed under a live child.
+        CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Signal the child tools (their mask is reset at spawn) and wait for
+        // them — but never reap them: each child's status belongs to the code
+        // that spawned it, so poll /proc instead of waitpid.
         libc::killpg(0, libc::SIGTERM);
         let deadline = std::time::Instant::now() + STOP_WAIT;
-        loop {
-            let mut status = 0;
-            let pid = libc::waitpid(-1, &mut status, libc::WNOHANG);
-            if pid == 0 {
-                if std::time::Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            } else if pid < 0 {
-                break; // ECHILD: no children left
-            }
+        while system::children_alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
         }
         if let Ok(mut guard) = SCRATCH_DIR.lock() {
             if let Some(dir) = guard.take() {
@@ -2173,13 +2318,6 @@ fn start_sigterm_reaper() {
 /// Stop this process and its children when stdin closes. The GUI cancels this
 /// way, as it can't signal a process running as root.
 pub fn cancel_on_stdin_eof() {
-    // Its own group, so the kill below can't reach the GUI. A session leader
-    // already has one, and setpgid would fail.
-    unsafe {
-        if libc::getpgrp() != libc::getpid() {
-            libc::setpgid(0, 0);
-        }
-    }
     std::thread::spawn(|| {
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
@@ -2218,25 +2356,41 @@ pub fn cmd_write_root(args: &WriteArgs) -> Result<i32, CliErr> {
     if args.cancel_on_eof {
         cancel_on_stdin_eof();
     }
-    let (mode, _files) = detect_mode(&plan.iso)?;
-    if mode == "windows" {
-        write_windows(
-            &args.iso,
-            &args.device,
-            &args.confirm,
-            !args.no_verify,
-            args.expect_id.as_deref(),
-        )?;
-    } else {
-        // Check, unmount, then check again immediately before the raw write.
-        let plan = prepare_for_write(
-            &args.iso,
-            &args.device,
-            &args.confirm,
-            args.expect_id.as_deref(),
-        )?;
-        write_raw(&plan.iso, &plan.device, plan.block, !args.no_verify)?;
+    let result: Result<(), CliErr> = (|| {
+        let (mode, _files) = detect_mode(&plan.iso)?;
+        if mode == "windows" {
+            write_windows(
+                &args.iso,
+                &args.device,
+                &args.confirm,
+                !args.no_verify,
+                args.expect_id.as_deref(),
+            )
+        } else {
+            // Check, unmount, then check again immediately before the raw write.
+            let plan = prepare_for_write(
+                &args.iso,
+                &args.device,
+                &args.confirm,
+                args.expect_id.as_deref(),
+            )?;
+            write_raw(&plan.iso, &plan.device, plan.block, !args.no_verify)?;
+            if plan.block {
+                // The lock is gone, so the kernel can now see the new layout.
+                let _ = system::run(
+                    &["blockdev".into(), "--rereadpt".into(), plan.device.clone()],
+                    false,
+                    false,
+                )?;
+            }
+            Ok(())
+        }
+    })();
+    if cancelled() {
+        // A cancel won the race with a failing step: still exit 143.
+        std::process::exit(143);
     }
+    result?;
     Ok(0)
 }
 
@@ -2690,6 +2844,7 @@ mod write_tests {
                 block: true,
                 file: false,
                 len: 0,
+                rdev: 0,
             })
         } else {
             real_meta(path)
@@ -3179,6 +3334,7 @@ mod writer_tests {
                 block: true,
                 file: false,
                 len: 0,
+                rdev: 0,
             })
         } else {
             real_meta(path)
@@ -3508,5 +3664,170 @@ mod writer_tests {
         );
         let sdc = by_disk["/dev/sdc"];
         assert_eq!(sdc["safe"], true, "{sdc}");
+    }
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+
+    fn v(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tuxutil-flashrf-{}-{}-{}",
+                tag,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn canon_resolves_dotdot_after_a_symlink() {
+        // /base/link -> /other/sub, so /base/link/../image.iso is /other/image.iso
+        let tmp = TempDir::new("dotdot");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(other.join("sub")).unwrap();
+        let base = tmp.path().join("base");
+        std::fs::create_dir_all(&base).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(other.join("sub"), base.join("link")).unwrap();
+        let got = canon(base.join("link/../image.iso").to_str().unwrap());
+        assert_eq!(
+            got,
+            other.join("image.iso").to_str().unwrap().to_string(),
+            "the .. must resolve against the symlink target, not the link's parent"
+        );
+    }
+
+    #[test]
+    fn hybrid_summary_with_an_empty_flag_list_does_not_panic() {
+        assert!(!hybrid_summary_line_has_boot("System area summary:\n"));
+        assert!(!hybrid_summary_line_has_boot("System area summary: M\n"));
+        assert!(hybrid_summary_line_has_boot("System area summary: MBR\n"));
+    }
+
+    #[test]
+    fn held_device_refuses_a_device_identity_mismatch() {
+        // A regular file stands in for a block device here (never a real /dev
+        // node): with an expected rdev that cannot match, the open is refused.
+        let tmp = TempDir::new("held");
+        let f = tmp.path().join("disk.img");
+        std::fs::write(&f, vec![0u8; 64]).unwrap();
+        let err = match HeldDevice::acquire(f.to_str().unwrap(), true, 0xdeadbeef) {
+            Err(e) => e,
+            Ok(_) => panic!("expected a refusal"),
+        };
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("device identity mismatch"), "{m}"),
+            _ => panic!(),
+        }
+        // no expectation: the open succeeds and is flocked (regular files allow it)
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0).unwrap();
+        assert!(held.file().is_some());
+        // test files hold nothing
+        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0).unwrap();
+        assert!(held.file().is_none());
+    }
+
+    #[test]
+    fn unmount_target_refuses_a_protected_mount_seen_in_the_newer_snapshot() {
+        // The stick was fine at the first check, but by the time unmount_target
+        // reads its snapshot a system mount has appeared on it: refuse, do not
+        // unmount it.
+        let normal = v(r#"{"blockdevices":[
+            {"name":"tuxutiltest0","path":"/dev/tuxutiltest0","type":"disk","size":"8589934592","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],
+             "children":[{"name":"tuxutiltest0p1","path":"/dev/tuxutiltest0p1","type":"part","size":"8589000000","fstype":"ext4","mountpoints":[null]}]}
+        ]}"#);
+        let inverse = v(r#"{"blockdevices":[
+            {"name":"tuxutiltest0","path":"/dev/tuxutiltest0","type":"disk","children":[]},
+            {"name":"tuxutiltest0p1","path":"/dev/tuxutiltest0p1","type":"part","children":[{"name":"tuxutiltest0","path":"/dev/tuxutiltest0"}]}
+        ]}"#);
+        let mounts = v(
+            r#"{"filesystems":[{"target":"/home","source":"/dev/tuxutiltest0p1","fstype":"ext4"}]}"#,
+        );
+        let snap = (normal, inverse, mounts, String::new(), Vec::new());
+        let again = snap.clone();
+        let unmounted = std::cell::Cell::new(false);
+        let err = unmount_target_impl(
+            "/dev/tuxutiltest0",
+            &snap,
+            &|| Ok(again.clone()),
+            &|_, _| {
+                unmounted.set(true);
+                true
+            },
+        )
+        .unwrap_err();
+        assert!(
+            !unmounted.get(),
+            "no unmount may run once a protected mount is seen"
+        );
+        match err {
+            CliErr::Msg(m) => assert!(m.contains("holds /home"), "{m}"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn unmount_dedup_uses_the_resolved_device_identity() {
+        // findmnt reports a by-uuid alias, lsblk the sdXN node: one unmount.
+        let tmp = TempDir::new("dedup");
+        let part = tmp.path().join("sdb1");
+        std::fs::write(&part, b"").unwrap();
+        let alias = tmp.path().join("by-uuid/ALIAS");
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&part, &alias).unwrap();
+        let part_str = part.to_str().unwrap();
+        let alias_str = alias.to_str().unwrap();
+        let normal = v(&format!(
+            r#"{{"blockdevices":[{{"name":"sdb","path":"{part_str}/..","type":"disk","size":"8589934592","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],
+             "children":[{{"name":"sdb1","path":"{part_str}","type":"part","size":"8589000000","fstype":"vfat","mountpoints":["/run/media/user/STICK"]}}]}}]}}"#
+        ));
+        let disk_path = format!("{part_str}/..");
+        let inverse = v(&format!(
+            r#"{{"blockdevices":[{{"name":"sdb1","path":"{part_str}","type":"part","children":[{{"name":"sdb","path":"{disk_path}"}}]}}]}}"#
+        ));
+        let mounts = v(&format!(
+            r#"{{"filesystems":[{{"target":"/run/media/user/STICK","source":"{alias_str}","fstype":"vfat"}}]}}"#
+        ));
+        let snap = (normal, inverse, mounts, String::new(), Vec::new());
+        let again = (
+            v(r#"{"blockdevices":[]}"#),
+            v(r#"{"blockdevices":[]}"#),
+            v(r#"{"filesystems":[]}"#),
+            String::new(),
+            Vec::new(),
+        );
+        let calls = std::cell::RefCell::new(Vec::new());
+        unmount_target_impl(&disk_path, &snap, &|| Ok(again.clone()), &|dev, mp| {
+            calls
+                .borrow_mut()
+                .push((dev.map(String::from), mp.map(String::from)));
+            true
+        })
+        .unwrap();
+        // the by-uuid alias and the lsblk node resolved to the same device:
+        // exactly one unmount for the one mountpoint
+        assert_eq!(calls.borrow().len(), 1, "{:?}", calls.borrow());
     }
 }

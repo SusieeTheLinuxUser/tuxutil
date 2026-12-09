@@ -146,11 +146,12 @@ fn flash_list_marks_swap_on_the_stick_unsafe() {
         "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n/dev/sdb1\t\t\t\tpartition\t1024\t0\t-2\n",
     )
     .unwrap();
-    // sdb needs a child so /dev/sdb1 resolves to it in the inverse tree
+    // sdb needs a child so /dev/sdb1 resolves to it; the partition's fstype
+    // stays null so TUXUTIL_PROC_SWAPS is the ONLY source of the swap label
     let lsblk = std::fs::read_to_string(fx.dir.join("lsblk")).unwrap();
     let patched = lsblk.replace(
         r#"{"name":"sdb","path":"/dev/sdb","type":"disk","size":"32017047552","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],"children":[]}"#,
-        r#"{"name":"sdb","path":"/dev/sdb","type":"disk","size":"32017047552","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],"children":[{"name":"sdb1","path":"/dev/sdb1","type":"part","size":"32017000000","fstype":"swap","mountpoints":[null]}]}"#,
+        r#"{"name":"sdb","path":"/dev/sdb","type":"disk","size":"32017047552","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],"children":[{"name":"sdb1","path":"/dev/sdb1","type":"part","size":"32017000000","fstype":null,"mountpoints":[null]}]}"#,
     );
     assert_ne!(patched, lsblk, "the lsblk stub should have been patched");
     use std::os::unix::fs::PermissionsExt;

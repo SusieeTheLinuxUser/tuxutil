@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 // Global --dry-run: run() prints commands instead of executing them.
@@ -573,6 +574,33 @@ pub fn run_opts(
     run_inner(cmd, check, capture, stdin, extra_env)
 }
 
+/// PIDs of children this process spawned that have not been reaped yet. The
+/// flash cancel reaper polls this via /proc so it can wait for child tools
+/// WITHOUT waitpid: each child's exit status belongs to the code that spawned it.
+static CHILDREN: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+pub(crate) fn register_child(pid: u32) {
+    if let Ok(mut guard) = CHILDREN.lock() {
+        guard.push(pid as libc::pid_t);
+    }
+}
+
+pub(crate) fn unregister_child(pid: u32) {
+    if let Ok(mut guard) = CHILDREN.lock() {
+        guard.retain(|p| *p != pid as libc::pid_t);
+    }
+}
+
+/// True while any spawned child is still running (checked via /proc, no reaping).
+pub fn children_alive() -> bool {
+    let Ok(guard) = CHILDREN.lock() else {
+        return false;
+    };
+    guard
+        .iter()
+        .any(|pid| Path::new(&format!("/proc/{pid}")).exists())
+}
+
 /// Children must not inherit this process's blocked signal mask: flash's cancel
 /// path blocks SIGTERM so it can sigwait for it, and a child that inherited the
 /// block would ignore the killpg that is supposed to stop it.
@@ -631,7 +659,10 @@ fn run_inner(
         command.stdout(Stdio::piped());
     }
     let mut child = match command.spawn() {
-        Ok(child) => child,
+        Ok(child) => {
+            register_child(child.id());
+            child
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(RunError::NotFound(cmd[0].clone()));
         }
@@ -643,6 +674,7 @@ fn run_inner(
             });
         }
     };
+    let child_id = child.id();
     // Write stdin on another thread so a full stdout pipe cannot deadlock the child.
     let writer = match stdin_text {
         Some(text) => {
@@ -659,6 +691,7 @@ fn run_inner(
                     // then report through the normal command-error path.
                     let _ = child.kill();
                     let _ = child.wait();
+                    unregister_child(child_id);
                     return Err(RunError::Failed {
                         code: 1,
                         cmd: cmd.to_vec(),
@@ -684,6 +717,7 @@ fn run_inner(
             if let Some(writer) = writer {
                 let _ = writer.join();
             }
+            unregister_child(child_id);
             return Err(RunError::Failed {
                 code: 1,
                 cmd: cmd.to_vec(),
@@ -693,6 +727,7 @@ fn run_inner(
     if let Some(writer) = writer {
         let _ = writer.join();
     }
+    unregister_child(child_id);
     let out = Output {
         code: status.code().unwrap_or(1),
         stdout: stdout
@@ -718,13 +753,18 @@ pub fn query(cmd: &[String], timeout: Duration) -> Output {
         .stderr(Stdio::piped());
     reset_sigmask(&mut command);
     let child = match command.spawn() {
-        Ok(c) => c,
+        Ok(c) => {
+            register_child(c.id());
+            c
+        }
         Err(_) => return Output::not_found(),
     };
     let pid = child.id();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
+        let out = child.wait_with_output();
+        unregister_child(pid);
+        let _ = tx.send(out);
     });
     match rx.recv_timeout(timeout) {
         Ok(Ok(output)) => Output {

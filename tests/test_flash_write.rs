@@ -374,9 +374,8 @@ fn raw_write_no_verify_skips_the_readback() {
 #[test]
 fn write_raw_library_round_trip() {
     // The same round trip through the library, like Python's
-    // test_raw_write_round_trip calling flash.write_raw directly.
-    let _g = env_lock();
-    unsafe { std::env::set_var("TUXUTIL_FLASH_TEST_FILE", "1") };
+    // test_raw_write_round_trip calling flash.write_raw directly. Test mode
+    // is passed explicitly, not via the process environment.
     let dir = std::env::temp_dir().join(format!(
         "tuxutil-flashlib-{}-{}",
         std::process::id(),
@@ -392,10 +391,15 @@ fn write_raw_library_round_trip() {
     let target = work.join("disk.img");
     std::fs::write(&iso, &payload).unwrap();
     std::fs::write(&target, vec![0u8; payload.len()]).unwrap();
-    tuxutil::flash::write_raw(iso.to_str().unwrap(), target.to_str().unwrap(), false, true)
-        .unwrap();
+    tuxutil::flash::write_raw_with(
+        iso.to_str().unwrap(),
+        target.to_str().unwrap(),
+        false,
+        true,
+        true, // test mode, explicit
+    )
+    .unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), payload);
-    unsafe { std::env::remove_var("TUXUTIL_FLASH_TEST_FILE") };
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -430,6 +434,15 @@ fn big_writer_fixture(tag: &str) -> Fixture {
 }
 
 fn spawn_writer(fx: &Fixture, extra: &[&str], stdin: Stdio) -> std::process::Child {
+    spawn_writer_env(fx, extra, stdin, &[])
+}
+
+fn spawn_writer_env(
+    fx: &Fixture,
+    extra: &[&str],
+    stdin: Stdio,
+    extra_env: &[(&str, &str)],
+) -> std::process::Child {
     let mut args = vec![
         "flash".to_string(),
         "write".to_string(),
@@ -445,8 +458,8 @@ fn spawn_writer(fx: &Fixture, extra: &[&str], stdin: Stdio) -> std::process::Chi
         fx.dir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    Command::new(BIN)
-        .args(&args)
+    let mut cmd = Command::new(BIN);
+    cmd.args(&args)
         .env("PATH", path)
         .env("TUXUTIL_FLASH_TEST_FILE", "1")
         .env("TUXUTIL_FLASH_WORK", &fx.work)
@@ -454,15 +467,40 @@ fn spawn_writer(fx: &Fixture, extra: &[&str], stdin: Stdio) -> std::process::Chi
         .env_remove("WAYLAND_DISPLAY")
         .stdin(stdin)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn tuxutil")
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.spawn().expect("spawn tuxutil")
 }
 
 #[test]
 fn closing_stdin_stops_the_writer_when_asked() {
     let fx = big_writer_fixture("cancel");
-    let mut child = spawn_writer(&fx, &["--cancel-on-eof"], Stdio::piped());
+    // Block the writer inside a stubbed inspection stage: the xorriso stub
+    // announces it started (marker file), then blocks until SIGTERM kills it.
+    // Closing stdin only after that marker makes the cancel deterministic —
+    // the writer can no longer finish the write before the cancel lands.
+    let marker = fx.dir.join("xorriso-started");
+    write_stub(
+        &fx.dir,
+        "xorriso",
+        r#"touch "$TUXUTIL_STUB_MARKER"; sleep 60"#,
+    );
+    let mut child = spawn_writer_env(
+        &fx,
+        &["--cancel-on-eof"],
+        Stdio::piped(),
+        &[("TUXUTIL_STUB_MARKER", marker.to_str().unwrap())],
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the writer never reached the stubbed inspection stage"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     // Closing stdin is the GUI's cancel.
     drop(child.stdin.take());
     let out = child.wait_with_output().expect("wait");
@@ -471,9 +509,10 @@ fn closing_stdin_stops_the_writer_when_asked() {
     assert_eq!(out.status.code(), Some(143), "{text}");
     assert!(text.contains("cancelled"), "{text}");
     let target = std::fs::read(&fx.stick).unwrap();
-    assert!(
-        !target.ends_with(b"END"),
-        "the cancel must land before the last bytes are written"
+    assert_eq!(
+        target,
+        vec![0u8; target.len()],
+        "the cancel landed before any byte was written"
     );
 }
 
@@ -556,22 +595,17 @@ fn have_tools(tools: &[&str]) -> bool {
         .all(|t| std::env::split_paths(&path).any(|d| d.join(t).is_file()))
 }
 
-/// Env-mutating library tests must not run concurrently.
-fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
+/// Real sfdisk/mkfs.vfat/mcopy against a regular image file. The default test
+/// suite uses fixtures and stub executables only (AGENTS.md), so this runs
+/// only when explicitly opted in: TUXUTIL_FLASH_REAL_FAT_TEST=1 cargo test.
 #[test]
 fn fat_partition_copy_and_verify_on_an_image_file() {
-    if !have_tools(&["sfdisk", "mkfs.vfat", "mcopy"]) {
-        eprintln!("skipping: sfdisk, mkfs.vfat and mcopy are required");
+    if std::env::var("TUXUTIL_FLASH_REAL_FAT_TEST").as_deref() != Ok("1")
+        || !have_tools(&["sfdisk", "mkfs.vfat", "mcopy"])
+    {
+        eprintln!("skipping: set TUXUTIL_FLASH_REAL_FAT_TEST=1 (and install sfdisk, mkfs.vfat, mcopy) to run");
         return;
     }
-    let _g = env_lock();
-    unsafe { std::env::set_var("TUXUTIL_FLASH_TEST_FILE", "1") };
     let dir = std::env::temp_dir().join(format!(
         "tuxutil-fatcopy-{}-{}",
         std::process::id(),
@@ -593,8 +627,12 @@ fn fat_partition_copy_and_verify_on_an_image_file() {
     drop(f);
 
     // MBR with one FAT32 type-0x0C partition, formatted in place.
-    let (offset, length) =
-        tuxutil::flash::partition_and_format(target.to_str().unwrap(), false).unwrap();
+    let (offset, length) = tuxutil::flash::partition_and_format_with(
+        target.to_str().unwrap(),
+        false,
+        true, // test mode, explicit
+    )
+    .unwrap();
     assert!(length > 32 * 1024 * 1024);
     // Windows does not mount an EFI System Partition, so Setup would fail:
     // the single partition must be type "c", on a dos label.
@@ -611,6 +649,120 @@ fn fat_partition_copy_and_verify_on_an_image_file() {
     // still a regular file: test mode never opened a block device
     assert!(target.metadata().unwrap().is_file());
 
-    unsafe { std::env::remove_var("TUXUTIL_FLASH_TEST_FILE") };
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- the Windows FAT path end to end, with stub tools (default suite) ---
+
+#[test]
+fn windows_fat_path_end_to_end_with_stubs() {
+    let fx = Fixture::new("winfat");
+    let stub_dir = fx.dir.join("stub-out");
+    let stub_tree = fx.dir.join("tree");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let envs: Vec<(&str, String)> = vec![
+        ("TUXUTIL_STUB_DIR", stub_dir.to_string_lossy().into_owned()),
+        (
+            "TUXUTIL_STUB_TREE",
+            stub_tree.to_string_lossy().into_owned(),
+        ),
+    ];
+    // 7z: list a sources/install.wim (mode windows), "extract" a small tree.
+    write_stub(
+        &fx.dir,
+        "7z",
+        r#"case "$1" in
+             l) printf '%s\n' '----------' 'Path = sources/install.wim' 'Size = 4096' 'Folder = -' ''; exit 0;;
+             x) dest=""; for a in "$@"; do case "$a" in -o*) dest="${a#-o}";; esac; done
+                mkdir -p "$dest/sources" "$TUXUTIL_STUB_TREE/sources"
+                head -c 4096 /dev/zero > "$dest/sources/install.wim"
+                cp "$dest/sources/install.wim" "$TUXUTIL_STUB_TREE/sources/install.wim"
+                printf 'setup' > "$dest/setup.exe"; cp "$dest/setup.exe" "$TUXUTIL_STUB_TREE/setup.exe"
+                exit 0;;
+           esac; exit 0"#,
+    );
+    // xorriso: no system area -> not hybrid -> windows mode
+    write_stub(
+        &fx.dir,
+        "xorriso",
+        "echo 'xorriso : NOTE : No System Area was loaded'; exit 0",
+    );
+    // sfdisk: record the stdin script; answer --json with one type-0x0C partition.
+    write_stub(
+        &fx.dir,
+        "sfdisk",
+        r#"if [ "$1" = "--json" ]; then
+             printf '%s\n' '{"partitiontable":{"label":"dos","sectorsize":512,"partitions":[{"start":2048,"size":129024,"type":"c"}]}}'
+             exit 0
+           fi
+           cat > "$TUXUTIL_STUB_DIR/sfdisk.stdin"; exit 0"#,
+    );
+    write_stub(
+        &fx.dir,
+        "mkfs.vfat",
+        r#"printf '%s\n' "$@" > "$TUXUTIL_STUB_DIR/mkfs.args"; exit 0"#,
+    );
+    // mcopy: read-back mode (last arg "-") cats the stub tree file; copy mode records args+env.
+    write_stub(
+        &fx.dir,
+        "mcopy",
+        r#"rel=""; last=""; for a in "$@"; do last="$a"; case "$a" in ::/*) rel="$a";; esac; done
+           if [ "$last" = "-" ]; then cat "$TUXUTIL_STUB_TREE/${rel#::/}"; exit 0; fi
+           printf '%s\n' "$@" > "$TUXUTIL_STUB_DIR/mcopy-copy.args"
+           printf '%s\n' "$MTOOLS_SKIP_CHECK" > "$TUXUTIL_STUB_DIR/mcopy-env"
+           exit 0"#,
+    );
+    write_stub(&fx.dir, "wimlib-imagex", "exit 0");
+    // a 1 MiB stick image
+    let stick = fx.work.join("stick.img");
+    std::fs::write(&stick, vec![0u8; 1024 * 1024]).unwrap();
+    let args = vec![
+        "flash",
+        "write",
+        fx.iso.to_str().unwrap(),
+        stick.to_str().unwrap(),
+        "--confirm",
+        stick.to_str().unwrap(),
+    ];
+    let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let out = fx.run_env(&args, &env_refs, &[]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(
+        text.contains("flash: mode windows (UEFI FAT32 copy; ISO has no hybrid boot)"),
+        "{text}"
+    );
+    assert!(text.contains("flash: verified 2 files"), "{text}");
+    assert!(text.contains("@progress 100 verified"), "{text}");
+    // sfdisk got the dos/type-c script on stdin, mkfs the logical-sector offset
+    let sfdisk_stdin = std::fs::read_to_string(stub_dir.join("sfdisk.stdin")).unwrap();
+    assert!(
+        sfdisk_stdin.contains("label: dos") && sfdisk_stdin.contains("type=c"),
+        "{sfdisk_stdin}"
+    );
+    let mkfs_args = std::fs::read_to_string(stub_dir.join("mkfs.args")).unwrap();
+    assert!(
+        mkfs_args.contains("-I") && mkfs_args.contains("--offset=2048"),
+        "{mkfs_args}"
+    );
+    // mcopy copied with the skip-check env and a null stdin path
+    let copy_args = std::fs::read_to_string(stub_dir.join("mcopy-copy.args")).unwrap();
+    assert!(copy_args.contains("::/"), "{copy_args}");
+    assert_eq!(
+        std::fs::read_to_string(stub_dir.join("mcopy-env"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    // scratch cleaned up
+    let leftovers: Vec<_> = std::fs::read_dir(&fx.work)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("tuxutil-flash-")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "scratch left behind: {leftovers:?}");
 }

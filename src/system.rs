@@ -655,9 +655,13 @@ pub fn tracked_children() -> Vec<libc::pid_t> {
 /// Signal exactly the tracked children — never a whole process group, which
 /// could reach unrelated processes sharing it. Each signal goes through the
 /// child's pidfd, so it reaches the exact process even if the PID was reused.
+/// The registry lock is HELD while signaling, so a concurrent unregister
+/// cannot close a pidfd (and let its number be reused) mid-signal.
 pub fn signal_tracked_children(sig: libc::c_int) {
-    let snapshot = CHILDREN.lock().map(|g| g.clone()).unwrap_or_default();
-    for c in snapshot {
+    let Ok(guard) = CHILDREN.lock() else {
+        return;
+    };
+    for c in guard.iter() {
         if c.pidfd >= 0 {
             pidfd_send_signal(c.pidfd, sig);
         } else {

@@ -1189,61 +1189,29 @@ fn live_mountpoint_source(mountpoint: &str) -> Option<String> {
     }
 }
 
+/// Unmount exactly the approved mount INSTANCE: `umount <mountpoint>`, and
+/// only when a LIVE findmnt still maps that mountpoint to the approved device.
+/// Never `umount <device>` / `udisksctl -b <device>`: those can select a
+/// different (possibly protected) mount of the same device that appeared
+/// after the snapshot, and never a bare mountpoint that some other filesystem
+/// has since taken over.
 fn unmount_one(device: Option<&str>, mountpoint: Option<&str>) -> bool {
-    if let Some(dev) = device {
-        if !dev.is_empty() && dev != "swap" && dev != "[SWAP]" {
-            if system::which("udisksctl").is_some() {
-                let out = system::query(
-                    &[
-                        "udisksctl".into(),
-                        "unmount".into(),
-                        "-b".into(),
-                        dev.into(),
-                    ],
-                    Duration::from_secs(30),
-                );
-                if out.code == 0 {
-                    return true;
-                }
-            }
-            // umount by device can only detach a filesystem ON that device,
-            // wherever it is mounted — never an unrelated occupant.
-            let out = system::query(&["umount".into(), dev.into()], Duration::from_secs(30));
-            if out.code == 0 {
-                return true;
-            }
-        }
+    let (Some(dev), Some(mp)) = (device, mountpoint) else {
+        return false;
+    };
+    if mp.is_empty() || mp == "swap" || mp == "[SWAP]" || dev.is_empty() {
+        return false;
     }
-    // Last resort: umount by mountpoint. Only do that when a LIVE findmnt still
-    // maps the mountpoint to the approved device — otherwise some other
-    // filesystem may have taken the mountpoint since our snapshot, and
-    // unmounting the bare path would detach that stranger.
-    if let Some(mp) = mountpoint {
-        if !mp.is_empty() && mp != "swap" && mp != "[SWAP]" {
-            let approved = device
-                .map(|dev| {
-                    device_from_source(&Value::String(dev.to_string()))
-                        .unwrap_or_else(|| dev.to_string())
-                })
-                .map(|d| canon(&d));
-            let live = live_mountpoint_source(mp)
-                .map(|src| canon(&device_from_source(&Value::String(src.clone())).unwrap_or(src)));
-            let may_unmount = match (approved, live) {
-                (Some(approved), Some(live)) => approved == live,
-                // No device to verify against (non-device source): keep the old
-                // behavior; such mounts never resolve onto the target disk.
-                (None, _) => true,
-                (_, None) => false,
-            };
-            if may_unmount {
-                let out = system::query(&["umount".into(), mp.into()], Duration::from_secs(30));
-                if out.code == 0 {
-                    return true;
-                }
-            }
-        }
+    let approved = canon(
+        &device_from_source(&Value::String(dev.to_string())).unwrap_or_else(|| dev.to_string()),
+    );
+    let live = live_mountpoint_source(mp)
+        .map(|src| canon(&device_from_source(&Value::String(src.clone())).unwrap_or(src)));
+    if live.as_deref() != Some(approved.as_str()) {
+        return false;
     }
-    false
+    let out = system::query(&["umount".into(), mp.into()], Duration::from_secs(30));
+    out.code == 0
 }
 
 /// Unmount filesystems that resolve onto this disk. Abort if any remain.
@@ -1413,23 +1381,35 @@ fn assert_writable_target_with(
     Ok(real)
 }
 
-/// Kernel check, then keep other writers away while writing. A first
-/// O_RDWR|O_EXCL probe fails with EBUSY if anything still holds an exclusive
-/// claim on the disk (md, LVM, btrfs member — things no lsblk mountpoint
-/// shows). The hold itself is a NON-exclusive O_RDWR fd plus flock: the
-/// external tools (mkfs.vfat opens its target O_RDWR|O_EXCL) must be able to
-/// open the same device through /proc/<pid>/fd/N, which an exclusive claim
-/// would refuse with EBUSY.
+/// Kernel check, then keep other writers away while writing. An O_RDWR|O_EXCL
+/// open fails with EBUSY if anything still holds an exclusive claim on the
+/// disk (md, LVM, btrfs member — things no lsblk mountpoint shows).
+///
+/// `exclusive` selects what is HELD after the probe:
+/// - raw writes (exclusive=true) keep the O_EXCL fd itself: nothing reopens
+///   the device by path during a raw write, so the kernel-level claim is the
+///   strongest hold and a mount racing the probe cannot slip in.
+/// - the FAT tool path (exclusive=false) must let the child tools reopen the
+///   device through /proc/<pid>/fd/N — mkfs.vfat opens its target
+///   O_RDWR|O_EXCL, which an exclusive claim would refuse with EBUSY — so it
+///   probes with O_EXCL, then holds a non-exclusive O_RDWR fd + flock.
+///
+/// Both opens are rdev-checked against the device the checks approved.
 #[derive(Debug)]
 pub struct HeldDevice {
-    // One flocked O_RDWR fd: the kernel probe, the automounter lock and all
-    // destructive I/O go through this same open, so a device swapped onto
-    // the path after the checks cannot be claimed or written by mistake.
+    // One flocked fd: the kernel probe and all destructive I/O go through this
+    // same open, so a device swapped onto the path after the checks cannot be
+    // claimed or written by mistake.
     file: Option<std::fs::File>,
 }
 
 impl HeldDevice {
-    pub fn acquire(path: &str, block: bool, expect_rdev: u64) -> Result<HeldDevice, CliErr> {
+    pub fn acquire(
+        path: &str,
+        block: bool,
+        expect_rdev: u64,
+        exclusive: bool,
+    ) -> Result<HeldDevice, CliErr> {
         if !block {
             return Ok(HeldDevice { file: None });
         }
@@ -1456,9 +1436,20 @@ impl HeldDevice {
                 "{path} changed since the safety checks (device identity mismatch); refusing"
             )));
         }
+        if exclusive {
+            // Keep the exclusive fd itself as the hold (raw path).
+            if unsafe { libc::flock(probe, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::close(probe) };
+                return Err(refuse(format!("{path} is in use: {err}")));
+            }
+            return Ok(HeldDevice {
+                file: Some(unsafe { std::fs::File::from_raw_fd(probe) }),
+            });
+        }
         unsafe { libc::close(probe) };
-        // The hold: non-exclusive so the child tools can reopen the device
-        // through this fd, flocked so cooperative writers stay out.
+        // FAT tool path: non-exclusive hold so the child tools can reopen the
+        // device through this fd, flocked so cooperative writers stay out.
         let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
         if fd < 0 {
             return Err(refuse(format!(
@@ -1673,7 +1664,7 @@ pub fn write_raw_with(
     {
         // One open, bound to the approved device, is used for the write AND
         // the read-back: no pathname is reopened in between.
-        let held = HeldDevice::acquire(target, block, expect_rdev)?;
+        let held = HeldDevice::acquire(target, block, expect_rdev, true)?; // raw: keep the O_EXCL claim
         held.check_rdev(expect_rdev)?;
         let owned_dst;
         let dst: &std::fs::File = match held.file() {
@@ -2349,10 +2340,20 @@ pub fn write_windows(
 ) -> Result<(), CliErr> {
     system::require_tools(&["7z", "sfdisk", "mkfs.vfat", "mcopy", "wimlib-imagex"])
         .map_err(refuse)?;
-    let work = make_scratch()?;
-    if let Ok(mut guard) = SCRATCH_DIR.lock() {
-        *guard = Some(work.clone());
-    }
+    // Create AND publish the scratch dir under the same lock the reaper's
+    // cleanup takes, refusing if cancellation already began: the reaper then
+    // either sees the path and removes it, or no dir is created at all.
+    let work = {
+        let mut guard = SCRATCH_DIR
+            .lock()
+            .map_err(|_| CliErr::Msg("flash: scratch lock poisoned".to_string()))?;
+        if system::shutdown_started() {
+            return Err(CliErr::Msg("flash: cancelled".to_string()));
+        }
+        let w = make_scratch()?;
+        *guard = Some(w.clone());
+        w
+    };
     let _scratch = ScratchGuard(work.clone());
     let tree = work.join("extract");
     extract_iso(iso, &tree)?;
@@ -2375,10 +2376,10 @@ pub fn write_windows(
         )));
     }
     {
-        let held = HeldDevice::acquire(&plan.device, plan.block, plan.rdev)?;
-        // Every destructive tool runs through the held open: /proc/<pid>/fd/N
-        // for a block device (a pathname could be re-resolved to a replacement
-        // stick between check and write), the plain path for a test file.
+        let held = HeldDevice::acquire(&plan.device, plan.block, plan.rdev, false)?; // FAT tools reopen via /proc/<pid>/fd/N
+                                                                                     // Every destructive tool runs through the held open: /proc/<pid>/fd/N
+                                                                                     // for a block device (a pathname could be re-resolved to a replacement
+                                                                                     // stick between check and write), the plain path for a test file.
         let tool_path = held.device_path().unwrap_or_else(|| plan.device.clone());
         held.check_rdev(plan.rdev)?;
         let _held = held;
@@ -3897,7 +3898,7 @@ mod review_fix_tests {
         let tmp = TempDir::new("held");
         let f = tmp.path().join("disk.img");
         std::fs::write(&f, vec![0u8; 64]).unwrap();
-        let err = match HeldDevice::acquire(f.to_str().unwrap(), true, 0xdeadbeef) {
+        let err = match HeldDevice::acquire(f.to_str().unwrap(), true, 0xdeadbeef, true) {
             Err(e) => e,
             Ok(_) => panic!("expected a refusal"),
         };
@@ -3906,10 +3907,10 @@ mod review_fix_tests {
             _ => panic!(),
         }
         // no expectation: the open succeeds and is flocked (regular files allow it)
-        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true).unwrap();
         assert!(held.file().is_some());
         // test files hold nothing
-        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false).unwrap();
         assert!(held.file().is_none());
     }
 
@@ -4041,7 +4042,7 @@ mod toctou_fix_tests {
         std::fs::create_dir_all(&work).unwrap();
         let f = work.join("disk.img");
         std::fs::write(&f, b"device-bytes").unwrap();
-        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true).unwrap();
         let fd_path = held.device_path().expect("block holds have a device_path");
         // /proc/<pid>/fd/N, not /proc/self (that would resolve in the tool child)
         let expected = format!("/proc/{}/fd/", std::process::id());
@@ -4057,7 +4058,7 @@ mod toctou_fix_tests {
         }
         held.check_rdev(0).unwrap();
         // test files expose no device path
-        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false).unwrap();
         assert!(held.device_path().is_none());
     }
 

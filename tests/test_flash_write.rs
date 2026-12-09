@@ -792,21 +792,22 @@ fn windows_fat_path_end_to_end_with_stubs() {
             .trim(),
         "1"
     );
-    // copy and read-back both used the same FAT image spec (target@@offset)
+    // every mcopy call (copy AND read-back) used the exact same image spec:
+    // the canonical stick path at the 1 MiB partition offset — unfiltered, so
+    // a call that omitted -i shows up as an empty/wrong record
     let i_args = std::fs::read_to_string(stub_dir.join("mcopy-i.args")).unwrap();
-    let specs: Vec<&str> = i_args.lines().filter(|l| !l.is_empty()).collect();
+    let records: Vec<&str> = i_args.lines().collect();
+    let expected = format!(
+        "{}@@1048576",
+        tuxutil::flash::canon(stick.to_str().unwrap())
+    );
     assert!(
-        specs.len() >= 2,
+        records.len() >= 2,
         "expected copy and read-back -i specs, got {i_args:?}"
     );
     assert!(
-        specs.iter().all(|s| *s == specs[0]),
-        "copy and read-back used different image specs: {specs:?}"
-    );
-    assert!(
-        specs[0].ends_with("@@1048576"),
-        "the image spec must address the partition at the 1 MiB offset: {}",
-        specs[0]
+        records.iter().all(|r| *r == expected),
+        "every mcopy call must use the exact image spec {expected:?}, got {records:?}"
     );
     // scratch cleaned up
     let leftovers: Vec<_> = std::fs::read_dir(&fx.work)

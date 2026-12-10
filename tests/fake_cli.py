@@ -416,6 +416,7 @@ def main():
                     "removable": True,
                     "safe": True,
                     "reason": "",
+                    "mounted": ["/run/media/user/BACKUP"],
                 },
                 {
                     "path": "/dev/sdc",

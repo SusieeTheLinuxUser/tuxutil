@@ -150,6 +150,22 @@ def positional(path):
     return f"./{path}" if path.startswith("-") else path
 
 
+ROOT_JOB_BUSY = ("This job runs as root through your package manager. Stopping it halfway can leave "
+                 "your system half-updated, so it can't be cancelled. Wait for it to finish.")
+
+
+def mounted_at(dev):
+    """Mount points `flash list` reported on a disk (empty when none, or from an older CLI)."""
+    mounted = dev.get("mounted")
+    return [m for m in mounted if isinstance(m, str) and m] if isinstance(mounted, list) else []
+
+
+def remove_confirm_text(names):
+    return ("Remove these apps?\n\n" + "\n".join(f"• {n}" for n in names) +
+            "\n\nOn Debian, Ubuntu and Fedora your package manager may also remove "
+            "other packages that need them.")
+
+
 THEMES = {
     "dark": {
         "bg": "#16181d", "surface": "#1e2127", "raised": "#2a2e37", "field": "#121419", "border": "#363b46",
@@ -749,12 +765,27 @@ if HAS_PYSIDE6:
                     f"Please select at least one {self.catalog_type[:-1]} to {action}.",
                 )
                 return
+            if self.catalog_type == "apps" and action == "remove" and not self.confirm_remove(ids):
+                return
             self.main_win.run_cli_job(
                 [self.catalog_type, action, *ids],
                 f"{ {'install': 'Installing', 'remove': 'Removing', 'apply': 'Applying', 'undo': 'Undoing'}[action] } "
                 f"{len(ids)} {self.catalog_type}",
                 on_finished=self.load_catalog,
+                is_root=True,
             )
+
+        def confirm_remove(self, ids):
+            names = {}
+            for i in range(self.tree.topLevelItemCount()):
+                cat_item = self.tree.topLevelItem(i)
+                for j in range(cat_item.childCount()):
+                    d = cat_item.child(j).data(0, Qt.UserRole) or {}
+                    names.setdefault(d.get("id"), d.get("name") or d.get("id"))
+            answer = QMessageBox.warning(
+                self, "Remove Apps?", remove_confirm_text([names.get(i, i) for i in ids]),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            return answer == QMessageBox.Yes
 
     class IsoBuilderTab(QWidget):
         """Shared implementation for Windows ISO and Linux ISO customizer tabs."""
@@ -1189,6 +1220,7 @@ if HAS_PYSIDE6:
             super().__init__()
             self.active_process = None
             self.active_job_is_flash = False
+            self.active_job_is_root = False
             self.last_saved_path = ""
             self._active_queries = set()
             self._closing = False
@@ -1208,6 +1240,11 @@ if HAS_PYSIDE6:
             if self.active_process and self.active_job_is_flash:
                 # The root writer shares this window's output pipe, so closing could kill it mid-write.
                 QMessageBox.information(self, "USB Flash Running", "Wait for the USB flash to finish, or press Cancel and wait for it to stop. Then close this window.")
+                event.ignore()
+                return
+            if self.active_process and self.active_job_is_root:
+                # Killing our side would leave the root package manager running cut off, mid-transaction.
+                QMessageBox.information(self, "System Job Running", ROOT_JOB_BUSY)
                 event.ignore()
                 return
             if self.active_process:
@@ -1361,7 +1398,7 @@ if HAS_PYSIDE6:
             self.btn_install_missing = QPushButton("Install Missing Tools")
             self.btn_install_missing.setObjectName("primaryAction")
             self.btn_install_missing.setEnabled(False)
-            self.btn_install_missing.clicked.connect(lambda: self.run_cli_job(["doctor", "--install"], "Installing Tools", on_finished=self.load_doctor_info))
+            self.btn_install_missing.clicked.connect(lambda: self.run_cli_job(["doctor", "--install"], "Installing Tools", on_finished=self.load_doctor_info, is_root=True))
             self.btn_refresh_doctor = QPushButton("Refresh Status")
             self.btn_refresh_doctor.clicked.connect(self.load_doctor_info)
             btn_row.addWidget(self.btn_install_missing)
@@ -1449,7 +1486,7 @@ if HAS_PYSIDE6:
             row = QHBoxLayout()
             self.btn_run_update = QPushButton("Run Update")
             self.btn_run_update.setObjectName("primaryAction")
-            self.btn_run_update.clicked.connect(lambda: self.run_cli_job(["update"], "System and Flatpak Update"))
+            self.btn_run_update.clicked.connect(lambda: self.run_cli_job(["update"], "System and Flatpak Update", is_root=True))
             row.addWidget(self.btn_run_update)
             row.addStretch()
             layout.addLayout(row)
@@ -1584,8 +1621,11 @@ if HAS_PYSIDE6:
                     reason = dev.get("reason") or ""
 
                     if safe:
-                        self.device_combo.addItem(f"{model} — {path} ({size})", dev)
-                        if first_safe == -1:
+                        mounted = mounted_at(dev)
+                        note = f" — mounted at {', '.join(mounted)}" if mounted else ""
+                        self.device_combo.addItem(f"{model} — {path} ({size}){note}", dev)
+                        # A disk with mounted data is never picked for the user.
+                        if first_safe == -1 and not mounted:
                             first_safe = idx
                     else:
                         self.device_combo.addItem(f"Blocked: {model} — {path} ({size}): {reason or 'system drive'}", dev)
@@ -1594,7 +1634,8 @@ if HAS_PYSIDE6:
                         self.device_combo.model().setData(m_idx, 0, Qt.UserRole - 1)
 
                 self.device_combo.blockSignals(False)
-                if first_safe != -1:
+                if first_safe != -1 or any(d.get("safe") for d in devices):
+                    # -1 when every usable disk is mounted: the user has to pick one on purpose.
                     self.device_combo.setCurrentIndex(first_safe)
                 self.on_device_selection_changed()
 
@@ -1626,7 +1667,12 @@ if HAS_PYSIDE6:
             else:
                 self.lbl_selected_device.setText(f"{model}, {path}, {size}")
                 # Hard rule: The confirm text must state the device model and size
-                self.lbl_confirm_prompt.setText(f"To proceed, type the device path exactly ({path}) to confirm flashing {model} ({size}):")
+                prompt = f"To proceed, type the device path exactly ({path}) to confirm flashing {model} ({size}):"
+                mounted = mounted_at(dev)
+                if mounted:
+                    prompt = (f"WARNING: {path} is mounted at {', '.join(mounted)}. "
+                              f"Everything on it will be erased.\n" + prompt)
+                self.lbl_confirm_prompt.setText(prompt)
                 self.confirm_input.setEnabled(True)
                 self.validate_flash_confirm()
 
@@ -1810,13 +1856,15 @@ if HAS_PYSIDE6:
             proc.errorOccurred.connect(on_error)
             proc.start(full_cmd[0], full_cmd[1:])
 
-        def run_cli_job(self, args, job_title="Job", is_flash=False, on_finished=None, env=None):
+        def run_cli_job(self, args, job_title="Job", is_flash=False, on_finished=None, env=None, is_root=False):
             """Run a long job via QProcess, streaming log output and parsing @progress lines."""
             if self.active_process is not None:
                 QMessageBox.warning(self, "Job In Progress", "A job is already running. Please wait or cancel it first.")
                 return
 
             self.active_job_is_flash = is_flash
+            # Root package jobs (update, installs, removes, tweaks) can't be cancelled safely.
+            self.active_job_is_root = is_root
             self.last_saved_path = ""
             self.job_cancelled = False
             base_cmd = get_cli_base_cmd()
@@ -1836,7 +1884,8 @@ if HAS_PYSIDE6:
             self.progress_bar.setVisible(True)
             self.btn_cancel_job.setVisible(True)
             self._set_log_visible(True)
-            self.btn_cancel_job.setEnabled(True)
+            self.btn_cancel_job.setEnabled(not is_root)
+            self.btn_cancel_job.setToolTip(ROOT_JOB_BUSY if is_root else "")
             self.set_actions_enabled(False)
 
             proc = QProcess(self)
@@ -1915,6 +1964,9 @@ if HAS_PYSIDE6:
 
         def on_cancel_active_job(self):
             if not self.active_process:
+                return
+            if self.active_job_is_root:
+                QMessageBox.information(self, "System Job Running", ROOT_JOB_BUSY)
                 return
 
             self.log_text.appendPlainText("\nTerminating job at user request...")

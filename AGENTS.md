@@ -32,8 +32,10 @@ apps list:     [{"id","name","category","description","installed":bool,"availabl
 tweaks list:   [{"id","name","category","description","risk":"low|medium|high","applied":bool|null,"available":bool}]
 winiso info:   {"editions":[{"index":int,"name","arch","size_bytes":int,"build"}]}
 linuxiso info: {"family","squashfs","label","arch","supported":bool,"notes"}
-flash list:    [{"path","id","model","size_bytes":int,"transport","removable":bool,"safe":bool,"reason"}]
-               id = "size:model:serial". Pass it as --expect-id (the GUI does) so a stick swapped onto the same /dev path is refused.
+flash list:    [{"path","id","model","size_bytes":int,"transport","removable":bool,"safe":bool,"reason","mounted":[...]}]
+               id = "size:model:serial:diskseq" (":diskseq" left out on kernels without /sys/block/X/diskseq). Pass it as
+               --expect-id (the GUI does) so a stick or card swapped onto the same /dev path is refused.
+               mounted = every mount point on the disk; a safe disk may still have data mounts, which the GUI warns about and never pre-selects.
 iso list:      [{"id","name","kind":"linux|windows","direct":bool,"page","notes"}]
 winiso options --json, linuxiso options --json:
                [{"flag":"--name","type":"bool|str|path|list|choice","label","help","default","choices":[...]}]
@@ -42,7 +44,7 @@ winiso options --json, linuxiso options --json:
 
 ## Rust port
 
-- The Rust crate at the repo root (`Cargo.toml`, `src/`, `tests/*.rs`) is the port described in [docs/rust-port-plan.md](docs/rust-port-plan.md). Until the cutover PR the Python package above stays the shipping app and both live side by side; `apps.json`/`tweaks.json`/`isodl.json` are shared data files read by both. Port status: phases 0-2 and phase 4 (`flash list/write`, writer included, `TUXUTIL_FLASH_TEST_FILE` test mode) are merged in `dev` (#82, #84); phase 3 `linuxiso info/options/build` (`src/linuxiso.rs`, including the `unshare --map-auto --map-root-user` re-exec) is in review on this branch (#83). App/tweak mutations, downloads, and the GUI are still later phases.
+- The Rust crate at the repo root (`Cargo.toml`, `src/`, `tests/*.rs`) is the port described in [docs/rust-port-plan.md](docs/rust-port-plan.md). Until the cutover PR the Python package above stays the shipping app and both live side by side; `apps.json`/`tweaks.json`/`isodl.json` are shared data files read by both. Port status: phases 0-2 and phase 4 (`flash list/write`, writer included, `TUXUTIL_FLASH_TEST_FILE` test mode) are merged in `dev` (#82, #84); phase 3 `linuxiso info/options/build` (`src/linuxiso.rs`, including the `unshare --map-auto --map-root-user` re-exec) is merged too (#83). App/tweak mutations, downloads, and the GUI are still later phases.
 - CI runs both suites (`python -m unittest ...` and `cargo test` + clippy + fmt); `ci-ok` requires both jobs. Locally: `nice -n 19 env -u LD_LIBRARY_PATH CARGO_BUILD_JOBS=4 cargo test` and `cargo clippy --all-targets -- -D warnings`.
 - Rust integration tests in `tests/test_*.rs` drive the compiled binary (`env!("CARGO_BIN_EXE_tuxutil")`); pure logic gets unit tests in the modules. Same constraint: no root, no ISOs, no network, stub executables on `PATH` only. `TUXUTIL_OS_RELEASE` points `system::detect` at a fixture file (the Python tests mock `detect()` instead).
 

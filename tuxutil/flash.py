@@ -89,7 +89,7 @@ def load_snapshot():
     Parent links come from both trees. ``lsblk -s`` is what resolves a mount
     on a LUKS/LVM/md/btrfs child back to the disk that holds it.
     """
-    normal = json.loads(capture(["lsblk", "--json", "--bytes", "-o", LSBLK_COLS]))
+    normal = add_diskseq(json.loads(capture(["lsblk", "--json", "--bytes", "-o", LSBLK_COLS])))
     inverse = json.loads(capture(["lsblk", "-s", "--json", "--bytes", "-o", LSBLK_COLS]))
     mounts = json.loads(capture(["findmnt", "-J", "-o", "TARGET,SOURCE,FSTYPE"]))
     try:
@@ -100,6 +100,22 @@ def load_snapshot():
 
 
 UNREADABLE_ZRAM = "unreadable zram backing_dev"
+
+
+def add_diskseq(doc, root="/sys/block"):
+    """Put the kernel's diskseq on every disk node. It changes on every replug and
+    media change, so a swapped card in the same reader slot gets a new disk_id.
+    Old kernels have no diskseq file; only then is it left out."""
+    for node in walk_doc(doc):
+        if node.get("type") != "disk" or not node.get("path"):
+            continue
+        try:
+            node["diskseq"] = (Path(root) / os.path.basename(node["path"]) / "diskseq").read_text().strip()
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            refuse(f"cannot read diskseq of {node['path']}: {err}")
+    return doc
 
 
 def zram_backing_devs(root="/sys/block"):
@@ -345,8 +361,9 @@ def disk_id(node):
     except (TypeError, ValueError):
         size = 0
     # Escaped, so a colon inside a model or serial can't shift where the id splits.
-    model, serial = (str(node.get(k) or "").strip().replace("%", "%25").replace(":", "%3A") for k in ("model", "serial"))
-    return f"{size}:{model}:{serial}"
+    model, serial, seq = (str(node.get(k) or "").strip().replace("%", "%25").replace(":", "%3A")
+                          for k in ("model", "serial", "diskseq"))
+    return f"{size}:{model}:{serial}" + (f":{seq}" if seq else "")
 
 
 def list_disks(normal, inverse, findmnt_doc, swaps_text, zram_backing=()):
@@ -362,7 +379,8 @@ def list_disks(normal, inverse, findmnt_doc, swaps_text, zram_backing=()):
             continue
         seen.add(path)
         merged = devices.get(path, node)
-        reason = disk_reason(merged, mounts.get(canon(path), set()))
+        labels = mounts.get(canon(path), set())
+        reason = disk_reason(merged, labels)
         transport = merged.get("tran") or ""
         if not isinstance(transport, str):
             transport = ""
@@ -379,6 +397,7 @@ def list_disks(normal, inverse, findmnt_doc, swaps_text, zram_backing=()):
             "removable": as_bool(merged.get("rm")),
             "safe": reason == "",
             "reason": reason,
+            "mounted": sorted(labels),
         })
     return rows
 
@@ -449,8 +468,8 @@ def prepare(iso, device, confirm, snapshot=None, expect_id=None):
         if expect_id is not None:
             node = node_for(real, build_topology(snapshot[0], snapshot[1])[0])
             # Exact match, serial included: a stick with no serial must not stand in for one with.
-            # ponytail: two serial-less sticks of one model and size still look the same to lsblk;
-            # a by-id/USB-port check would be needed to tell those apart.
+            # diskseq (see add_diskseq) tells identical sticks and swapped cards apart.
+            # ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
             if node is None or disk_id(node) != expect_id:
                 refuse(f"{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again")
         size = _block_size(real, snapshot)

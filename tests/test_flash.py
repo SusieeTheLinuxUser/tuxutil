@@ -135,7 +135,9 @@ class SafetyTest(unittest.TestCase):
         self.assertEqual(row["reason"], "")
         self.assertTrue(row["removable"])
         self.assertEqual(row["model"], "Ultra")
-        required = {"path", "model", "size_bytes", "transport", "removable", "safe", "reason"}
+        # Still safe, but the list says where it is mounted so the GUI can warn and not pre-select it.
+        self.assertEqual(row["mounted"], ["/run/media/user/STICK"])
+        required = {"path", "model", "size_bytes", "transport", "removable", "safe", "reason", "mounted"}
         self.assertTrue(required <= set(row))
         self.assertIsInstance(row["size_bytes"], int)
 
@@ -406,6 +408,20 @@ class WriteGuardTest(unittest.TestCase):
         self.assertNotEqual(ident("A", "1"), ident("A", "1", size=16))
         # Colons in a model or serial are escaped, so they can't shift the fields.
         self.assertNotEqual(ident("A:B", ""), ident("A", "B:"))
+
+    def test_diskseq_tells_a_swapped_card_apart(self):
+        # Same reader, same size: only the kernel's diskseq changes when the card is swapped.
+        doc = lambda: {"blockdevices": [disk("sdb", "/dev/sdb", 8 << 30, "usb", True, model="Reader")]}
+        with tempfile.TemporaryDirectory() as root:
+            no_file = flash.disk_id(flash.add_diskseq(doc(), root)["blockdevices"][0])
+            self.assertEqual(no_file, flash.disk_id(doc()["blockdevices"][0]))  # missing file: left out
+            Path(root, "sdb").mkdir()
+            Path(root, "sdb", "diskseq").write_text("17\n")
+            first = flash.disk_id(flash.add_diskseq(doc(), root)["blockdevices"][0])
+            Path(root, "sdb", "diskseq").write_text("18\n")
+            second = flash.disk_id(flash.add_diskseq(doc(), root)["blockdevices"][0])
+        self.assertTrue(first.endswith(":17"), first)
+        self.assertNotEqual(first, second)
 
     def test_a_swap_during_unmount_is_refused_by_the_recheck(self):
         stick = lambda model, serial: snap([dict(disk("sdb", "/dev/sdb", 8 << 30, "usb", True, model=model), serial=serial)])

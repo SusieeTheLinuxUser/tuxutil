@@ -51,7 +51,8 @@ def option_specs():
          "help": "Hostname written to /etc/hostname.",
          "default": "", "choices": []},
         {"flag": "--label", "type": "str", "label": "Volume label",
-         "help": "ISO volume label. Also rewritten in boot entries that name the old label (32 bytes max).",
+         "help": "ISO volume label. Also rewritten in boot entries that name the old label "
+                 "(32 bytes max; letters, digits, _ . - only).",
          "default": "", "choices": []},
         {"flag": "--kernel-arg", "type": "list", "label": "Kernel argument",
          "help": "Added to every boot entry. Repeat the flag.",
@@ -148,6 +149,10 @@ def cmd_build(args):
     for value in [args.label] + list(args.kernel_arg or []):
         if any(ord(c) < 32 or ord(c) == 127 for c in value):
             raise SystemExit(f"--label and --kernel-arg must not contain control characters: {value!r}")
+    # The label lands unquoted on kernel lines (archisolabel=, CDLABEL=) and in grub.cfg,
+    # where a space splits it and ; or & breaks the script: the stick would not boot.
+    if args.label and not re.fullmatch(r"[A-Za-z0-9_.-]+", args.label):
+        raise SystemExit("Volume label may only use letters, digits, _ . and - (no spaces).")
     if args.default_timeout is not None and args.default_timeout < 0:
         raise SystemExit("--default-timeout must be zero or a positive number of seconds.")
     if args.overlay and not Path(args.overlay).is_dir():

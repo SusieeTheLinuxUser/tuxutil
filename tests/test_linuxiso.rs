@@ -233,7 +233,7 @@ fn dry_run_build_prints_unshare_and_leaves_existing_work() {
             iso.to_str().unwrap(),
             "-o",
             out_iso.to_str().unwrap(),
-            "--label=my iso",
+            "--label=My_ISO",
             "--kernel-arg=console=ttyS0 quiet splash",
         ],
         false,
@@ -255,7 +255,7 @@ fn dry_run_build_prints_unshare_and_leaves_existing_work() {
     assert!(text.contains("--fork --pid --mount-proc"), "{text}");
     assert!(text.contains("--dry-run"), "{text}");
     assert!(text.contains("linuxiso build"), "{text}");
-    assert!(text.contains("--label=my iso"), "{text}");
+    assert!(text.contains("--label=My_ISO"), "{text}");
     assert!(!fx.dir.join("ran.txt").exists(), "dry-run executed a tool");
     assert_eq!(std::fs::read_to_string(&keep).unwrap(), "mine");
     let names: Vec<_> = std::fs::read_dir(&fx.dir)

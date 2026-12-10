@@ -374,7 +374,7 @@ pub fn option_table() -> Vec<Value> {
             "--label",
             "str",
             "Volume label",
-            "ISO volume label. Also rewritten in boot entries that name the old label (32 bytes max).",
+            "ISO volume label. Also rewritten in boot entries that name the old label (32 bytes max; letters, digits, _ . - only).",
             json!(""),
             json!([]),
         ),
@@ -616,6 +616,17 @@ fn validate_build(args: &BuildCli) -> Result<(), CliErr> {
                 py_repr(value)
             )));
         }
+    }
+    // The label lands on kernel lines (archisolabel=, CDLABEL=) and in grub.cfg,
+    // where a space splits it and ; or & breaks the script: the stick would not boot.
+    if !args
+        .label
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+    {
+        return Err(die(
+            "Volume label may only use letters, digits, _ . and - (no spaces).".to_string(),
+        ));
     }
     if let Some(timeout) = args.default_timeout {
         if timeout < 0 {
@@ -5292,7 +5303,7 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
     }
 
     #[test]
-    fn validation_rejects_control_characters_and_keeps_spaces() {
+    fn validation_rejects_control_characters_and_label_spaces() {
         let folder = tempdir("valid");
         let iso = folder.join("in.iso");
         std::fs::write(&iso, b"x").unwrap();
@@ -5322,7 +5333,15 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
         };
         assert!(text.contains("control character"), "{text}");
         args.kernel_arg = vec!["console=ttyS0 quiet splash".into()];
-        args.label = "my iso".into();
+        // archisolabel=my iso splits at the space and the stick won't boot.
+        for bad in ["my iso", "a;b", "a&b"] {
+            args.label = bad.into();
+            let CliErr::Msg(text) = validate_build(&args).unwrap_err() else {
+                panic!("expected message")
+            };
+            assert!(text.contains("no spaces"), "{text}");
+        }
+        args.label = "My_Linux-1.0".into();
         assert!(validate_build(&args).is_ok());
         let _ = std::fs::remove_dir_all(&folder);
     }

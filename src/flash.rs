@@ -209,7 +209,7 @@ pub type Snapshot = (Value, Value, Value, String, Vec<String>);
 /// Live lsblk (normal and inverse), findmnt, swap devices, and zram writeback stores.
 pub fn load_snapshot() -> Result<Snapshot, CliErr> {
     let cols = LSBLK_COLS.to_string();
-    let normal: Value = serde_json::from_str(&capture(&[
+    let mut normal: Value = serde_json::from_str(&capture(&[
         "lsblk".into(),
         "--json".into(),
         "--bytes".into(),
@@ -239,6 +239,7 @@ pub fn load_snapshot() -> Result<Snapshot, CliErr> {
     let swaps = std::fs::read_to_string(&swaps_path)
         .map_err(|e| refuse(format!("cannot read {swaps_path}: {e}")))?;
     let sys_block = std::env::var("TUXUTIL_SYS_BLOCK").unwrap_or_else(|_| "/sys/block".into());
+    add_diskseq(&mut normal, &sys_block)?;
     Ok((
         normal,
         inverse,
@@ -246,6 +247,32 @@ pub fn load_snapshot() -> Result<Snapshot, CliErr> {
         swaps,
         zram_backing_devs(&sys_block),
     ))
+}
+
+/// Put the kernel's diskseq on every disk node. It changes on every replug and
+/// media change, so a swapped card in the same reader slot gets a new disk_id.
+/// Old kernels have no diskseq file; only then is it left out.
+fn add_diskseq(node: &mut Value, sys_block: &str) -> Result<(), CliErr> {
+    for key in ["blockdevices", "children"] {
+        if let Some(kids) = node.get_mut(key).and_then(|k| k.as_array_mut()) {
+            for kid in kids {
+                add_diskseq(kid, sys_block)?;
+            }
+        }
+    }
+    if node.get("type").and_then(|t| t.as_str()) != Some("disk") {
+        return Ok(());
+    }
+    let Some(path) = node.get("path").and_then(|p| p.as_str()) else {
+        return Ok(());
+    };
+    let name = Path::new(path).file_name().unwrap_or_default();
+    match std::fs::read_to_string(Path::new(sys_block).join(name).join("diskseq")) {
+        Ok(seq) => node["diskseq"] = Value::String(seq.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(refuse(format!("cannot read diskseq of {path}: {e}"))),
+    }
+    Ok(())
 }
 
 pub fn walk(node: &Value) -> Vec<&Value> {
@@ -737,7 +764,12 @@ pub fn disk_id(node: &Value) -> String {
             .replace('%', "%25")
             .replace(':', "%3A")
     };
-    format!("{}:{}:{}", size, esc("model"), esc("serial"))
+    let seq = esc("diskseq");
+    let mut id = format!("{}:{}:{}", size, esc("model"), esc("serial"));
+    if !seq.is_empty() {
+        id = format!("{id}:{seq}");
+    }
+    id
 }
 
 pub fn list_disks(
@@ -762,10 +794,11 @@ pub fn list_disks(
             continue;
         }
         let merged = devices.get(&path).cloned().unwrap_or_else(|| node.clone());
-        let reason = disk_reason(
-            &merged,
-            mounts.get(&canon(&path)).unwrap_or(&HashSet::new()),
-        );
+        let empty = HashSet::new();
+        let labels = mounts.get(&canon(&path)).unwrap_or(&empty);
+        let reason = disk_reason(&merged, labels);
+        let mut mounted: Vec<&String> = labels.iter().collect();
+        mounted.sort();
         let transport = merged
             .get("tran")
             .and_then(|t| t.as_str())
@@ -787,6 +820,7 @@ pub fn list_disks(
             "removable": as_bool(&merged["rm"]),
             "safe": reason.is_empty(),
             "reason": reason,
+            "mounted": mounted,
         }));
     }
     rows
@@ -1012,7 +1046,8 @@ fn prepare_with(
         if let Some(expect) = expect_id {
             let (devices, _p) = build_topology(&snap.0, &snap.1);
             // Exact match, serial included: a stick with no serial must not stand in for one with.
-            // ponytail: two serial-less sticks of one model and size still look the same to lsblk.
+            // diskseq (see add_diskseq) tells identical sticks and swapped cards apart.
+            // ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
             match node_for(&real, &devices) {
                 Some(node) if disk_id(node) == expect => {}
                 _ => {
@@ -2421,11 +2456,22 @@ fn cancelled() -> bool {
     CANCELLED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-fn block_sigterm() {
+/// SIGTERM (GUI cancel), SIGINT (Ctrl-C) and SIGHUP (terminal closed) all stop
+/// the writer the same way, so each one cleans up the scratch dir.
+fn stop_signals() -> libc::sigset_t {
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGTERM);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        set
+    }
+}
+
+fn block_sigterm() {
+    let set = stop_signals();
+    unsafe {
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
 }
@@ -2437,9 +2483,7 @@ fn block_sigterm() {
 fn start_sigterm_reaper() {
     block_sigterm();
     std::thread::spawn(|| unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGTERM);
+        let set = stop_signals();
         let mut sig = 0;
         libc::sigwait(&set, &mut sig);
         CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2696,6 +2740,35 @@ mod tests {
         let rows = list_disks(&normal, &inverse, &findmnt, swaps, &[]);
         let sdb = rows.iter().find(|r| r["path"] == "/dev/sdb").unwrap();
         assert_eq!(sdb["safe"], true, "{}", sdb["reason"]);
+        // Safe, but listed as mounted so the GUI warns and never pre-selects it.
+        assert_eq!(sdb["mounted"], v(r#"["/run/media/user/STICK"]"#));
+    }
+
+    #[test]
+    fn diskseq_tells_a_swapped_card_apart() {
+        // Same reader, same size: only the kernel's diskseq changes when the card is swapped.
+        let dir = std::env::temp_dir().join(format!("tuxutil-diskseq-{}", std::process::id()));
+        let root = dir.to_str().unwrap();
+        let doc = || {
+            v(
+                r#"{"blockdevices":[{"name":"sdb","path":"/dev/sdb","type":"disk","size":8,"model":"Reader","children":[{"name":"sdb1","path":"/dev/sdb1","type":"part"}]}]}"#,
+            )
+        };
+        let id_with = |seq: Option<&str>| {
+            if let Some(seq) = seq {
+                std::fs::create_dir_all(dir.join("sdb")).unwrap();
+                std::fs::write(dir.join("sdb/diskseq"), seq).unwrap();
+            }
+            let mut d = doc();
+            add_diskseq(&mut d, root).unwrap();
+            assert!(d["blockdevices"][0]["children"][0].get("diskseq").is_none());
+            disk_id(&d["blockdevices"][0])
+        };
+        // A missing diskseq file (old kernel) is left out of the id.
+        assert_eq!(id_with(None), "8:Reader:");
+        assert_eq!(id_with(Some("17\n")), "8:Reader::17");
+        assert_eq!(id_with(Some("18\n")), "8:Reader::18");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

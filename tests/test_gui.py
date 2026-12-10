@@ -567,6 +567,45 @@ class TestTuxUtilGui(unittest.TestCase):
             self.win.active_process = None
             self.win.active_job_is_flash = False
 
+    def test_a_mounted_disk_is_flagged_and_never_preselected(self):
+        self.win.tabs.setCurrentIndex(6)
+        self.assertTrue(wait_until(lambda: len(self.win.raw_devices) > 0))
+        # /dev/sdb is the first safe disk but has a mounted data partition: /dev/sdc is picked instead.
+        self.assertEqual(self.win.raw_devices[self.win.device_combo.currentIndex()]["path"], "/dev/sdc")
+        sdb_idx = next(i for i, d in enumerate(self.win.raw_devices) if d["path"] == "/dev/sdb")
+        self.assertIn("mounted at /run/media/user/BACKUP", self.win.device_combo.itemText(sdb_idx))
+        self.win.device_combo.setCurrentIndex(sdb_idx)
+        pump_events(20)
+        self.assertIn("is mounted at /run/media/user/BACKUP. Everything on it will be erased",
+                      self.win.lbl_confirm_prompt.text())
+
+    def test_root_package_job_cannot_be_cancelled_or_closed(self):
+        self.win.run_cli_job(["test-long", "0.05"], "Update", is_root=True)
+        pump_events(80)
+        self.assertFalse(self.win.btn_cancel_job.isEnabled())
+        with patch.object(gui.QMessageBox, "information") as info:
+            self.win.on_cancel_active_job()
+            self.assertFalse(self.win.close())
+        self.assertEqual(info.call_count, 2)
+        self.assertIsNotNone(self.win.active_process)
+        self.assertFalse(self.win.job_cancelled)
+        self.assertTrue(wait_until(lambda: self.win.active_process is None, timeout_ms=10000))
+
+    def test_app_remove_asks_first_and_lists_the_apps(self):
+        tab = self.win.tab_apps
+        self.win.tabs.setCurrentIndex(1)
+        self.assertTrue(wait_until(lambda: tab.tree.topLevelItemCount() > 0))
+        with patch.object(tab, "get_selected_ids", return_value=["firefox"]), \
+                patch.object(self.win, "run_cli_job") as run, \
+                patch.object(gui.QMessageBox, "warning", return_value=gui.QMessageBox.No) as ask:
+            tab.run_batch_action("remove")
+            run.assert_not_called()
+            self.assertIn("Firefox", ask.call_args[0][2])
+            ask.return_value = gui.QMessageBox.Yes
+            tab.run_batch_action("remove")
+            run.assert_called_once()
+            self.assertTrue(run.call_args.kwargs["is_root"])
+
     def test_long_job_progress_and_cancel(self):
         self.win.run_cli_job(["test-long", "0.05"], "Slow Job")
         pump_events(80)

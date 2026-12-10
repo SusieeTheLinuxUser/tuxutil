@@ -517,7 +517,7 @@ class LabelCarrierTest(unittest.TestCase):
 
 
 class CmdBuildValidationTest(unittest.TestCase):
-    """cmd_build rejects control characters in --label and --kernel-arg, but not spaces."""
+    """cmd_build rejects control characters in --label and --kernel-arg, and spaces in --label."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -541,11 +541,18 @@ class CmdBuildValidationTest(unittest.TestCase):
             linuxiso.cmd_build(self.args(kernel_arg=["quiet splash\x7f"]))
         self.assertIn("control character", str(ctx.exception))
 
-    def test_spaces_are_allowed(self):
-        # Past the control-character check the build stops at the (patched) tool check.
+    def test_label_with_a_space_or_shell_character_is_rejected(self):
+        # archisolabel=My Linux splits at the space and the stick won't boot.
+        for label in ("my iso", "a;b", "a&b"):
+            with self.assertRaises(SystemExit) as ctx:
+                linuxiso.cmd_build(self.args(label=label))
+            self.assertIn("no spaces", str(ctx.exception))
+
+    def test_spaces_in_kernel_args_and_a_plain_label_are_allowed(self):
+        # Past the label checks the build stops at the (patched) tool check.
         with patch.object(linuxiso.system, "require_tools", side_effect=SystemExit("stop-here")):
             with self.assertRaises(SystemExit) as ctx:
-                linuxiso.cmd_build(self.args(label="my iso", kernel_arg=["console=ttyS0 quiet splash"]))
+                linuxiso.cmd_build(self.args(label="My_Linux-1.0", kernel_arg=["console=ttyS0 quiet splash"]))
         self.assertEqual(str(ctx.exception), "stop-here")
 
 

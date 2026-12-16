@@ -23,8 +23,10 @@ impl Etc {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::create_dir_all(dir.join("etc")).unwrap();
+        // create_dir, not create_dir_all: fail if the path is someone else's
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("bin")).unwrap();
+        std::fs::create_dir(dir.join("etc")).unwrap();
         for tool in TEXT_TOOLS {
             let real = ["/usr/bin", "/bin"]
                 .iter()

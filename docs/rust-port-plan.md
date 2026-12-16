@@ -245,8 +245,10 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
    first, then the writer; test-mode env var keeps tests on regular files.
 6. **Phase 5 — mutations and downloads**, in two steps:
    - **5a (done):** `apps install/remove`, `tweaks apply/undo`, `selfupdate`. Every
-     command goes through the `Runner` trait in `src/runner.rs`; tests use its
-     `FakeRunner`, which records commands and starts nothing.
+     app and tweak command goes through the `Runner` trait in `src/runner.rs`;
+     tests use its `FakeRunner`, which records commands and starts nothing.
+     `selfupdate` starts no command: it makes one web request itself, which tests
+     keep offline with `TUXUTIL_RELEASES_URL`.
    - **5b (next):** `iso download` (reqwest + sha2 + resume).
 7. **Phase 6 — egui GUI** with all 7 tabs, forms generated from `options --json`,
    jobs on worker threads with channel-driven progress bars, `rfd` for file pickers.

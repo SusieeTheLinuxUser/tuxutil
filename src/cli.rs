@@ -3,6 +3,7 @@
 
 use clap::{CommandFactory, Parser, Subcommand};
 
+use crate::runner::{RealRunner, Runner};
 use crate::selfupdate;
 use crate::system::{self, RunError};
 
@@ -372,35 +373,37 @@ fn cmd_doctor(distro: &system::Distro, json: bool, install: bool) -> Result<i32,
     );
     crate::outln!("{}", selfupdate::describe(&tux));
     if install && !missing.is_empty() {
-        let install_cmd = system::install_cmd(&distro.family).ok_or_else(|| {
-            CliErr::Msg(format!(
-                "Don't know how to install packages on family '{}'.",
-                distro.family
-            ))
-        })?;
-        let mut pkgs: Vec<String> = missing
-            .iter()
-            .map(|t| system::tool_package(t, &distro.family))
-            .collect();
-        pkgs.sort();
-        pkgs.dedup();
-        let mut cmd: Vec<String> = install_cmd.iter().map(|s| s.to_string()).collect();
-        cmd.extend(pkgs);
-        let root = system::as_root(cmd).map_err(CliErr::Msg)?;
-        system::run(&root, true, false)?;
+        install_tools(&RealRunner, &distro.family, &missing)?;
     }
     Ok(0)
 }
 
-fn cmd_update(distro: &system::Distro) -> Result<i32, CliErr> {
+/// Install the packages that provide the missing external tools.
+fn install_tools(runner: &dyn Runner, family: &str, missing: &[String]) -> Result<(), CliErr> {
+    let install_cmd = system::install_cmd(family).ok_or_else(|| {
+        CliErr::Msg(format!(
+            "Don't know how to install packages on family '{family}'."
+        ))
+    })?;
+    let mut pkgs: Vec<String> = missing
+        .iter()
+        .map(|t| system::tool_package(t, family))
+        .collect();
+    pkgs.sort();
+    pkgs.dedup();
+    let mut cmd: Vec<String> = install_cmd.iter().map(|s| s.to_string()).collect();
+    cmd.extend(pkgs);
+    runner.run_as_root(cmd)
+}
+
+fn cmd_update(runner: &dyn Runner, distro: &system::Distro) -> Result<i32, CliErr> {
     match system::update_cmds(&distro.family) {
         Some(cmds) => {
             let cmds: Vec<Vec<String>> = cmds
                 .iter()
                 .map(|c| c.iter().map(|s| s.to_string()).collect())
                 .collect();
-            let joined = system::as_root_all(&cmds).map_err(CliErr::Msg)?;
-            system::run(&joined, true, false)?;
+            runner.run_as_root(system::sh_all(&cmds))?;
         }
         None => {
             // NixOS is recognized, and an unknown distro too, but neither has an update
@@ -412,21 +415,17 @@ fn cmd_update(distro: &system::Distro) -> Result<i32, CliErr> {
                 "Don't know how to update packages on family '{}'.",
                 distro.family
             );
-            if system::which("flatpak").is_none() {
+            if !runner.has("flatpak") {
                 return Ok(1);
             }
         }
     }
-    if system::which("flatpak").is_some() {
-        system::run(
-            &[
-                "flatpak".to_string(),
-                "update".to_string(),
-                "-y".to_string(),
-            ],
-            true,
-            false,
-        )?;
+    if runner.has("flatpak") {
+        runner.run(&[
+            "flatpak".to_string(),
+            "update".to_string(),
+            "-y".to_string(),
+        ])?;
     }
     Ok(0)
 }
@@ -460,21 +459,31 @@ pub fn main() -> i32 {
     };
     let result = match command {
         Commands::Doctor { json, install } => cmd_doctor(&system::detect(), json, install),
-        Commands::Update => cmd_update(&system::detect()),
+        Commands::Update => cmd_update(&RealRunner, &system::detect()),
         Commands::Apps { command } => {
             let distro = system::detect();
             match command {
-                AppsCommands::List { json } => crate::apps::cmd_list(&distro, json),
-                AppsCommands::Install { ids } => crate::apps::change(&distro, &ids, "install"),
-                AppsCommands::Remove { ids } => crate::apps::change(&distro, &ids, "remove"),
+                AppsCommands::List { json } => crate::apps::cmd_list(&RealRunner, &distro, json),
+                AppsCommands::Install { ids } => {
+                    crate::apps::change(&RealRunner, &distro, &ids, "install")
+                }
+                AppsCommands::Remove { ids } => {
+                    crate::apps::change(&RealRunner, &distro, &ids, "remove")
+                }
             }
         }
         Commands::Tweaks { command } => {
             let distro = system::detect();
             match command {
-                TweaksCommands::List { json } => crate::tweaks::cmd_list(&distro, json),
-                TweaksCommands::Apply { ids } => crate::tweaks::run_actions(&distro, &ids, "apply"),
-                TweaksCommands::Undo { ids } => crate::tweaks::run_actions(&distro, &ids, "undo"),
+                TweaksCommands::List { json } => {
+                    crate::tweaks::cmd_list(&RealRunner, &distro, json)
+                }
+                TweaksCommands::Apply { ids } => {
+                    crate::tweaks::run_actions(&RealRunner, &distro, &ids, "apply")
+                }
+                TweaksCommands::Undo { ids } => {
+                    crate::tweaks::run_actions(&RealRunner, &distro, &ids, "undo")
+                }
             }
         }
         Commands::Winiso { command } => match command {
@@ -626,6 +635,7 @@ pub fn main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::{argv, FakeRunner};
 
     #[test]
     fn command_failure_is_one_line() {
@@ -872,5 +882,56 @@ mod tests {
         };
         let (code, _) = map_run_error(&err);
         assert_eq!(code, 1);
+    }
+
+    fn distro(family: &str) -> system::Distro {
+        system::Distro {
+            id: family.into(),
+            name: family.into(),
+            family: family.into(),
+        }
+    }
+
+    #[test]
+    fn update_runs_the_system_step_as_root_and_flatpak_as_the_user() {
+        let runner = FakeRunner::desktop_user();
+        assert_eq!(cmd_update(&runner, &distro("debian")).unwrap(), 0);
+        assert_eq!(
+            runner.executed(),
+            [
+                argv(&[
+                    "pkexec",
+                    "sh",
+                    "-c",
+                    "apt-get update && apt-get dist-upgrade -y"
+                ]),
+                argv(&["flatpak", "update", "-y"]),
+            ]
+        );
+        let mut runner = FakeRunner::desktop_user();
+        runner.dry_run = true;
+        assert_eq!(cmd_update(&runner, &distro("arch")).unwrap(), 0);
+        assert!(runner.executed().is_empty());
+    }
+
+    #[test]
+    fn install_tools_maps_tools_to_packages_once_each() {
+        let runner = FakeRunner::desktop_user();
+        let missing = argv(&["mksquashfs", "unsquashfs", "7z"]);
+        install_tools(&runner, "arch", &missing).unwrap();
+        assert_eq!(
+            runner.executed(),
+            [argv(&[
+                "pkexec",
+                "pacman",
+                "-S",
+                "--needed",
+                "--noconfirm",
+                "7zip",
+                "squashfs-tools"
+            ])]
+        );
+        assert!(install_tools(&runner, "nixos", &missing).is_err());
+        assert_eq!(runner.executed().len(), 1);
     }
 }

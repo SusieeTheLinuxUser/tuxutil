@@ -1,0 +1,224 @@
+//! Run the file-editing tweak scripts from tweaks.json for real, on a scratch
+//! copy of /etc. Port of `LineUndoTest` and the shell checks in
+//! tests/test_tweaks.py. PATH holds links to a few text tools and nothing else,
+//! so a script that calls systemctl, pacman or the like fails instead of running it.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+const TEXT_TOOLS: &[&str] = &[
+    "awk", "cat", "cmp", "grep", "mkdir", "mv", "nproc", "rm", "touch",
+];
+
+struct Etc {
+    dir: PathBuf,
+}
+
+impl Etc {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "tuxutil-tweak-scripts-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // create_dir, not create_dir_all: fail if the path is someone else's
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("bin")).unwrap();
+        std::fs::create_dir(dir.join("etc")).unwrap();
+        for tool in TEXT_TOOLS {
+            let real = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("{tool} not found"));
+            std::os::unix::fs::symlink(real, dir.join("bin").join(tool)).unwrap();
+        }
+        Etc { dir }
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.dir.join("etc").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir.join("etc").join(name)).unwrap()
+    }
+
+    fn exists(&self, name: &str) -> bool {
+        self.dir.join("etc").join(name).exists()
+    }
+
+    /// Run one catalog argv with every /etc pointing at the scratch dir.
+    fn succeeds(&self, argv: &Value) -> bool {
+        let etc = self.dir.join("etc");
+        let argv: Vec<String> = argv
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().replace("/etc", etc.to_str().unwrap()))
+            .collect();
+        let (program, args) = match argv[0].as_str() {
+            "sh" => (PathBuf::from("/bin/sh"), &argv[1..]),
+            tool => (self.dir.join("bin").join(tool), &argv[1..]),
+        };
+        Command::new(program)
+            .args(args)
+            .env("PATH", self.dir.join("bin"))
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn apply(&self, tweak: &Value) {
+        assert!(self.succeeds(&tweak["apply"][0]), "apply {}", tweak["id"]);
+        assert!(self.succeeds(&tweak["check"]), "check {}", tweak["id"]);
+    }
+
+    fn undo(&self, tweak: &Value) {
+        assert!(self.succeeds(&tweak["undo"][0]), "undo {}", tweak["id"]);
+        assert!(!self.succeeds(&tweak["check"]), "check {}", tweak["id"]);
+    }
+}
+
+impl Drop for Etc {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn tweak(id: &str) -> Value {
+    tuxutil::tweaks::load()
+        .unwrap()
+        .into_iter()
+        .find(|t| t["id"] == id)
+        .unwrap()
+}
+
+#[test]
+fn every_shell_snippet_parses() {
+    for tweak in tuxutil::tweaks::load().unwrap() {
+        let mut cmds = vec![tweak["check"].clone()];
+        cmds.extend(tweak["apply"].as_array().unwrap().clone());
+        cmds.extend(tweak["undo"].as_array().unwrap().clone());
+        for cmd in cmds.iter().filter(|c| c[0] == "sh") {
+            assert_eq!(cmd[1], "-c", "{}", tweak["id"]);
+            // -n only parses the script, it runs none of it
+            let status = Command::new("/bin/sh")
+                .args(["-n", "-c", cmd[2].as_str().unwrap()])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{}", tweak["id"]);
+        }
+    }
+}
+
+#[test]
+fn pacman_tweaks_undo_only_their_own_lines() {
+    let etc = Etc::new("pacman");
+    let (parallel, multilib) = (tweak("pacman-parallel"), tweak("pacman-multilib"));
+    let stock = "# user note\n#ParallelDownloads = 5\n\
+                 #[multilib-testing]\n#Include = /x/mirrorlist\n\
+                 #[multilib]\n#Include = /x/mirrorlist\n";
+    etc.write("pacman.conf", stock);
+    etc.apply(&parallel);
+    etc.apply(&multilib);
+    let both = "# user note\nParallelDownloads = 5\n\
+                #[multilib-testing]\n#Include = /x/mirrorlist\n\
+                [multilib]\nInclude = /x/mirrorlist\n";
+    assert_eq!(etc.read("pacman.conf"), both);
+    etc.write("pacman.conf", &format!("{both}USER_EDIT=1\n"));
+    etc.undo(&parallel);
+    etc.undo(&multilib);
+    assert_eq!(etc.read("pacman.conf"), format!("{stock}USER_EDIT=1\n"));
+    // A [multilib] the user enabled themselves is not this tweak's to undo.
+    let own = "[multilib]\nInclude = /x/mirrorlist\n";
+    etc.write("pacman.conf", own);
+    assert!(etc.succeeds(&multilib["undo"][0]));
+    assert_eq!(etc.read("pacman.conf"), own);
+}
+
+#[test]
+fn pacman_parallel_lands_in_options_when_absent() {
+    // At the end it would sit in the last repo section, where pacman ignores it.
+    let etc = Etc::new("pacman-options");
+    let parallel = tweak("pacman-parallel");
+    let stock = "[options]\nArchitecture = auto\n\n[core]\nInclude = /x/mirrorlist\n";
+    etc.write("pacman.conf", stock);
+    etc.apply(&parallel);
+    assert_eq!(
+        etc.read("pacman.conf"),
+        stock.replace("[options]\n", "[options]\nParallelDownloads = 5\n")
+    );
+    etc.undo(&parallel);
+    assert_eq!(etc.read("pacman.conf"), stock);
+}
+
+#[test]
+fn dnf_undo_keeps_a_later_edit() {
+    let etc = Etc::new("dnf");
+    let dnf = tweak("dnf-parallel");
+    etc.write("dnf/dnf.conf", "[main]\ngpgcheck=1\n");
+    etc.apply(&dnf);
+    let edited = etc.read("dnf/dnf.conf").replace("gpgcheck=1", "gpgcheck=0");
+    etc.write("dnf/dnf.conf", &edited);
+    etc.undo(&dnf);
+    assert_eq!(etc.read("dnf/dnf.conf"), "[main]\ngpgcheck=0\n");
+}
+
+#[test]
+fn makepkg_writes_a_literal_nproc_and_undoes_it() {
+    let etc = Etc::new("makepkg");
+    let makepkg = tweak("makepkg-jobs");
+    let stock = "#MAKEFLAGS=\"-j2\"\nOTHER=1\n";
+    etc.write("makepkg.conf", stock);
+    etc.apply(&makepkg);
+    assert_eq!(
+        etc.read("makepkg.conf"),
+        "MAKEFLAGS=\"-j$(nproc)\"\nOTHER=1\n"
+    );
+    etc.undo(&makepkg);
+    assert_eq!(etc.read("makepkg.conf"), stock);
+}
+
+#[test]
+fn popularity_contest_undo_keeps_other_lines_and_removes_its_own_file() {
+    let etc = Etc::new("popcon");
+    let popcon = tweak("disable-popularity-contest");
+    let conf = "popularity-contest.conf";
+    etc.write(conf, "MAILTO=root\nPARTICIPATE=\"yes\"\n");
+    etc.apply(&popcon);
+    etc.write(conf, &format!("{}EXTRA=1\n", etc.read(conf)));
+    etc.undo(&popcon);
+    assert_eq!(
+        etc.read(conf),
+        "MAILTO=root\nPARTICIPATE=\"yes\"\nEXTRA=1\n"
+    );
+    std::fs::remove_file(etc.dir.join("etc").join(conf)).unwrap();
+    etc.apply(&popcon);
+    assert!(etc.exists(conf));
+    etc.undo(&popcon);
+    assert!(!etc.exists(conf));
+}
+
+#[test]
+fn zram_check_only_counts_its_own_config() {
+    // A user's own zstd config must not read as applied: undo would delete it.
+    let etc = Etc::new("zram");
+    let check = &tweak("zram")["check"];
+    let conf = "systemd/zram-generator.conf";
+    assert!(!etc.succeeds(check));
+    etc.write(
+        conf,
+        "[zram0]\nzram-size = ram\ncompression-algorithm = zstd\n",
+    );
+    assert!(!etc.succeeds(check));
+    etc.write(
+        conf,
+        "[zram0]\nzram-size = min(ram / 2, 4096)\ncompression-algorithm = zstd\nswap-priority = 100\n",
+    );
+    assert!(etc.succeeds(check));
+}

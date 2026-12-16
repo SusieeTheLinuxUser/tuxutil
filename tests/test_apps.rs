@@ -230,3 +230,30 @@ fn remove_of_not_installed_app_is_nothing_to_do() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("Nothing to do."), "{}", stderr(&out));
 }
+
+/// The one real (not dry-run) pass through the binary. PATH holds only the
+/// fixture dir, and every command it could reach there is a stub that logs its
+/// arguments, so nothing on the host can start.
+#[test]
+fn real_install_hands_the_command_to_the_escalation_tool() {
+    let fx = Fixture::new("real-install");
+    fx.os_release("ID=arch\nPRETTY_NAME=\"Test Arch\"\n");
+    let log = fx.dir.join("log");
+    for name in ["sudo", "pkexec", "doas", "pacman", "flatpak", "sh"] {
+        // $0 is the stub's full path; keep only the name
+        let body = format!("echo \"${{0##*/}} $*\" >> '{}'", log.display());
+        fx.stub(name, &body);
+    }
+    let out = fx.run(&["apps", "install", "firefox", "brave"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let ran = std::fs::read_to_string(&log).unwrap();
+    // Running the tests as root skips the sudo prefix.
+    let ran = ran.strip_prefix("sudo ").unwrap_or(&ran);
+    assert_eq!(
+        ran,
+        "pacman -S --needed --noconfirm firefox\n\
+         flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo\n\
+         flatpak install --user -y flathub com.brave.Browser\n"
+    );
+    assert!(stdout(&out).ends_with("@progress 100 done\n"));
+}

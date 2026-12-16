@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use serde_json::{json, Value};
 
 use crate::cli::CliErr;
+use crate::runner::Runner;
 use crate::system;
 
 /// Shared catalog: embedded from the Python package's data file.
@@ -26,7 +27,8 @@ pub fn load() -> Result<Vec<Value>, String> {
 
 /// The catalog is trusted data, but a bad edit must fail with one error line,
 /// not a panic in Command::new(&cmd[0]): "check" is one command (a non-empty
-/// array of strings) and "apply"/"undo" are non-empty lists of those.
+/// array of strings) and "apply"/"undo" are non-empty lists of those. A tweak
+/// without one of them would report "done" after doing nothing.
 fn validate(list: &[Value]) -> Result<(), String> {
     for tweak in list {
         let id = tweak["id"].as_str().unwrap_or("?");
@@ -36,8 +38,7 @@ fn validate(list: &[Value]) -> Result<(), String> {
             ));
         }
         for key in ["apply", "undo"] {
-            let bad = tweak.get(key).is_some_and(|v| !is_cmd_list(v));
-            if bad {
+            if !is_cmd_list(&tweak[key]) {
                 return Err(format!(
                     "The tweak catalog tweaks.json entry '{id}' has an invalid \"{key}\": expected a non-empty list of non-empty command arrays."
                 ));
@@ -91,8 +92,8 @@ pub fn select<'a>(catalog: &'a [Value], ids: &[String]) -> Result<Vec<&'a Value>
 /// Unit file names systemd knows, or None when it could not be asked.
 /// Real systemd always prints units, so empty output also means the question
 /// failed and callers must treat every unit as present.
-pub fn unit_files() -> Option<HashSet<String>> {
-    let result = system::query(
+pub fn unit_files(runner: &dyn Runner) -> Option<HashSet<String>> {
+    let result = runner.query(
         &[
             "systemctl".to_string(),
             "list-unit-files".to_string(),
@@ -123,6 +124,7 @@ pub fn unit_files() -> Option<HashSet<String>> {
 
 /// '' when the tweak can run here, else a short why-not string.
 pub fn unavailability_reason(
+    runner: &dyn Runner,
     tweak: &Value,
     family: &str,
     units: Option<&HashSet<String>>,
@@ -157,11 +159,7 @@ pub fn unavailability_reason(
             }
         } else if kind == "cmd" {
             // A desktop user's PATH often lacks the sbin folders, where tools like ufw live.
-            let path = format!(
-                "{}:/usr/sbin:/sbin",
-                std::env::var("PATH").unwrap_or_default()
-            );
-            if system::which_in(name, std::ffi::OsString::from(path)).is_none() {
+            if !runner.has_in(name, "/usr/sbin:/sbin") {
                 return format!("needs {name}");
             }
         }
@@ -170,7 +168,7 @@ pub fn unavailability_reason(
 }
 
 /// True/False from the check command's exit code, or None if it cannot run.
-pub fn applied(tweak: &Value) -> Option<bool> {
+pub fn applied(runner: &dyn Runner, tweak: &Value) -> Option<bool> {
     let check: Vec<String> = tweak["check"]
         .as_array()
         .map(|a| {
@@ -183,33 +181,42 @@ pub fn applied(tweak: &Value) -> Option<bool> {
         // load() rejects this; a direct call must not panic in Command::new(&cmd[0]).
         return None;
     }
-    let result = system::query(&check, std::time::Duration::from_secs(10));
+    let result = runner.query(&check, std::time::Duration::from_secs(10));
     if result.code == 127 {
         return None;
     }
     Some(result.code == 0)
 }
 
-pub fn view(tweak: &Value, family: &str, units: Option<&HashSet<String>>) -> Value {
-    let reason = unavailability_reason(tweak, family, units);
+pub fn view(
+    runner: &dyn Runner,
+    tweak: &Value,
+    family: &str,
+    units: Option<&HashSet<String>>,
+) -> Value {
+    let reason = unavailability_reason(runner, tweak, family, units);
     json!({
         "id": tweak["id"],
         "name": tweak["name"],
         "category": tweak["category"],
         "description": tweak["description"],
         "risk": tweak["risk"],
-        "applied": if reason.is_empty() { applied(tweak) } else { None },
+        "applied": if reason.is_empty() { applied(runner, tweak) } else { None },
         "available": reason.is_empty(),
         "reason": reason,
     })
 }
 
-pub fn cmd_list(distro: &system::Distro, as_json: bool) -> Result<i32, CliErr> {
+pub fn cmd_list(
+    runner: &dyn Runner,
+    distro: &system::Distro,
+    as_json: bool,
+) -> Result<i32, CliErr> {
     let catalog = load().map_err(CliErr::Msg)?;
-    let units = unit_files(); // one query for the whole listing, not one per tweak
+    let units = unit_files(runner); // one query for the whole listing, not one per tweak
     let rows: Vec<Value> = catalog
         .iter()
-        .map(|t| view(t, &distro.family, units.as_ref()))
+        .map(|t| view(runner, t, &distro.family, units.as_ref()))
         .collect();
     if as_json {
         crate::outln!("{}", serde_json::to_string_pretty(&rows).unwrap());
@@ -231,16 +238,21 @@ pub fn cmd_list(distro: &system::Distro, as_json: bool) -> Result<i32, CliErr> {
     Ok(0)
 }
 
-pub fn run_actions(distro: &system::Distro, ids: &[String], key: &str) -> Result<i32, CliErr> {
+pub fn run_actions(
+    runner: &dyn Runner,
+    distro: &system::Distro,
+    ids: &[String],
+    key: &str,
+) -> Result<i32, CliErr> {
     let catalog = load().map_err(CliErr::Msg)?;
     let chosen = select(&catalog, ids).map_err(CliErr::Msg)?;
-    let units = unit_files();
+    let units = unit_files(runner);
     let reasons: Vec<(String, String)> = chosen
         .iter()
         .map(|t| {
             (
                 t["id"].as_str().unwrap_or_default().to_string(),
-                unavailability_reason(t, &distro.family, units.as_ref()),
+                unavailability_reason(runner, t, &distro.family, units.as_ref()),
             )
         })
         .collect();
@@ -259,7 +271,7 @@ pub fn run_actions(distro: &system::Distro, ids: &[String], key: &str) -> Result
 
     let mut runnable = Vec::new();
     for tweak in &chosen {
-        let state = applied(tweak);
+        let state = applied(runner, tweak);
         let id = tweak["id"].as_str().unwrap_or_default();
         if key == "apply" && state == Some(true) {
             crate::outln!("skipping {id}: already applied");
@@ -327,11 +339,10 @@ pub fn run_actions(distro: &system::Distro, ids: &[String], key: &str) -> Result
         system::progress(((index + 1) as i64) * 100 / (total as i64 + 1), &label);
         let cmds: Vec<Vec<String>> = items.iter().map(|(_, c)| c.clone()).collect();
         if *root {
-            let joined = system::as_root_all(&cmds).map_err(CliErr::Msg)?;
-            system::run(&joined, true, false)?;
+            runner.run_as_root(system::sh_all(&cmds))?;
         } else {
             for cmd in &cmds {
-                system::run(cmd, true, false)?;
+                runner.run(cmd)?;
             }
         }
     }
@@ -342,6 +353,7 @@ pub fn run_actions(distro: &system::Distro, ids: &[String], key: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::{argv, FakeRunner};
 
     #[test]
     fn catalog_loads_and_is_the_shared_file() {
@@ -353,45 +365,51 @@ mod tests {
     fn reason_for_family_and_requires() {
         let t = json!({"id":"x","families":["fedora","suse"],"requires":["unit:firewalld.service","cmd:ufw"]});
         assert_eq!(
-            unavailability_reason(&t, "arch", None),
+            unavailability_reason(&FakeRunner::desktop_user(), &t, "arch", None),
             "only for fedora/suse"
         );
         let mut units = HashSet::new();
         assert_eq!(
-            unavailability_reason(&t, "fedora", Some(&units)),
+            unavailability_reason(&FakeRunner::desktop_user(), &t, "fedora", Some(&units)),
             "needs firewalld.service"
         );
         units.insert("firewalld.service".to_string());
-        // cmd:ufw is looked up on PATH + sbin folders; this test env may or may not have it
-        let reason = unavailability_reason(&t, "fedora", Some(&units));
-        assert!(reason.is_empty() || reason == "needs ufw", "{reason}");
-    }
-
-    #[test]
-    fn cmd_requirement_missing_from_path_and_sbin_is_unavailable() {
-        // A tool name no machine has: deterministic on any host, unlike ufw/flatpak
-        // which some machines really do carry in /usr/sbin.
-        let t =
-            json!({"id":"x","families":["arch"],"requires":["cmd:definitely-not-a-real-tool-xyz"]});
         assert_eq!(
-            unavailability_reason(&t, "arch", None),
-            "needs definitely-not-a-real-tool-xyz"
+            unavailability_reason(&FakeRunner::desktop_user(), &t, "fedora", Some(&units)),
+            ""
+        );
+        let mut runner = FakeRunner::desktop_user();
+        runner.missing = vec!["ufw"];
+        assert_eq!(
+            unavailability_reason(&runner, &t, "fedora", Some(&units)),
+            "needs ufw"
         );
     }
 
     #[test]
     fn masked_units_count_as_missing() {
-        // unit_files parsing is exercised through the integration tests' systemctl stub;
-        // here pin the reason logic: a masked unit is not in the set.
+        let mut runner = FakeRunner::desktop_user();
+        runner.answers = vec![(
+            "systemctl list-unit-files",
+            0,
+            "a.service enabled enabled\nb.service masked enabled\nc.service masked-runtime -\n",
+        )];
+        assert_eq!(
+            unit_files(&runner),
+            Some(HashSet::from(["a.service".to_string()]))
+        );
         let t = json!({"id":"x","families":["arch"],"requires":["unit:masked.service"]});
         let mut units = HashSet::new();
         units.insert("other.service".to_string());
         assert_eq!(
-            unavailability_reason(&t, "arch", Some(&units)),
+            unavailability_reason(&FakeRunner::desktop_user(), &t, "arch", Some(&units)),
             "needs masked.service"
         );
         // None (systemd unaskable): assume present
-        assert_eq!(unavailability_reason(&t, "arch", None), "");
+        assert_eq!(
+            unavailability_reason(&FakeRunner::desktop_user(), &t, "arch", None),
+            ""
+        );
     }
 
     #[test]
@@ -401,13 +419,15 @@ mod tests {
             "description": "d", "risk": "low", "families": ["arch"],
             "apply": [["systemctl", "enable", "--now", "fstrim.timer"]],
             "undo": [["systemctl", "disable", "--now", "fstrim.timer"]],
-            "check": ["/bin/true"], // absolute: immune to the PATH-mutating tests running in parallel
+            "check": ["systemctl", "is-enabled", "fstrim.timer"],
         });
-        let v = view(&t, "arch", None);
+        let mut runner = FakeRunner::desktop_user();
+        runner.answers = vec![("systemctl is-enabled", 0, "enabled\n")];
+        let v = view(&runner, &t, "arch", None);
         assert_eq!(v["available"], true);
         assert_eq!(v["applied"], true); // check exits 0
         assert_eq!(v["reason"], "");
-        let v = view(&t, "nixos", None);
+        let v = view(&runner, &t, "nixos", None);
         assert_eq!(v["available"], false);
         assert_eq!(v["reason"], "only for arch");
         assert_eq!(v["applied"], Value::Null);
@@ -452,10 +472,145 @@ mod tests {
             json!({"id":"f","check":["/bin/true"],"apply":[[]]}),
             json!({"id":"g","check":["/bin/true"],"undo":"yes"}),
             json!({"id":"h","check":["/bin/true"],"apply":[]}),
+            json!({"id":"i","check":["/bin/true"],"apply":[["/bin/true"]]}), // no undo
         ] {
             assert!(validate(std::slice::from_ref(&bad)).is_err(), "{bad}");
         }
         // the shipped catalog passes
         assert!(validate(&load().unwrap()).is_ok());
+    }
+
+    fn on(family: &str) -> system::Distro {
+        system::Distro {
+            id: family.into(),
+            name: family.into(),
+            family: family.into(),
+        }
+    }
+
+    /// Run the action with every check answering `check_code`; give back what really ran.
+    fn executed(family: &str, key: &str, ids: &[&str], check_code: i32) -> Vec<Vec<String>> {
+        let mut runner = FakeRunner::desktop_user();
+        runner.other_queries = check_code;
+        assert_eq!(
+            run_actions(&runner, &on(family), &argv(ids), key).unwrap(),
+            0
+        );
+        runner.executed()
+    }
+
+    fn catalog_argvs(tweak: &Value, key: &str) -> Vec<Vec<String>> {
+        serde_json::from_value(tweak[key].clone()).unwrap()
+    }
+
+    #[test]
+    fn every_tweak_applies_and_undoes_with_exactly_its_catalog_commands() {
+        for tweak in load().unwrap() {
+            let id = tweak["id"].as_str().unwrap();
+            for family in tweak["families"].as_array().unwrap() {
+                // apply runs when the check says "not applied", undo when it says "applied"
+                for (key, check_code) in [("apply", 1), ("undo", 0)] {
+                    let cmds = catalog_argvs(&tweak, key);
+                    let want = if tweak["root"] == json!(false) {
+                        cmds
+                    } else {
+                        let script = cmds
+                            .iter()
+                            .map(|c| system::shell_join(c))
+                            .collect::<Vec<_>>()
+                            .join(" && ");
+                        vec![argv(&["pkexec", "sh", "-c", &script])]
+                    };
+                    let got = executed(family.as_str().unwrap(), key, &[id], check_code);
+                    assert_eq!(got, want, "{id} {family} {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dry_run_asks_but_changes_nothing() {
+        let mut runner = FakeRunner::desktop_user();
+        runner.dry_run = true;
+        let ids = argv(&["swappiness", "enable-ufw"]);
+        assert_eq!(run_actions(&runner, &on("arch"), &ids, "apply").unwrap(), 0);
+        assert!(runner.executed().is_empty());
+        assert!(!runner.queried.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_check_decides_what_is_skipped() {
+        assert!(executed("arch", "apply", &["swappiness"], 0).is_empty());
+        assert!(executed("arch", "undo", &["swappiness"], 1).is_empty());
+        // 127: the check could not run, so nothing is known and the action goes ahead.
+        assert_eq!(executed("arch", "apply", &["swappiness"], 127).len(), 1);
+        assert_eq!(executed("arch", "undo", &["swappiness"], 127).len(), 1);
+    }
+
+    #[test]
+    fn root_tweaks_share_one_password_prompt() {
+        let got = executed("arch", "apply", &["enable-ufw", "fstrim-timer"], 1);
+        assert_eq!(
+            got,
+            [argv(&[
+                "pkexec",
+                "sh",
+                "-c",
+                "ufw default deny incoming && ufw default allow outgoing && ufw allow 22/tcp \
+                 && ufw --force enable && systemctl enable --now fstrim.timer",
+            ])]
+        );
+    }
+
+    #[test]
+    fn a_user_tweak_next_to_a_root_one_stays_unprivileged() {
+        let got = executed(
+            "debian",
+            "apply",
+            &["disable-ubuntu-report", "disable-whoopsie"],
+            1,
+        );
+        assert_eq!(
+            got,
+            [
+                argv(&["ubuntu-report", "-f", "send", "no"]),
+                argv(&[
+                    "pkexec",
+                    "sh",
+                    "-c",
+                    "systemctl disable --now whoopsie.service"
+                ]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_command_stops_the_batch_and_keeps_its_exit_code() {
+        let mut runner = FakeRunner::desktop_user();
+        runner.fails = Some(("ubuntu-report", 3));
+        let ids = argv(&["disable-ubuntu-report", "disable-whoopsie"]);
+        let err = run_actions(&runner, &on("debian"), &ids, "apply").unwrap_err();
+        assert!(
+            matches!(err, CliErr::Run(system::RunError::Failed { code: 3, .. })),
+            "{err:?}"
+        );
+        assert_eq!(runner.executed().len(), 1, "whoopsie must not run");
+    }
+
+    #[test]
+    fn one_bad_id_refuses_the_whole_batch_before_anything_runs() {
+        for (family, ids, want) in [
+            ("arch", ["fstrim-timer", "bogus"], "Unknown tweak(s): bogus"),
+            (
+                "arch",
+                ["fstrim-timer", "disable-popularity-contest"],
+                "Not available on arch: disable-popularity-contest (only for debian)",
+            ),
+        ] {
+            let runner = FakeRunner::desktop_user();
+            let err = run_actions(&runner, &on(family), &argv(&ids), "apply").unwrap_err();
+            assert!(matches!(&err, CliErr::Msg(m) if m == want), "{err:?}");
+            assert!(runner.executed().is_empty());
+        }
     }
 }

@@ -1,0 +1,216 @@
+//! The one seam between the app, tweak and update actions and the machine.
+//!
+//! Every command those actions run or ask goes through a [`Runner`]. The binary
+//! uses [`RealRunner`]; unit tests use [`FakeRunner`], which records each argv
+//! and starts nothing, so the real (not dry-run) path can be tested safely.
+
+use std::time::Duration;
+
+use crate::cli::CliErr;
+use crate::system::{self, Output, RunError};
+
+pub trait Runner {
+    fn dry_run(&self) -> bool;
+    /// Really start the command. Actions call [`Runner::run`] instead.
+    fn exec(&self, cmd: &[String]) -> Result<(), RunError>;
+    /// Run a read-only command. Never dry-runs and never fails (127 instead).
+    fn query(&self, cmd: &[String], timeout: Duration) -> Output;
+    /// True when binary is on PATH or in `extra_dirs` (colon-separated, may be "").
+    fn has_in(&self, binary: &str, extra_dirs: &str) -> bool;
+    fn euid(&self) -> u32;
+    fn desktop(&self) -> bool;
+
+    fn has(&self, binary: &str) -> bool {
+        self.has_in(binary, "")
+    }
+
+    /// Echo the command, then run it unless this is a dry run.
+    fn run(&self, cmd: &[String]) -> Result<(), CliErr> {
+        system::echo(cmd, false);
+        if self.dry_run() {
+            return Ok(());
+        }
+        Ok(self.exec(cmd)?)
+    }
+
+    /// [`Runner::run`] as root, behind pkexec/sudo/doas when needed.
+    fn run_as_root(&self, cmd: Vec<String>) -> Result<(), CliErr> {
+        let cmd = system::as_root_impl(cmd, self.euid(), self.desktop(), self.dry_run(), |b| {
+            self.has(b)
+        })
+        .map_err(CliErr::Msg)?;
+        self.run(&cmd)
+    }
+}
+
+pub struct RealRunner;
+
+impl Runner for RealRunner {
+    fn dry_run(&self) -> bool {
+        system::dry_run()
+    }
+
+    fn exec(&self, cmd: &[String]) -> Result<(), RunError> {
+        system::exec(cmd, true, false, system::Stdin::Inherit, &[]).map(|_| ())
+    }
+
+    fn query(&self, cmd: &[String], timeout: Duration) -> Output {
+        system::query(cmd, timeout)
+    }
+
+    fn has_in(&self, binary: &str, extra_dirs: &str) -> bool {
+        if extra_dirs.is_empty() {
+            return system::which(binary).is_some();
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        system::which_in(binary, format!("{path}:{extra_dirs}").into()).is_some()
+    }
+
+    fn euid(&self) -> u32 {
+        system::euid()
+    }
+
+    fn desktop(&self) -> bool {
+        system::desktop_session()
+    }
+}
+
+#[cfg(test)]
+pub use fake::{argv, FakeRunner};
+
+#[cfg(test)]
+mod fake {
+    use super::*;
+    use std::cell::RefCell;
+
+    pub fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    /// A desktop session of a normal user where every tool exists, so root
+    /// commands come out as `pkexec ...`. Nothing is ever started.
+    pub struct FakeRunner {
+        pub dry_run: bool,
+        pub euid: u32,
+        pub desktop: bool,
+        /// Tools that count as missing.
+        pub missing: Vec<&'static str>,
+        /// (start of the joined argv, exit code, stdout); the first match answers.
+        pub answers: Vec<(&'static str, i32, &'static str)>,
+        /// Exit code of a query no answer matches.
+        pub other_queries: i32,
+        /// A command whose joined argv contains this text fails with this code.
+        pub fails: Option<(&'static str, i32)>,
+        pub queried: RefCell<Vec<Vec<String>>>,
+        /// What would have really run, in order.
+        pub executed: RefCell<Vec<Vec<String>>>,
+    }
+
+    impl FakeRunner {
+        pub fn new() -> Self {
+            FakeRunner {
+                dry_run: false,
+                euid: 1000,
+                desktop: true,
+                missing: Vec::new(),
+                answers: Vec::new(),
+                other_queries: 1,
+                fails: None,
+                queried: RefCell::default(),
+                executed: RefCell::default(),
+            }
+        }
+
+        pub fn executed(&self) -> Vec<Vec<String>> {
+            self.executed.borrow().clone()
+        }
+    }
+
+    impl Runner for FakeRunner {
+        fn dry_run(&self) -> bool {
+            self.dry_run
+        }
+
+        fn exec(&self, cmd: &[String]) -> Result<(), RunError> {
+            self.executed.borrow_mut().push(cmd.to_vec());
+            match self.fails {
+                Some((text, code)) if cmd.join(" ").contains(text) => Err(RunError::Failed {
+                    code,
+                    cmd: cmd.to_vec(),
+                }),
+                _ => Ok(()),
+            }
+        }
+
+        fn query(&self, cmd: &[String], _timeout: Duration) -> Output {
+            self.queried.borrow_mut().push(cmd.to_vec());
+            let line = cmd.join(" ");
+            let (code, stdout) = self
+                .answers
+                .iter()
+                .find(|(start, _, _)| line.starts_with(start))
+                .map_or((self.other_queries, ""), |(_, code, out)| (*code, *out));
+            Output {
+                code,
+                stdout: stdout.into(),
+                stderr: String::new(),
+            }
+        }
+
+        fn has_in(&self, binary: &str, _extra_dirs: &str) -> bool {
+            !self.missing.contains(&binary)
+        }
+
+        fn euid(&self) -> u32 {
+            self.euid
+        }
+
+        fn desktop(&self) -> bool {
+            self.desktop
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_executes_and_a_dry_run_executes_nothing() {
+        let mut runner = FakeRunner::new();
+        runner.run(&argv(&["tool", "arg"])).unwrap();
+        assert_eq!(runner.executed(), [argv(&["tool", "arg"])]);
+        runner = FakeRunner::new();
+        runner.dry_run = true;
+        runner.run(&argv(&["tool", "arg"])).unwrap();
+        runner.run_as_root(argv(&["tool", "arg"])).unwrap();
+        assert!(runner.executed().is_empty());
+    }
+
+    #[test]
+    fn run_as_root_escalates_the_way_the_session_needs() {
+        let root = |change: fn(&mut FakeRunner)| {
+            let mut runner = FakeRunner::new();
+            change(&mut runner);
+            let result = runner.run_as_root(argv(&["tool"]));
+            (result.is_ok(), runner.executed())
+        };
+        assert_eq!(root(|_| ()), (true, vec![argv(&["pkexec", "tool"])]));
+        assert_eq!(
+            root(|r| r.desktop = false),
+            (true, vec![argv(&["sudo", "tool"])])
+        );
+        assert_eq!(root(|r| r.euid = 0), (true, vec![argv(&["tool"])]));
+        // No way to become root: an error, and the bare command must not run.
+        assert_eq!(
+            root(|r| r.missing = vec!["pkexec", "sudo", "doas"]),
+            (false, vec![])
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a unit test tried to really run pkexec")]
+    fn the_real_runner_refuses_system_changers_in_unit_tests() {
+        let _ = RealRunner.exec(&argv(&["pkexec", "true"]));
+    }
+}

@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use serde_json::{json, Value};
 
 use crate::cli::CliErr;
+use crate::runner::Runner;
 use crate::system;
 
 /// Shared catalog: embedded from the Python package's data file.
@@ -43,11 +44,15 @@ pub fn load() -> Result<Vec<Value>, String> {
     Ok(list.clone())
 }
 
-fn names(cmd: Option<&[String]>, strict: bool) -> Result<HashSet<String>, String> {
+fn names(
+    runner: &dyn Runner,
+    cmd: Option<&[String]>,
+    strict: bool,
+) -> Result<HashSet<String>, String> {
     let Some(cmd) = cmd else {
         return Ok(HashSet::new());
     };
-    let result = system::query(cmd, std::time::Duration::from_secs(15));
+    let result = runner.query(cmd, std::time::Duration::from_secs(15));
     if result.code != 0 {
         if strict {
             return Err(format!(
@@ -67,10 +72,11 @@ fn names(cmd: Option<&[String]>, strict: bool) -> Result<HashSet<String>, String
 
 /// strict stops on a failed query. Removal must not mistake it for "not installed".
 pub fn installed_names(
+    runner: &dyn Runner,
     family: &str,
     strict: bool,
 ) -> Result<(HashSet<String>, HashSet<String>), String> {
-    let mut native = names(native_query(family).as_deref(), strict)?;
+    let mut native = names(runner, native_query(family).as_deref(), strict)?;
     if family == "debian" {
         // dpkg also lists removed packages that left their config files behind.
         native = native
@@ -87,8 +93,8 @@ pub fn installed_names(
         "--app".to_string(),
         "--columns=application".to_string(),
     ];
-    let strict_flatpak = strict && system::which("flatpak").is_some();
-    for line in names(Some(&flatpak_cmd), strict_flatpak)? {
+    let strict_flatpak = strict && runner.has("flatpak");
+    for line in names(runner, Some(&flatpak_cmd), strict_flatpak)? {
         // A header, if a future flatpak prints one, has no dot. App ids do.
         if line.contains('.') {
             flatpaks.insert(
@@ -244,7 +250,11 @@ pub fn plan(
         }
         if !pkgs.is_empty() {
             native.extend(pkgs);
-        } else if let Some(f) = app.get("flatpak").and_then(|f| f.as_str()) {
+        } else if let Some(f) = app
+            .get("flatpak")
+            .and_then(|f| f.as_str())
+            .filter(|f| !f.is_empty())
+        {
             flatpaks.push(f.to_string());
         } else {
             unavailable.push(app["id"].as_str().unwrap_or_default().to_string());
@@ -306,6 +316,7 @@ pub fn commands_for(
             steps.push((false, cmd));
         } else {
             // No --user: `apps list` counts per-user and system-wide installs alike.
+            // ponytail: flatpak errors out if the app is in both; pick by installation if that comes up.
             let mut cmd = vec!["flatpak".into(), "uninstall".into(), "-y".into()];
             cmd.extend(flatpaks.iter().cloned());
             steps.push((false, cmd));
@@ -314,39 +325,37 @@ pub fn commands_for(
     Ok(steps)
 }
 
-/// Run install steps. More than one root step shares a single escalation.
-fn run_steps(steps: &[(bool, Vec<String>)]) -> Result<(), CliErr> {
-    let root_count = steps.iter().filter(|(root, _)| *root).count();
-    let batch_root = root_count > 1;
+/// Run install steps. Root steps in a row share a single escalation, so the
+/// password is asked once; a lone one is not wrapped in a shell.
+fn run_steps(runner: &dyn Runner, steps: Vec<(bool, Vec<String>)>) -> Result<(), CliErr> {
     let mut groups: Vec<(bool, Vec<Vec<String>>)> = Vec::new();
     for (root, cmd) in steps {
-        if batch_root && *root && !groups.is_empty() && groups.last().unwrap().0 {
-            groups.last_mut().unwrap().1.push(cmd.clone());
-        } else {
-            groups.push((*root, vec![cmd.clone()]));
+        match groups.last_mut() {
+            Some((true, cmds)) if root => cmds.push(cmd),
+            _ => groups.push((root, vec![cmd])),
         }
     }
-    let total = groups.len();
-    for (index, (root, cmds)) in groups.iter().enumerate() {
+    let total = groups.len() as i64;
+    for (index, (root, mut cmds)) in groups.into_iter().enumerate() {
         let label = cmds[0][..cmds[0].len().min(3)].join(" ");
-        system::progress(((index + 1) as i64) * 100 / (total as i64 + 1), &label);
-        if *root && batch_root {
-            let joined = system::as_root_all(cmds).map_err(CliErr::Msg)?;
-            system::run(&joined, true, false)?;
-        } else if *root {
-            let joined = system::as_root(cmds[0].clone()).map_err(CliErr::Msg)?;
-            system::run(&joined, true, false)?;
+        system::progress((index as i64 + 1) * 100 / (total + 1), &label);
+        if !root {
+            runner.run(&cmds[0])?;
+        } else if cmds.len() == 1 {
+            runner.run_as_root(cmds.remove(0))?;
         } else {
-            for cmd in cmds {
-                system::run(cmd, true, false)?;
-            }
+            runner.run_as_root(system::sh_all(&cmds))?;
         }
     }
     Ok(())
 }
 
-pub fn cmd_list(distro: &system::Distro, as_json: bool) -> Result<i32, CliErr> {
-    let (native, flatpaks) = installed_names(&distro.family, false).map_err(CliErr::Msg)?;
+pub fn cmd_list(
+    runner: &dyn Runner,
+    distro: &system::Distro,
+    as_json: bool,
+) -> Result<i32, CliErr> {
+    let (native, flatpaks) = installed_names(runner, &distro.family, false).map_err(CliErr::Msg)?;
     let rows: Vec<Value> = load()
         .map_err(CliErr::Msg)?
         .iter()
@@ -370,11 +379,16 @@ pub fn cmd_list(distro: &system::Distro, as_json: bool) -> Result<i32, CliErr> {
     Ok(0)
 }
 
-pub fn change(distro: &system::Distro, ids: &[String], verb: &str) -> Result<i32, CliErr> {
+pub fn change(
+    runner: &dyn Runner,
+    distro: &system::Distro,
+    ids: &[String],
+    verb: &str,
+) -> Result<i32, CliErr> {
     let catalog = load().map_err(CliErr::Msg)?;
     let apps = select(&catalog, ids).map_err(CliErr::Msg)?;
     let installed = if verb == "remove" {
-        Some(installed_names(&distro.family, true).map_err(CliErr::Msg)?)
+        Some(installed_names(runner, &distro.family, true).map_err(CliErr::Msg)?)
     } else {
         None
     };
@@ -394,7 +408,7 @@ pub fn change(distro: &system::Distro, ids: &[String], verb: &str) -> Result<i32
         return Err(CliErr::Msg("Nothing to do.".into()));
     }
     system::progress(0, &format!("{verb} {} app(s)", apps.len()));
-    run_steps(&steps)?;
+    run_steps(runner, steps)?;
     system::progress(100, "done");
     Ok(0)
 }
@@ -402,6 +416,7 @@ pub fn change(distro: &system::Distro, ids: &[String], verb: &str) -> Result<i32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::{argv, FakeRunner};
 
     fn distro(id: &str, family: &str) -> system::Distro {
         system::Distro {
@@ -535,5 +550,186 @@ mod tests {
         let catalog = load().unwrap();
         let err = select(&catalog, &["bogus".to_string()]).unwrap_err();
         assert_eq!(err, "Unknown app(s): bogus");
+    }
+
+    const PACMAN_HAS_FIREFOX: (&str, i32, &str) = ("pacman -Qq", 0, "firefox\n");
+    const NO_FLATPAKS: (&str, i32, &str) = ("flatpak list", 0, "");
+
+    fn executed(runner: &FakeRunner, family: &str, verb: &str, ids: &[&str]) -> Vec<Vec<String>> {
+        let distro = distro(family, family);
+        assert_eq!(change(runner, &distro, &argv(ids), verb).unwrap(), 0);
+        runner.executed()
+    }
+
+    fn flatpak_install(ids: &[&str]) -> Vec<Vec<String>> {
+        let mut install = argv(&["flatpak", "install", "--user", "-y", "flathub"]);
+        install.extend(argv(ids));
+        vec![
+            argv(&[
+                "flatpak",
+                "remote-add",
+                "--user",
+                "--if-not-exists",
+                "flathub",
+                FLATHUB_URL,
+            ]),
+            install,
+        ]
+    }
+
+    #[test]
+    fn install_runs_each_familys_package_manager_as_root() {
+        for family in system::FAMILIES {
+            let want = match *family {
+                "arch" => vec![argv(&[
+                    "pkexec",
+                    "pacman",
+                    "-S",
+                    "--needed",
+                    "--noconfirm",
+                    "firefox",
+                ])],
+                "debian" => vec![argv(&[
+                    "pkexec",
+                    "sh",
+                    "-c",
+                    "sh -c 'apt-get update || true' && apt-get install -y firefox-esr",
+                ])],
+                "fedora" => vec![argv(&["pkexec", "dnf", "install", "-y", "firefox"])],
+                "suse" => vec![argv(&[
+                    "pkexec",
+                    "zypper",
+                    "-n",
+                    "install",
+                    "MozillaFirefox",
+                ])],
+                // No package names for the other families: Flathub, without root.
+                _ => flatpak_install(&["org.mozilla.firefox"]),
+            };
+            let got = executed(&FakeRunner::new(), family, "install", &["firefox"]);
+            assert_eq!(got, want, "{family}");
+        }
+    }
+
+    #[test]
+    fn install_batches_native_apps_and_keeps_flatpak_unprivileged() {
+        let got = executed(
+            &FakeRunner::new(),
+            "arch",
+            "install",
+            &["firefox", "spotify", "git", "git"],
+        );
+        let mut want = vec![argv(&[
+            "pkexec",
+            "pacman",
+            "-S",
+            "--needed",
+            "--noconfirm",
+            "firefox",
+            "git",
+        ])];
+        want.extend(flatpak_install(&["com.spotify.Client"]));
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn remove_takes_only_the_variant_that_is_installed() {
+        let mut runner = FakeRunner::new();
+        runner.answers = vec![
+            PACMAN_HAS_FIREFOX,
+            ("flatpak list", 0, "com.spotify.Client\n"),
+        ];
+        assert_eq!(
+            executed(&runner, "arch", "remove", &["firefox", "spotify", "git"]),
+            [
+                argv(&["pkexec", "pacman", "-Rns", "--noconfirm", "firefox"]),
+                argv(&["flatpak", "uninstall", "-y", "com.spotify.Client"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn debian_remove_ignores_packages_that_only_left_config_files() {
+        let mut runner = FakeRunner::new();
+        runner.answers = vec![
+            ("dpkg-query", 0, "installed vlc\nconfig-files git\n"),
+            NO_FLATPAKS,
+        ];
+        assert_eq!(
+            executed(&runner, "debian", "remove", &["vlc", "git"]),
+            [argv(&["pkexec", "apt-get", "remove", "-y", "vlc"])]
+        );
+    }
+
+    #[test]
+    fn remove_runs_nothing_when_the_installed_list_cannot_be_read() {
+        // Either query failing must stop it: "unknown" is not "not installed".
+        for answers in [
+            vec![("pacman -Qq", 1, ""), NO_FLATPAKS],
+            vec![PACMAN_HAS_FIREFOX, ("flatpak list", 1, "")],
+        ] {
+            let mut runner = FakeRunner::new();
+            runner.answers = answers;
+            let ids = argv(&["firefox"]);
+            let err = change(&runner, &distro("arch", "arch"), &ids, "remove").unwrap_err();
+            assert!(
+                matches!(&err, CliErr::Msg(m) if m.contains("so nothing was removed")),
+                "{err:?}"
+            );
+            assert!(runner.executed().is_empty());
+        }
+    }
+
+    #[test]
+    fn remove_works_without_flatpak() {
+        let mut runner = FakeRunner::new();
+        runner.missing = vec!["flatpak"];
+        runner.answers = vec![PACMAN_HAS_FIREFOX, ("flatpak list", 127, "")];
+        assert_eq!(
+            executed(&runner, "arch", "remove", &["firefox"]),
+            [argv(&[
+                "pkexec",
+                "pacman",
+                "-Rns",
+                "--noconfirm",
+                "firefox"
+            ])]
+        );
+    }
+
+    #[test]
+    fn a_dry_run_install_and_remove_execute_nothing() {
+        for verb in ["install", "remove"] {
+            let mut runner = FakeRunner::new();
+            runner.dry_run = true;
+            runner.answers = vec![PACMAN_HAS_FIREFOX, NO_FLATPAKS];
+            assert!(executed(&runner, "arch", verb, &["firefox"]).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_failed_install_stops_before_the_flatpak_half() {
+        let mut runner = FakeRunner::new();
+        runner.fails = Some(("pacman", 5));
+        let ids = argv(&["firefox", "spotify"]);
+        let err = change(&runner, &distro("arch", "arch"), &ids, "install").unwrap_err();
+        assert!(
+            matches!(err, CliErr::Run(system::RunError::Failed { code: 5, .. })),
+            "{err:?}"
+        );
+        assert_eq!(runner.executed().len(), 1);
+    }
+
+    #[test]
+    fn one_bad_id_refuses_the_whole_batch_before_anything_runs() {
+        for (family, ids, want) in [
+            ("arch", ["firefox", "bogus"], "Unknown app(s): bogus"),
+            ("nixos", ["firefox", "git"], "Not available on nixos: git"),
+        ] {
+            let runner = FakeRunner::new();
+            let err = change(&runner, &distro(family, family), &argv(&ids), "install").unwrap_err();
+            assert!(matches!(&err, CliErr::Msg(m) if m == want), "{err:?}");
+            assert!(runner.executed().is_empty());
+        }
     }
 }

@@ -405,7 +405,7 @@ pub fn require_tools(tools: &[&str]) -> Result<(), String> {
     ))
 }
 
-fn euid() -> u32 {
+pub(crate) fn euid() -> u32 {
     #[cfg(unix)]
     unsafe {
         libc::geteuid()
@@ -416,10 +416,9 @@ fn euid() -> u32 {
     }
 }
 
-/// Prefix cmd so it runs as root: nothing if root, pkexec on a desktop, else sudo/doas.
 /// True when a display server is configured. An empty DISPLAY="" is not a
 /// desktop session (Python's `os.environ.get("DISPLAY") or ...` treats it as unset).
-fn desktop_session() -> bool {
+pub(crate) fn desktop_session() -> bool {
     std::env::var("DISPLAY")
         .ok()
         .filter(|s| !s.is_empty())
@@ -431,13 +430,14 @@ fn desktop_session() -> bool {
         .is_some()
 }
 
+/// Prefix cmd so it runs as root: nothing if root, pkexec on a desktop, else sudo/doas.
 pub fn as_root(cmd: Vec<String>) -> Result<Vec<String>, String> {
     as_root_impl(cmd, euid(), desktop_session(), dry_run(), |b| {
         which(b).is_some()
     })
 }
 
-fn as_root_impl(
+pub(crate) fn as_root_impl(
     cmd: Vec<String>,
     euid: u32,
     desktop: bool,
@@ -485,14 +485,15 @@ pub fn shell_join(cmd: &[String]) -> String {
         .join(" ")
 }
 
-/// One escalation for every command in cmds, joined with && (the one shell exception).
-pub fn as_root_all(cmds: &[Vec<String>]) -> Result<Vec<String>, String> {
+/// One `sh -c` argv for every command in cmds, joined with && (the one shell
+/// exception), so a single escalation and password prompt covers them all.
+pub fn sh_all(cmds: &[Vec<String>]) -> Vec<String> {
     let script = cmds
         .iter()
         .map(|c| shell_join(c))
         .collect::<Vec<_>>()
         .join(" && ");
-    as_root(vec!["sh".to_string(), "-c".to_string(), script])
+    vec!["sh".to_string(), "-c".to_string(), script]
 }
 
 /// What a finished command looks like.
@@ -504,7 +505,7 @@ pub struct Output {
 }
 
 impl Output {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Output {
             code: 0,
             stdout: String::new(),
@@ -682,10 +683,31 @@ pub fn begin_shutdown() {
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
+/// A "dry-run" test once started a real `pkexec pacman -Syu` on the owner's PC.
+/// In unit tests these names panic instead of starting; use `runner::FakeRunner`.
+/// ponytail: it sees the program name only, not what a `sh -c` script calls.
+#[cfg(test)]
+fn refuse_system_changers(command: &Command) {
+    let program = Path::new(command.get_program())
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let escalates = ["pkexec", "sudo", "doas", "su"].contains(&program.as_str());
+    let manages = PKG_BINARIES.iter().any(|(b, _)| *b == program)
+        || ["xbps-remove", "flatpak", "systemctl", "ufw"].contains(&program.as_str());
+    assert!(
+        !escalates && !manages,
+        "a unit test tried to really run {program}"
+    );
+}
+
 /// Spawn a command and register it as a tracked child atomically with respect
 /// to cancellation: either shutdown has not begun and the child is registered
 /// before this returns, or it has and no child is started at all.
 pub(crate) fn spawn_tracked(command: &mut Command) -> std::io::Result<Child> {
+    #[cfg(test)]
+    refuse_system_changers(command);
     let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if SHUTDOWN.load(Ordering::SeqCst) {
         return Err(std::io::Error::new(
@@ -724,11 +746,16 @@ fn run_inner(
     stdin: Stdin,
     extra_env: &[(&str, &str)],
 ) -> Result<Output, RunError> {
-    let stdin_text: Option<&str> = match &stdin {
-        Stdin::Text(text) => Some(text.as_str()),
-        _ => None,
-    };
-    // Captured commands feed --json listings, so their echo must stay off stdout.
+    echo(cmd, capture);
+    if dry_run() {
+        return Ok(Output::empty());
+    }
+    exec(cmd, check, capture, stdin, extra_env)
+}
+
+/// Print the `$ cmd` line. Captured commands feed --json listings, so their
+/// echo must stay off stdout.
+pub(crate) fn echo(cmd: &[String], capture: bool) {
     let line = format!("$ {}", shell_join(cmd));
     if capture {
         let _ = writeln!(std::io::stderr(), "{line}");
@@ -736,9 +763,21 @@ fn run_inner(
         let _ = writeln!(std::io::stdout(), "{line}");
         let _ = std::io::stdout().flush();
     }
-    if dry_run() {
-        return Ok(Output::empty());
-    }
+}
+
+/// Really start the command: no echo, no dry-run check. Callers go through
+/// [`run`] or a `runner::Runner`, which do both first.
+pub(crate) fn exec(
+    cmd: &[String],
+    check: bool,
+    capture: bool,
+    stdin: Stdin,
+    extra_env: &[(&str, &str)],
+) -> Result<Output, RunError> {
+    let stdin_text: Option<&str> = match &stdin {
+        Stdin::Text(text) => Some(text.as_str()),
+        _ => None,
+    };
     let mut command = Command::new(&cmd[0]);
     command.args(&cmd[1..]);
     for (key, value) in extra_env {
@@ -1130,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn as_root_all_joins_commands_under_one_escalation() {
+    fn sh_all_joins_commands_under_one_escalation() {
         let cmds = vec![
             vec!["ufw".to_string(), "allow".to_string(), "22/tcp".to_string()],
             vec![
@@ -1139,32 +1178,11 @@ mod tests {
                 "enable".to_string(),
             ],
         ];
-        let got = as_root_all_impl(&cmds, 1000, false, true, |b| b == "sudo").unwrap();
+        let got = as_root_impl(sh_all(&cmds), 1000, false, true, |b| b == "sudo").unwrap();
         assert_eq!(
             got,
             vec!["sudo", "sh", "-c", "ufw allow 22/tcp && ufw --force enable"]
         );
-    }
-
-    fn as_root_all_impl(
-        cmds: &[Vec<String>],
-        euid: u32,
-        desktop: bool,
-        dry_run: bool,
-        has: impl Fn(&str) -> bool + Clone,
-    ) -> Result<Vec<String>, String> {
-        let script = cmds
-            .iter()
-            .map(|c| shell_join(c))
-            .collect::<Vec<_>>()
-            .join(" && ");
-        as_root_impl(
-            vec!["sh".into(), "-c".into(), script],
-            euid,
-            desktop,
-            dry_run,
-            has,
-        )
     }
 
     #[test]

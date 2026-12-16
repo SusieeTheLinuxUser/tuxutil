@@ -1,12 +1,11 @@
 # Rust port plan for TuxUtil
 
-Status: phases 0-2 (crate skeleton, CI Rust job, `system.rs`, CLI, doctor/update,
-read-only listings, dry-run plans, `winiso`) and phase 4 (`flash list/write`, the
-writer included) are merged into `dev` (#82, #84). Phase 3 (`linuxiso
-info/options/build`) is in review on `feat/rust-linuxiso` (#83); on that branch
-the Rust tree also has doctor/update, the read-only listings, dry-run plans,
-`winiso`, and `linuxiso`. Phases 5-7 (mutations, downloads, the GUI, cutover) are
-not implemented yet. The Python app stays the shipping app until the phases
+Status: phases 0-4 (crate skeleton, CI Rust job, `system.rs`, CLI, doctor/update,
+read-only listings, dry-run plans, `winiso`, `linuxiso`, `flash list/write`) are merged
+into `dev` (#82, #83, #84). Phase 5 is split: 5a, the app and tweak actions (`apps
+install/remove`, `tweaks apply/undo`) plus `selfupdate`, is done; 5b, `iso download`, is
+next (`src/isodl.rs` validates its arguments and then refuses). Phases 6-7 (the GUI,
+cutover) are not implemented yet. The Python app stays the shipping app until the phases
 below are done and cut over.
 
 Why: TuxUtil is the only Python app left, and the rule for this user's apps is
@@ -155,6 +154,7 @@ Cargo.toml               # version lives here after cutover (replaces pyproject 
 src/
   main.rs                # -> cli::main()
   lib.rs
+  runner.rs              # the seam app/tweak/update commands go through, with a fake for tests
   system.rs              # distro detect, run() with dry-run, query() always runs, as_root(), progress()
   cli.rs                 # clap tree: doctor, update, apps, tweaks, winiso, linuxiso, flash, iso, gui
   apps.rs   (+ apps.json via include_str!)
@@ -166,7 +166,7 @@ src/
     iso_builder_tab.rs   # shared winiso/linuxiso tab, forms generated from options --json
     flash_tab.rs  doctor_tab.rs  updates_tab.rs
 tests/                   # integration tests driving the compiled binary (CARGO_BIN_EXE_tuxutil)
-  test_system.rs  test_apps.rs  test_tweaks.rs  test_winiso.rs  test_linuxiso.rs
+  test_system.rs  test_apps.rs  test_tweaks.rs  test_tweak_scripts.rs  test_winiso.rs  test_linuxiso.rs
   test_flash.rs  test_isodl.rs  test_selfupdate.rs  test_cli.rs
 install.sh  run.sh       # reworked at cutover (see phase 7)
 ```
@@ -201,7 +201,7 @@ The safety architecture is ported as-is, not redesigned:
   the GUI contract hold.
 - **Root only when needed.** ISO building stays rootless (user namespaces via
   `unshare --map-auto --map-root-user`); package installs/tweaks use one `pkexec`/
-  `sudo`/`doas` escalation (`as_root_all` equivalent); flashing re-execs
+  `sudo`/`doas` escalation (`system::sh_all`); flashing re-execs
   `tuxutil flash _write` under `pkexec` — and the child *repeats every safety check*,
   so calling the writer directly skips nothing.
 - **Flashing.** Whole disks only; must be removable/USB; refuse if the disk holds a
@@ -243,8 +243,11 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
    rootfs editing is ported carefully with its tests. Implemented in `src/linuxiso.rs`.
 5. **Phase 4 — `flash list/write`** (most safety-critical): port `tests/test_flash.py`
    first, then the writer; test-mode env var keeps tests on regular files.
-6. **Phase 5 — mutations and downloads:** `apps install/remove`, `tweaks apply/undo`,
-   `iso download` (reqwest + sha2 + resume), `selfupdate`.
+6. **Phase 5 — mutations and downloads**, in two steps:
+   - **5a (done):** `apps install/remove`, `tweaks apply/undo`, `selfupdate`. Every
+     command goes through the `Runner` trait in `src/runner.rs`; tests use its
+     `FakeRunner`, which records commands and starts nothing.
+   - **5b (next):** `iso download` (reqwest + sha2 + resume).
 7. **Phase 6 — egui GUI** with all 7 tabs, forms generated from `options --json`,
    jobs on worker threads with channel-driven progress bars, `rfd` for file pickers.
    One recorded workflow change: the current GUI embeds a `QWebEngineView` to capture

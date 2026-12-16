@@ -685,7 +685,8 @@ pub fn begin_shutdown() {
 
 /// A "dry-run" test once started a real `pkexec pacman -Syu` on the owner's PC.
 /// In unit tests these names panic instead of starting; use `runner::FakeRunner`.
-/// ponytail: it sees the program name only, not what a `sh -c` script calls.
+/// ponytail: it sees the program name only, not what a `sh -c` script calls, and
+/// not the few spawns in linuxiso.rs that skip spawn_tracked.
 #[cfg(test)]
 fn refuse_system_changers(command: &Command) {
     let program = Path::new(command.get_program())

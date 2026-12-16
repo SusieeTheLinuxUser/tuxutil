@@ -894,7 +894,7 @@ mod tests {
 
     #[test]
     fn update_runs_the_system_step_as_root_and_flatpak_as_the_user() {
-        let runner = FakeRunner::default();
+        let runner = FakeRunner::desktop_user();
         assert_eq!(cmd_update(&runner, &distro("debian")).unwrap(), 0);
         assert_eq!(
             runner.executed(),
@@ -908,7 +908,7 @@ mod tests {
                 argv(&["flatpak", "update", "-y"]),
             ]
         );
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.dry_run = true;
         assert_eq!(cmd_update(&runner, &distro("arch")).unwrap(), 0);
         assert!(runner.executed().is_empty());
@@ -916,7 +916,7 @@ mod tests {
 
     #[test]
     fn install_tools_maps_tools_to_packages_once_each() {
-        let runner = FakeRunner::default();
+        let runner = FakeRunner::desktop_user();
         let missing = argv(&["mksquashfs", "unsquashfs", "7z"]);
         install_tools(&runner, "arch", &missing).unwrap();
         assert_eq!(

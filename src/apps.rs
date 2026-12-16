@@ -606,7 +606,7 @@ mod tests {
                 // No package names for the other families: Flathub, without root.
                 _ => flatpak_install(&["org.mozilla.firefox"]),
             };
-            let got = executed(&FakeRunner::default(), family, "install", &["firefox"]);
+            let got = executed(&FakeRunner::desktop_user(), family, "install", &["firefox"]);
             assert_eq!(got, want, "{family}");
         }
     }
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn install_batches_native_apps_and_keeps_flatpak_unprivileged() {
         let got = executed(
-            &FakeRunner::default(),
+            &FakeRunner::desktop_user(),
             "arch",
             "install",
             &["firefox", "spotify", "git", "git"],
@@ -634,7 +634,7 @@ mod tests {
 
     #[test]
     fn remove_takes_only_the_variant_that_is_installed() {
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.answers = vec![
             PACMAN_HAS_FIREFOX,
             ("flatpak list", 0, "com.spotify.Client\n"),
@@ -650,7 +650,7 @@ mod tests {
 
     #[test]
     fn debian_remove_ignores_packages_that_only_left_config_files() {
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.answers = vec![
             ("dpkg-query", 0, "installed vlc\nconfig-files git\n"),
             NO_FLATPAKS,
@@ -668,7 +668,7 @@ mod tests {
             vec![("pacman -Qq", 1, ""), NO_FLATPAKS],
             vec![PACMAN_HAS_FIREFOX, ("flatpak list", 1, "")],
         ] {
-            let mut runner = FakeRunner::default();
+            let mut runner = FakeRunner::desktop_user();
             runner.answers = answers;
             let ids = argv(&["firefox"]);
             let err = change(&runner, &distro("arch", "arch"), &ids, "remove").unwrap_err();
@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn remove_works_without_flatpak() {
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.missing = vec!["flatpak"];
         runner.answers = vec![PACMAN_HAS_FIREFOX, ("flatpak list", 127, "")];
         assert_eq!(
@@ -700,7 +700,7 @@ mod tests {
     #[test]
     fn a_dry_run_install_and_remove_execute_nothing() {
         for verb in ["install", "remove"] {
-            let mut runner = FakeRunner::default();
+            let mut runner = FakeRunner::desktop_user();
             runner.dry_run = true;
             runner.answers = vec![PACMAN_HAS_FIREFOX, NO_FLATPAKS];
             assert!(executed(&runner, "arch", verb, &["firefox"]).is_empty());
@@ -709,7 +709,7 @@ mod tests {
 
     #[test]
     fn a_failed_install_stops_before_the_flatpak_half() {
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.fails = Some(("pacman", 5));
         let ids = argv(&["firefox", "spotify"]);
         let err = change(&runner, &distro("arch", "arch"), &ids, "install").unwrap_err();
@@ -726,7 +726,7 @@ mod tests {
             ("arch", ["firefox", "bogus"], "Unknown app(s): bogus"),
             ("nixos", ["firefox", "git"], "Not available on nixos: git"),
         ] {
-            let runner = FakeRunner::default();
+            let runner = FakeRunner::desktop_user();
             let err = change(&runner, &distro(family, family), &argv(&ids), "install").unwrap_err();
             assert!(matches!(&err, CliErr::Msg(m) if m == want), "{err:?}");
             assert!(runner.executed().is_empty());

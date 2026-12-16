@@ -106,8 +106,8 @@ mod fake {
         pub executed: RefCell<Vec<Vec<String>>>,
     }
 
-    impl Default for FakeRunner {
-        fn default() -> Self {
+    impl FakeRunner {
+        pub fn desktop_user() -> Self {
             FakeRunner {
                 dry_run: false,
                 euid: 1000,
@@ -120,9 +120,7 @@ mod fake {
                 executed: RefCell::default(),
             }
         }
-    }
 
-    impl FakeRunner {
         pub fn executed(&self) -> Vec<Vec<String>> {
             self.executed.borrow().clone()
         }
@@ -179,10 +177,10 @@ mod tests {
 
     #[test]
     fn run_executes_and_a_dry_run_executes_nothing() {
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.run(&argv(&["tool", "arg"])).unwrap();
         assert_eq!(runner.executed(), [argv(&["tool", "arg"])]);
-        runner = FakeRunner::default();
+        runner = FakeRunner::desktop_user();
         runner.dry_run = true;
         runner.run(&argv(&["tool", "arg"])).unwrap();
         runner.run_as_root(argv(&["tool", "arg"])).unwrap();
@@ -192,7 +190,7 @@ mod tests {
     #[test]
     fn run_as_root_escalates_the_way_the_session_needs() {
         let root = |change: fn(&mut FakeRunner)| {
-            let mut runner = FakeRunner::default();
+            let mut runner = FakeRunner::desktop_user();
             change(&mut runner);
             let result = runner.run_as_root(argv(&["tool"]));
             (result.is_ok(), runner.executed())

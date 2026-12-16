@@ -365,20 +365,20 @@ mod tests {
     fn reason_for_family_and_requires() {
         let t = json!({"id":"x","families":["fedora","suse"],"requires":["unit:firewalld.service","cmd:ufw"]});
         assert_eq!(
-            unavailability_reason(&FakeRunner::default(), &t, "arch", None),
+            unavailability_reason(&FakeRunner::desktop_user(), &t, "arch", None),
             "only for fedora/suse"
         );
         let mut units = HashSet::new();
         assert_eq!(
-            unavailability_reason(&FakeRunner::default(), &t, "fedora", Some(&units)),
+            unavailability_reason(&FakeRunner::desktop_user(), &t, "fedora", Some(&units)),
             "needs firewalld.service"
         );
         units.insert("firewalld.service".to_string());
         assert_eq!(
-            unavailability_reason(&FakeRunner::default(), &t, "fedora", Some(&units)),
+            unavailability_reason(&FakeRunner::desktop_user(), &t, "fedora", Some(&units)),
             ""
         );
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.missing = vec!["ufw"];
         assert_eq!(
             unavailability_reason(&runner, &t, "fedora", Some(&units)),
@@ -388,7 +388,7 @@ mod tests {
 
     #[test]
     fn masked_units_count_as_missing() {
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.answers = vec![(
             "systemctl list-unit-files",
             0,
@@ -402,12 +402,12 @@ mod tests {
         let mut units = HashSet::new();
         units.insert("other.service".to_string());
         assert_eq!(
-            unavailability_reason(&FakeRunner::default(), &t, "arch", Some(&units)),
+            unavailability_reason(&FakeRunner::desktop_user(), &t, "arch", Some(&units)),
             "needs masked.service"
         );
         // None (systemd unaskable): assume present
         assert_eq!(
-            unavailability_reason(&FakeRunner::default(), &t, "arch", None),
+            unavailability_reason(&FakeRunner::desktop_user(), &t, "arch", None),
             ""
         );
     }
@@ -421,7 +421,7 @@ mod tests {
             "undo": [["systemctl", "disable", "--now", "fstrim.timer"]],
             "check": ["systemctl", "is-enabled", "fstrim.timer"],
         });
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.answers = vec![("systemctl is-enabled", 0, "enabled\n")];
         let v = view(&runner, &t, "arch", None);
         assert_eq!(v["available"], true);
@@ -490,7 +490,7 @@ mod tests {
 
     /// Run the action with every check answering `check_code`; give back what really ran.
     fn executed(family: &str, key: &str, ids: &[&str], check_code: i32) -> Vec<Vec<String>> {
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.other_queries = check_code;
         assert_eq!(
             run_actions(&runner, &on(family), &argv(ids), key).unwrap(),
@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn a_dry_run_asks_but_changes_nothing() {
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.dry_run = true;
         let ids = argv(&["swappiness", "enable-ufw"]);
         assert_eq!(run_actions(&runner, &on("arch"), &ids, "apply").unwrap(), 0);
@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn a_failed_command_stops_the_batch_and_keeps_its_exit_code() {
-        let mut runner = FakeRunner::default();
+        let mut runner = FakeRunner::desktop_user();
         runner.fails = Some(("ubuntu-report", 3));
         let ids = argv(&["disable-ubuntu-report", "disable-whoopsie"]);
         let err = run_actions(&runner, &on("debian"), &ids, "apply").unwrap_err();
@@ -607,7 +607,7 @@ mod tests {
                 "Not available on arch: disable-popularity-contest (only for debian)",
             ),
         ] {
-            let runner = FakeRunner::default();
+            let runner = FakeRunner::desktop_user();
             let err = run_actions(&runner, &on(family), &argv(&ids), "apply").unwrap_err();
             assert!(matches!(&err, CliErr::Msg(m) if m == want), "{err:?}");
             assert!(runner.executed().is_empty());

@@ -17,6 +17,8 @@ serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 # flash write/verify hashing (docs/rust-port-plan.md §3: native I/O with sha2, no dd)
 sha2 = "0.10"
+# isodl catalog patterns (the shared isodl.json holds regexes); the small, dependency-free engine.
+regex-lite = "0.1"
 
 [lib]
 name = "tuxutil"

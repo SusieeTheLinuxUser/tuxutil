@@ -1,11 +1,10 @@
 # Rust port plan for TuxUtil
 
-Status: phases 0-4 (crate skeleton, CI Rust job, `system.rs`, CLI, doctor/update,
-read-only listings, dry-run plans, `winiso`, `linuxiso`, `flash list/write`) are merged
-into `dev` (#82, #83, #84). Phase 5 is split: 5a, the app and tweak actions (`apps
-install/remove`, `tweaks apply/undo`) plus `selfupdate`, is done; 5b, `iso download`, is
-next (`src/isodl.rs` validates its arguments and then refuses). Phases 6-7 (the GUI,
-cutover) are not implemented yet. The Python app stays the shipping app until the phases
+Status: phases 0-5 (crate skeleton, CI Rust job, `system.rs`, CLI, doctor/update,
+read-only listings, dry-run plans, `winiso`, `linuxiso`, `flash list/write`, app and
+tweak actions, `selfupdate`, `iso download`) are merged into `dev` (#82, #83, #84, #86,
+and 5b). Next is phase 6, the egui GUI; then phase 7, the cutover.
+The Python app stays the shipping app until the phases
 below are done and cut over.
 
 Why: TuxUtil is the only Python app left, and the rule for this user's apps is
@@ -123,7 +122,7 @@ implementation of every feature.
 - `clap` (derive) — CLI tree, same subcommands/flags/defaults as argparse.
 - `serde` + `serde_json` — catalogs (`apps.json`, `tweaks.json` stay the single source
   of truth, embedded with `include_str!` until cutover) and all `--json` output.
-- `regex` — isodl page/checksum patterns, winiso WIM info parsing, boot-text patching.
+- `regex-lite` (picked for isodl; small, no dependencies) — isodl page/checksum patterns, winiso WIM info parsing, boot-text patching.
 - `sha2` — ISO download checksums, flash write/verify hashing.
 - `reqwest` (blocking, rustls) — isodl downloads + selfupdate version check, no
   system OpenSSL.
@@ -249,7 +248,14 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
      tests use its `FakeRunner`, which records commands and starts nothing.
      `selfupdate` starts no command: it makes one web request itself, which tests
      keep offline with `TUXUTIL_RELEASES_URL`.
-   - **5b (next):** `iso download` (reqwest + sha2 + resume).
+   - **5b (done):** `iso download` in `src/isodl.rs` (reqwest + sha2 + regex-lite for
+     the catalog's patterns). Same behaviour as `isodl.py`: the newest ISO and its
+     SHA-256 from the official listing, every URL and redirect checked (http(s), no
+     user name or password), download into a flock'ed `NAME.part` that resumes with
+     `Range` (416 and ignored-Range handled), free-space check, SHA-256 check, and a
+     rename only after it passes; a mismatch deletes the `.part`, a cut-off download
+     keeps it for the next run. Python never checked signatures, so neither does this.
+     Tests use a fake HTTP server on 127.0.0.1 and `TUXUTIL_ISO_CATALOG`.
 7. **Phase 6 — egui GUI** with all 7 tabs, forms generated from `options --json`,
    jobs on worker threads with channel-driven progress bars, `rfd` for file pickers.
    One recorded workflow change: the current GUI embeds a `QWebEngineView` to capture

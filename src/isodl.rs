@@ -269,7 +269,12 @@ pub fn cmd_download(args: &DownloadArgs) -> Result<i32, CliErr> {
         .output
         .as_deref()
         .filter(|o| !o.is_empty())
-        .map(expanduser);
+        .map(expanduser)
+        // Like pathlib: "isos/" names the file "isos", it isn't a folder to download into.
+        .map(|o| match o.trim_end_matches('/') {
+            "" => o,
+            trimmed => trimmed.to_string(),
+        });
     let folder = match &output {
         Some(o) => std::path::Path::new(o)
             .parent()
@@ -355,6 +360,8 @@ fn check_url(url: &reqwest::Url) -> Result<(), String> {
 fn client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
+        // A signed link's query string is its password: never pass it on in Referer.
+        .referer(false)
         // Blocking reqwest applies this per connect/read, like Python's socket timeout,
         // so a multi-GB download is never cut off as a whole.
         .timeout(std::time::Duration::from_secs(30))
@@ -425,9 +432,13 @@ fn fetch_text(client: &reqwest::blocking::Client, url: &str) -> Result<Option<St
     }
     let mut body = Vec::new();
     response
-        .take(MAX_LISTING)
+        .take(MAX_LISTING + 1)
         .read_to_end(&mut body)
         .map_err(|e| chain(&e))?;
+    // Picking "the newest" from a cut-off list could pick an older one.
+    if body.len() as u64 > MAX_LISTING {
+        return Err(format!("The listing is larger than {MAX_LISTING} bytes."));
+    }
     Ok(Some(String::from_utf8_lossy(&body).into_owned()))
 }
 
@@ -689,6 +700,7 @@ fn response_name(response: &reqwest::blocking::Response) -> Result<String, Strin
         .get(reqwest::header::CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok())
         .and_then(disposition_filename)
+        .filter(|name| !name.is_empty())
         .unwrap_or_else(|| last_segment(response.url().path()));
     safe_name(&name)
 }
@@ -844,7 +856,7 @@ fn download(
         if r.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
             // Nothing past the end: killed while checking the finished file, or the file
             // on the server changed (then start over).
-            if header(r, reqwest::header::CONTENT_RANGE).ends_with(&format!("/{offset}")) {
+            if header(r, reqwest::header::CONTENT_RANGE) == format!("bytes */{offset}") {
                 response = None;
             } else {
                 lock.file.set_len(0).map_err(|e| e.to_string())?;
@@ -859,11 +871,21 @@ fn download(
         }
         if offset > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             offset = 0; // the server ignored Range: start over
+        } else if offset == 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err("Server sent part of the file when asked for all of it.".into());
         }
         let total = if offset > 0 {
             match parse_content_range(header(&response, reqwest::header::CONTENT_RANGE)) {
-                // A "*" total is unknown, but the range's end byte still bounds the body.
-                Some((start, end, total)) if start == offset => Some(total.unwrap_or(end + 1)),
+                // We asked for everything from offset on, so the range must run to the end
+                // of the file. A "*" total is unknown, but the end byte still bounds the body.
+                Some((start, end, total))
+                    if start == offset
+                        && end >= start
+                        && end < u64::MAX
+                        && total.is_none_or(|t| t == end + 1) =>
+                {
+                    Some(end + 1)
+                }
                 _ => {
                     return Err(
                         "Server returned an invalid Range response; partial file was kept.".into(),
@@ -951,9 +973,12 @@ fn download(
     let actual = sha256_of(&lock.file)?;
     match &expected {
         Some(expected) if actual != *expected => {
-            let _ = std::fs::remove_file(&part);
+            let removed = match std::fs::remove_file(&part) {
+                Ok(()) => "partial file deleted".to_string(),
+                Err(e) => format!("could not delete the partial file {} ({e})", part.display()),
+            };
             return Err(format!(
-                "SHA-256 mismatch: expected {expected}, got {actual}; partial file deleted."
+                "SHA-256 mismatch: expected {expected}, got {actual}; {removed}."
             ));
         }
         Some(_) => {}

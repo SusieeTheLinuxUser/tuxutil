@@ -411,6 +411,12 @@ fn handle(mut stream: TcpStream, base: &str) {
         if let Some(v) = h.to_ascii_lowercase().strip_prefix("range: bytes=") {
             range = v.trim().trim_end_matches('-').parse().ok();
         }
+        if h.to_ascii_lowercase().starts_with("referer:") {
+            requests()
+                .lock()
+                .unwrap()
+                .push(format!("referer {}", h.trim()));
+        }
     }
     requests().lock().unwrap().push(format!(
         "{path} {}",
@@ -438,6 +444,7 @@ fn handle(mut stream: TcpStream, base: &str) {
         "/to-password" => return redirect(&mut stream, "http://alice:hunter2@example.test/a.iso"),
         "/to-ftp" => return redirect(&mut stream, "ftp://example.test/a.iso"),
         "/moved" => return redirect(&mut stream, "/files/moved.iso"),
+        "/signed?sig=SECRET" => return redirect(&mut stream, "/files/signed.iso"),
         // checksum_url catalog entry: the newest listed name wins, whatever the order
         "/sums/SUMS" => {
             return text(
@@ -511,6 +518,28 @@ fn handle(mut stream: TcpStream, base: &str) {
             &data[..600],
         );
     }
+    // A 206 to a request that asked for the whole file.
+    if path.starts_with("/always-206/") {
+        return respond(
+            &mut stream,
+            "206 Partial Content",
+            &[("Content-Range", format!("bytes 5-9/{len}"))],
+            &data[5..10],
+        );
+    }
+    // A resume answered with a range that stops short of the end of the file.
+    if let (true, Some(start)) = (path.starts_with("/short-range/"), range) {
+        let start = start as usize;
+        return respond(
+            &mut stream,
+            "206 Partial Content",
+            &[(
+                "Content-Range",
+                format!("bytes {start}-{}/{len}", start + 1),
+            )],
+            &data[start..],
+        );
+    }
     // 206 with an unknown total and a body cut short.
     if path.starts_with("/unknown-total/") {
         let start = range.unwrap_or(0) as usize;
@@ -541,6 +570,9 @@ fn handle(mut stream: TcpStream, base: &str) {
     let mut headers = vec![("Content-Length", (len - start.unwrap_or(0)).to_string())];
     if let Some(s) = start {
         headers.push(("Content-Range", format!("bytes {s}-{}/{len}", len - 1)));
+    }
+    if path.starts_with("/empty-name/") {
+        headers.push(("Content-Disposition", "attachment; filename=\"\"".into()));
     }
     if path == "/disposition" {
         headers.push((
@@ -1002,4 +1034,72 @@ fn catalog_listing_without_a_usable_hash_never_downloads_unverified() {
         assert!(!dir.join("out").exists(), "{entry}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn a_redirect_never_passes_the_signed_link_on_in_referer() {
+    let dir = scratch("referer");
+    let out = download(&format!("{}/signed?sig=SECRET", server()), &dir, &[], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(std::fs::read(dir.join("signed.iso")).unwrap(), data());
+    let log = requests().lock().unwrap().clone();
+    assert!(log.iter().all(|r| !r.starts_with("referer ")), "{log:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn output_with_a_trailing_slash_names_a_file_like_pathlib() {
+    let dir = scratch("slash");
+    let target = format!("{}/isos/", dir.display());
+    let out = run(
+        &[
+            "iso",
+            "download",
+            &format!("{}/files/s.iso", server()),
+            "-o",
+            &target,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(std::fs::read(dir.join("isos")).unwrap(), data());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_empty_server_file_name_falls_back_to_the_link() {
+    let dir = scratch("emptyname");
+    let out = download(&format!("{}/empty-name/e.iso", server()), &dir, &[], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(listing(&dir), ["e.iso"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn malformed_partial_responses_are_refused() {
+    let dir = scratch("always206");
+    let out = download(&format!("{}/always-206/x.iso", server()), &dir, &[], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("part of the file"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(listing(&dir).is_empty(), "{:?}", listing(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = scratch("shortrange");
+    std::fs::write(dir.join("r.iso.part"), &data()[..20]).unwrap();
+    let out = download(&format!("{}/short-range/r.iso", server()), &dir, &[], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("invalid Range response"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read(dir.join("r.iso.part")).unwrap(),
+        &data()[..20]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

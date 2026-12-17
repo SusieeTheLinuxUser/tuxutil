@@ -705,10 +705,7 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     Some((digits(start)?, digits(end)?, total))
 }
 
-fn header<'a>(
-    response: &'a reqwest::blocking::Response,
-    name: reqwest::header::HeaderName,
-) -> &'a str {
+fn header(response: &reqwest::blocking::Response, name: reqwest::header::HeaderName) -> &str {
     response
         .headers()
         .get(name)

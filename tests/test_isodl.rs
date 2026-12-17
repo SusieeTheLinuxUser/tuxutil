@@ -417,6 +417,9 @@ fn handle(mut stream: TcpStream, base: &str) {
                 .unwrap()
                 .push(format!("referer {}", h.trim()));
         }
+        if h.to_ascii_lowercase().starts_with("user-agent:") {
+            requests().lock().unwrap().push(format!("ua {}", h.trim()));
+        }
     }
     requests().lock().unwrap().push(format!(
         "{path} {}",
@@ -1044,6 +1047,25 @@ fn a_redirect_never_passes_the_signed_link_on_in_referer() {
     assert_eq!(std::fs::read(dir.join("signed.iso")).unwrap(), data());
     let log = requests().lock().unwrap().clone();
     assert!(log.iter().all(|r| !r.starts_with("referer ")), "{log:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mirrors such as ftp.icm.edu.pl 403 known client User-Agents, so every request
+/// must carry the bare product token (no URL, no client name).
+#[test]
+fn every_request_carries_the_bare_product_user_agent() {
+    let dir = scratch("useragent");
+    let out = download(&format!("{}/files/ua.iso", server()), &dir, &[], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let log = requests().lock().unwrap().clone();
+    let uas: Vec<&String> = log.iter().filter(|r| r.starts_with("ua ")).collect();
+    assert!(!uas.is_empty(), "{log:?}");
+    let expected = format!("tuxutil/{}", env!("CARGO_PKG_VERSION"));
+    assert!(
+        uas.iter()
+            .all(|u| u.to_ascii_lowercase().ends_with(&expected)),
+        "{log:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

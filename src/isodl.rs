@@ -342,9 +342,8 @@ pub fn cmd_download(args: &DownloadArgs) -> Result<i32, CliErr> {
     .map_err(fail)
 }
 
-// A bare product token: the Fedora mirror ftp.icm.edu.pl answers 403 to
-// User-Agents that name a client library or contain "curl"/"github.com"
-// (curl, wget, python-requests, Mozilla all 403 there); "TuxUtil/<version>" gets 200.
+// A bare product token: the Fedora mirror ftp.icm.edu.pl answered 403 to the old
+// "TuxUtil (+https://github.com/...)" User-Agent; "TuxUtil/<version>" gets 200.
 const USER_AGENT: &str = concat!("TuxUtil/", env!("CARGO_PKG_VERSION"));
 const MAX_LISTING: u64 = 5_000_000;
 

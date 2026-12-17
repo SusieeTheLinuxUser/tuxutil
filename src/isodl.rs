@@ -342,7 +342,10 @@ pub fn cmd_download(args: &DownloadArgs) -> Result<i32, CliErr> {
     .map_err(fail)
 }
 
-const USER_AGENT: &str = "TuxUtil (+https://github.com/SusieeTheLinuxUser/tuxutil)";
+// A bare product token: the Fedora mirror ftp.icm.edu.pl answers 403 to
+// User-Agents that name a client library or contain "curl"/"github.com"
+// (curl, wget, python-requests, Mozilla all 403 there); "TuxUtil/<version>" gets 200.
+const USER_AGENT: &str = concat!("TuxUtil/", env!("CARGO_PKG_VERSION"));
 const MAX_LISTING: u64 = 5_000_000;
 
 /// Every URL we open, the first and each redirect: http(s) only, no userinfo.

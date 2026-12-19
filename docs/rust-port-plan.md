@@ -3,7 +3,8 @@
 Status: phases 0-5 (crate skeleton, CI Rust job, `system.rs`, CLI, doctor/update,
 read-only listings, dry-run plans, `winiso`, `linuxiso`, `flash list/write`, app and
 tweak actions, `selfupdate`, `iso download`) are merged into `dev` (#82, #83, #84, #86,
-and 5b). Next is phase 6, the egui GUI; then phase 7, the cutover.
+#87). Phase 6, the egui GUI (`src/gui/`, all 7 tabs), is done in its PR. Next is
+phase 7, the cutover.
 The Python app stays the shipping app until the phases
 below are done and cut over.
 
@@ -113,9 +114,12 @@ port (unlike PySide6, `install.sh` never has to install system Qt libraries). Ru
 qualifier: winit/glutin still load the desktop's Wayland/X11 client libraries,
 `libxkbcommon`, and GL/EGL at runtime, so a window needs a normal desktop session —
 but no GUI packages are needed to compile or install. It also maps most directly onto
-the existing "CLI contract + progress stream" design. Keep the CLI as the primary interface; the egui app calls the same library
-in-process (jobs on worker threads, progress via channel), so there is one
-implementation of every feature.
+the existing "CLI contract + progress stream" design. Keep the CLI as the primary interface. Phase 6 decision (recorded): the egui app runs
+its own binary as a subprocess (`system::self_cmd()`, plus `--dry-run` when the GUI was
+started with it), exactly like the Python GUI runs the CLI, with reader threads feeding
+lines into a channel. In-process calls were dropped because pkexec re-exec, uncancellable
+root jobs, flash cancel-by-stdin-EOF (`--cancel-on-eof`) and the `@progress` stream all
+already work through the CLI, so there is still one implementation of every feature.
 
 ## 3. Crate list (keep it lean)
 
@@ -160,10 +164,13 @@ src/
   tweaks.rs (+ tweaks.json)
   winiso.rs  linuxiso.rs  flash.rs  isodl.rs  selfupdate.rs
   gui/
-    mod.rs               # eframe app, 7 tabs (Doctor, Apps, Tweaks, Updates, Windows ISO, Linux ISO, Flash USB)
-    catalog_tab.rs       # shared apps/tweaks tab
-    iso_builder_tab.rs   # shared winiso/linuxiso tab, forms generated from options --json
-    flash_tab.rs  doctor_tab.rs  updates_tab.rs
+    mod.rs               # eframe app, sidebar, job panel, close handling, Cx (query/start_job/open_url)
+    job.rs               # CLI subprocess jobs: @progress/@saved parsing, cancel, password-to-env
+    form.rs              # build-option forms generated from options --json
+    doctor.rs            # Doctor + Updates tabs
+    catalog.rs           # shared apps/tweaks tab
+    iso_builder.rs       # shared winiso/linuxiso tab (download row with browser handoff)
+    flash.rs             # Flash USB tab
 tests/                   # integration tests driving the compiled binary (CARGO_BIN_EXE_tuxutil)
   test_system.rs  test_apps.rs  test_tweaks.rs  test_tweak_scripts.rs  test_winiso.rs  test_linuxiso.rs
   test_flash.rs  test_isodl.rs  test_selfupdate.rs  test_cli.rs
@@ -172,9 +179,8 @@ install.sh  run.sh       # reworked at cutover (see phase 7)
 
 The CLI contract is preserved verbatim — same subcommands, flags, `--dry-run`
 semantics, `@progress <n> <msg>` stdout lines, and JSON shapes — because scripts, the
-GUI contract, and the test suite all key off it. In Rust the GUI no longer shells out
-to the CLI; both call the same `lib` functions, with the GUI wrapping long jobs on a
-worker thread and rendering the same progress events.
+GUI contract, and the test suite all key off it. The Rust GUI (`src/gui/`) runs its own binary
+with CLI arguments and renders the same progress events (see §2).
 
 ## 5. Keeping dangerous operations safe and testable
 
@@ -294,8 +300,8 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
   plain non-egui state struct that is unit-tested directly; (b) `egui_kittest`
   headless snapshot tests drive the real widgets to cover callback wiring and progress
   rendering (a broken button handler must fail a test, not just a manual check).
-  Library-level tests with stub tools on `PATH` (the `fake_cli.py` pattern, minus the
-  fake CLI — the GUI is in-process over the library) stay on top of both.
+  Library-level tests with stub tools on `PATH` (the `fake_cli.py` pattern: GUI tests build the `App` with a stub script as its CLI and
+  browser opener and assert on the argv/env the stub recorded) stay on top of both.
 - Same hard constraint: tests pass with no root, no real ISOs, no network, no block
   devices — fixtures and stub executables only.
 - CI: keep the existing Python matrix until cutover; add a stable-toolchain Rust job

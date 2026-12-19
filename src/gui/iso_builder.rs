@@ -413,6 +413,7 @@ impl IsoBuilderTab {
                         .catalog_sel
                         .and_then(|i| self.catalog.get(i))
                         .map(|e| (e.direct, e.id.clone(), e.name.clone(), e.page.clone()));
+                    let label = ui.label("Download").id;
                     egui::ComboBox::from_id_salt("download")
                         .selected_text(match &selected {
                             Some((_, _, name, _)) => name.clone(),
@@ -422,7 +423,9 @@ impl IsoBuilderTab {
                             for (i, e) in self.catalog.iter().enumerate() {
                                 ui.selectable_value(&mut self.catalog_sel, Some(i), &e.name);
                             }
-                        });
+                        })
+                        .response
+                        .labelled_by(label);
                     match selected {
                         Some((true, id, name, _)) => {
                             if ui
@@ -758,15 +761,10 @@ mod tests {
             "iso download") echo '@saved /tmp/dl.iso' ;;
         esac"#,
         );
-        let mut h = Harness::builder()
-            .with_size([1000., 720.])
-            // ponytail: form.rs's generated option fields have no accessible name yet;
-            // this slice only needs the download row's widgets, which are labelled.
-            .with_accessibility_check(false)
-            .build_ui_state(
-                |ui, app: &mut App| app.draw(ui),
-                App::new(stub.cli(), stub.cli()),
-            );
+        let mut h = Harness::builder().with_size([1000., 720.]).build_ui_state(
+            |ui, app: &mut App| app.draw(ui),
+            App::new(stub.cli(), stub.cli()),
+        );
         settle(&mut h);
         h.get_by_label("Windows ISO").click();
         settle(&mut h);

@@ -148,28 +148,32 @@ impl Form {
 impl Field {
     fn ui(&mut self, ui: &mut egui::Ui) {
         ui.push_id(&self.flag, |ui| {
-            if !matches!(self.input, Input::Check(_)) {
-                ui.strong(&self.label);
-            }
+            let label = (!matches!(self.input, Input::Check(_))).then(|| ui.strong(&self.label).id);
             match &mut self.input {
                 Input::Check(checked) => {
                     ui.checkbox(checked, &self.label);
                 }
                 Input::Choice(selected, choices) => {
-                    egui::ComboBox::from_id_salt("choice")
+                    let combo = egui::ComboBox::from_id_salt("choice")
                         .selected_text(&*selected)
                         .show_ui(ui, |ui| {
                             for option in choices {
                                 ui.selectable_value(selected, option.clone(), option.as_str());
                             }
                         });
+                    if let Some(id) = label {
+                        combo.response.labelled_by(id);
+                    }
                 }
                 Input::Text(value, path) => {
                     ui.horizontal(|ui| {
-                        ui.add(
+                        let edit = ui.add(
                             egui::TextEdit::singleline(value)
                                 .password(self.flag.to_ascii_lowercase().contains("password")),
                         );
+                        if let Some(id) = label {
+                            edit.labelled_by(id);
+                        }
                         if *path && ui.button("Browse...").clicked() {
                             let dialog = rfd::FileDialog::new().set_title(&self.label);
                             let picked = if self.help.starts_with("Directory") {
@@ -192,7 +196,10 @@ impl Field {
                         .inner
                     });
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(new);
+                        let edit = ui.text_edit_singleline(new);
+                        if let Some(id) = label {
+                            edit.labelled_by(id);
+                        }
                         if ui.button("Add").clicked() && !new.trim().is_empty() {
                             items.push(new.trim().into());
                             new.clear();

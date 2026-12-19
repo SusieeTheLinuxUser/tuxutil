@@ -124,6 +124,7 @@ struct App {
     linux: iso_builder::IsoBuilderTab,
     flash: flash::FlashTab,
     closing: bool,
+    close_when_idle: bool,
 }
 
 impl App {
@@ -146,6 +147,7 @@ impl App {
             linux: iso_builder::IsoBuilderTab::new("linuxiso"),
             flash: flash::FlashTab::new(),
             closing: false,
+            close_when_idle: false,
         }
     }
 
@@ -208,7 +210,10 @@ impl App {
     }
 
     fn close_request(&mut self, ctx: &egui::Context) {
-        let Some((_, job)) = &self.cx.active else {
+        let Some((_, job)) = &mut self.cx.active else {
+            if self.close_when_idle {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             return;
         };
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -223,19 +228,25 @@ impl App {
             match kind {
                 JobKind::Flash => ui.label(FLASH_BUSY),
                 JobKind::Root => ui.label(ROOT_JOB_BUSY),
+                JobKind::Normal if self.close_when_idle => {
+                    ui.label("Stopping the job. The window closes when it has cleaned up.")
+                }
                 JobKind::Normal => {
                     ui.label("A job is still running. Closing will stop it. Close anyway?")
                 }
             };
-            if ui
-                .button(if kind == JobKind::Normal { "No" } else { "OK" })
-                .clicked()
+            if !self.close_when_idle
+                && ui
+                    .button(if kind == JobKind::Normal { "No" } else { "OK" })
+                    .clicked()
             {
                 self.closing = false;
             }
-            if kind == JobKind::Normal && ui.button("Yes").clicked() {
-                self.cx.active.take();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            // Cancel, not drop: the UI keeps painting while the job cleans up (poll kills
+            // it after KILL_AFTER), then the line at the top closes the window.
+            if kind == JobKind::Normal && !self.close_when_idle && ui.button("Yes").clicked() {
+                job.cancel();
+                self.close_when_idle = true;
             }
         });
         if modal.should_close() {

@@ -27,3 +27,22 @@ path = "src/lib.rs"
 [[bin]]
 name = "tuxutil"
 path = "src/main.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:rfd"]
+
+[dependencies.eframe]
+version = "0.38"
+optional = true
+default-features = false
+features = ["glow", "wayland", "x11", "default_fonts", "accesskit"]
+
+[dependencies.rfd]
+version = "0.18"
+optional = true
+default-features = false
+features = ["xdg-portal", "wayland"]
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", default-features = false }

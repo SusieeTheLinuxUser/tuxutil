@@ -688,7 +688,7 @@ pub fn begin_shutdown() {
 /// ponytail: it sees the program name only, not what a `sh -c` script calls, and
 /// not the few spawns in linuxiso.rs that skip spawn_tracked.
 #[cfg(test)]
-fn refuse_system_changers(command: &Command) {
+pub(crate) fn refuse_system_changers(command: &Command) {
     let program = Path::new(command.get_program())
         .file_name()
         .unwrap_or_default()

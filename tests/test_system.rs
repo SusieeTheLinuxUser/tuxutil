@@ -41,11 +41,11 @@ fn version_after_a_subcommand_is_still_a_usage_error() {
 }
 
 #[test]
-fn no_arguments_prints_help_and_exits_2() {
-    // Python opens the GUI with no arguments; the Rust GUI is phase 6.
-    let out = tuxutil(&[]);
-    assert_eq!(out.status.code(), Some(2));
+fn help_lists_gui_without_launching_it() {
+    let out = tuxutil(&["--help"]);
+    assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("gui"));
     assert!(help.contains("--dry-run"), "{help}");
 }
 

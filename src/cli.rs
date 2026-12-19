@@ -28,6 +28,8 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
+    /// launch the desktop GUI
+    Gui,
     /// show distro and missing external tools
     Doctor {
         #[arg(long)]
@@ -450,14 +452,16 @@ pub fn main() -> i32 {
         crate::outln!("{}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    let Some(command) = cli.command else {
-        // Python opens the GUI with no arguments; the Rust GUI is phase 6.
-        let mut cmd = Cli::command();
-        let _ = cmd.print_help();
-        eprintln!();
-        return 2;
-    };
-    let result = match command {
+    let result = match cli.command.unwrap_or(Commands::Gui) {
+        Commands::Gui => {
+            #[cfg(feature = "gui")]
+            return crate::gui::run(cli.dry_run);
+            #[cfg(not(feature = "gui"))]
+            {
+                eprintln!("this build has no GUI (built without the `gui` feature)");
+                return 1;
+            }
+        }
         Commands::Doctor { json, install } => cmd_doctor(&system::detect(), json, install),
         Commands::Update => cmd_update(&RealRunner, &system::detect()),
         Commands::Apps { command } => {

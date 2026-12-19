@@ -14,7 +14,6 @@ pub enum JobKind {
     Flash,
 }
 
-#[allow(dead_code)] // ISO tab uses Saved and FlashImage in the next slice.
 pub enum Success {
     None,
     Reload,
@@ -81,7 +80,6 @@ fn mask_command_for_log(args: &[String]) -> String {
     crate::system::shell_join(&masked)
 }
 
-#[allow(dead_code)] // Used by the ISO and Flash tabs.
 pub(crate) fn positional(path: &str) -> String {
     if path.starts_with('-') {
         format!("./{path}")
@@ -90,7 +88,6 @@ pub(crate) fn positional(path: &str) -> String {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn format_size(value: impl ToString) -> String {
     let text = value.to_string();
     let raw = text.trim_matches('"');

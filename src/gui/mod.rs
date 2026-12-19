@@ -1,7 +1,6 @@
 mod catalog;
 mod doctor;
 mod flash;
-#[allow(dead_code)] // The next slice populates the ISO builder.
 mod form;
 mod iso_builder;
 mod job;
@@ -373,13 +372,26 @@ mod tests {
     pub(super) struct Stub(PathBuf);
     impl Stub {
         pub fn new(name: &str, body: &str) -> Self {
+            Self::build(name, body, false)
+        }
+        /// Like [`Stub::new`], but also records $TUXUTIL_DOWNLOAD_URL (one line)
+        /// for jobs that pass the URL in env instead of argv.
+        pub fn new_recording_url_env(name: &str, body: &str) -> Self {
+            Self::build(name, body, true)
+        }
+        fn build(name: &str, body: &str, record_url_env: bool) -> Self {
             let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("target/gui-{name}-{}", std::process::id()));
             fs::create_dir(&dir).unwrap();
             let script = dir.join("stub");
+            let url_line = if record_url_env {
+                "test -n \"$TUXUTIL_DOWNLOAD_URL\" && printf 'TUXUTIL_DOWNLOAD_URL=%s\\n' \"$TUXUTIL_DOWNLOAD_URL\" >> \"$0.log\"\n"
+            } else {
+                ""
+            };
             fs::write(
                 &script,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\n{body}\n"),
+                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\n{url_line}{body}\n"),
             )
             .unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();

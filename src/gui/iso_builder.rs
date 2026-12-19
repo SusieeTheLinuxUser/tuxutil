@@ -188,6 +188,10 @@ impl IsoBuilderTab {
                 Ok(rows) if rows.iter().all(Value::is_object) => {
                     self.form = Some(Form::new(&rows));
                     self.options_error = None;
+                    // An edition picked before the form existed must still reach the build.
+                    if let Some(i) = self.selected_edition {
+                        self.click_edition(i);
+                    }
                 }
                 Ok(_) => {
                     self.options_error =
@@ -719,6 +723,20 @@ mod tests {
             ),
         );
         t.click_edition(1);
+        assert_eq!(
+            t.form.as_ref().unwrap().collect_args(),
+            vec!["--edition", "2"]
+        );
+        // Options arriving after the pick (e.g. a Retry) keep the picked edition.
+        t.answer(
+            "options",
+            (
+                0,
+                r#"[{"flag":"--edition","type":"str","label":"Edition","help":"","default":""}]"#
+                    .into(),
+                String::new(),
+            ),
+        );
         assert_eq!(
             t.form.as_ref().unwrap().collect_args(),
             vec!["--edition", "2"]

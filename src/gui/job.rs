@@ -227,6 +227,10 @@ impl Panel {
     }
 }
 
+/// How long a cancelled job gets to clean up (linuxiso stops its namespace job and
+/// removes scratch) before its process group is killed.
+const KILL_AFTER: Duration = Duration::from_secs(10);
+
 pub struct Job {
     child: Child,
     lines: Receiver<Line>,
@@ -293,15 +297,16 @@ impl Job {
         if self.kind == JobKind::Flash {
             self.child.stdin.take();
         } else {
-            self.signal_group(libc::SIGTERM);
+            // SIGINT to the whole group, like Ctrl+C in a terminal: linuxiso forwards it to
+            // its namespace job (its own group) and removes its scratch before exiting.
+            self.signal_group(libc::SIGINT);
         }
     }
 
-    /// The child leads its own process group (see spawn). A pgid is not reused while
-    /// any member lives. Once the leader is reaped and the pipes are closed, the group
-    /// may be gone and its number reused, so then nothing is signalled.
+    /// The child leads its own process group (see spawn). Until it is reaped it is at
+    /// least a zombie, so its pgid cannot be reused; after that nothing is signalled.
     fn signal_group(&self, sig: i32) {
-        if self.exited.is_some() && self.drained {
+        if self.exited.is_some() {
             return;
         }
         unsafe {
@@ -310,10 +315,7 @@ impl Job {
     }
 
     pub fn poll(&mut self, panel: &mut Panel) -> Option<Success> {
-        if self.kind == JobKind::Normal
-            && self
-                .cancelled
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
+        if self.kind == JobKind::Normal && self.cancelled.is_some_and(|t| t.elapsed() >= KILL_AFTER)
         {
             self.signal_group(libc::SIGKILL);
         }
@@ -358,7 +360,11 @@ impl Job {
         } else {
             panel.failed(&self.title, code);
         }
-        Some(Success::None)
+        // A half-done install or tweak still changed things: reload the list anyway.
+        match self.success {
+            Success::Reload => Some(Success::Reload),
+            _ => Some(Success::None),
+        }
     }
     pub fn saved(&mut self) -> Option<String> {
         self.saved.take()
@@ -367,8 +373,16 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        if self.kind == JobKind::Normal {
-            self.signal_group(libc::SIGKILL);
+        if self.kind == JobKind::Normal && self.exited.is_none() {
+            // Closing the window: let the job clean up like a cancel, then make sure.
+            self.signal_group(libc::SIGINT);
+            let start = Instant::now();
+            while matches!(self.child.try_wait(), Ok(None)) && start.elapsed() < KILL_AFTER {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if matches!(self.child.try_wait(), Ok(None)) {
+                self.signal_group(libc::SIGKILL);
+            }
             let _ = self.child.wait();
         }
     }

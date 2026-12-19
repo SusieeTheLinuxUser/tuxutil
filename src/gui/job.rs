@@ -1,5 +1,6 @@
 use std::{
     io::{self, BufRead, BufReader, Read},
+    os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
@@ -174,7 +175,9 @@ fn spawn(
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(if flash { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // Own process group, so a cancel also stops the job's helpers (7z, xorriso, curl).
+        .process_group(0);
     #[cfg(test)]
     {
         crate::system::refuse_system_changers(&cmd);
@@ -235,6 +238,7 @@ pub struct Job {
     success: Success,
     saved: Option<String>,
     cancelled: Option<Instant>,
+    exited: Option<(Instant, i32)>,
 }
 
 impl Job {
@@ -275,6 +279,7 @@ impl Job {
             success: on_success,
             saved: None,
             cancelled: None,
+            exited: None,
         })
     }
 
@@ -289,10 +294,15 @@ impl Job {
         if self.kind == JobKind::Flash {
             self.child.stdin.take();
         } else {
-            // We own the unreaped child until poll returns completion.
-            unsafe {
-                libc::kill(self.child.id() as i32, libc::SIGTERM);
-            }
+            self.signal_group(libc::SIGTERM);
+        }
+    }
+
+    /// The child leads its own process group (see spawn). Its pgid is not reused
+    /// while any member lives, so this is safe even after the leader was reaped.
+    fn signal_group(&self, sig: i32) {
+        unsafe {
+            libc::kill(-(self.child.id() as i32), sig);
         }
     }
 
@@ -302,10 +312,10 @@ impl Job {
                 .cancelled
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
         {
-            let _ = self.child.kill();
+            self.signal_group(libc::SIGKILL);
         }
-        // Drain both streams before reaping so a final @saved cannot race exit.
-        loop {
+        // Drain both streams before finishing so a final @saved cannot race exit.
+        let drained = loop {
             match self.lines.try_recv() {
                 Ok(Line::Progress(n, msg)) => panel.progress = (n, msg),
                 Ok(Line::Saved(path)) => {
@@ -314,18 +324,26 @@ impl Job {
                 }
                 Ok(Line::Log(line)) => panel.append(line),
                 Ok(Line::Ignore) => (),
-                Err(mpsc::TryRecvError::Empty) => return None,
-                Err(mpsc::TryRecvError::Disconnected) => break,
-            }
-        }
-        let code = match self.child.try_wait() {
-            Ok(None) => return None,
-            Ok(Some(s)) => s.code().unwrap_or(-1),
-            Err(e) => {
-                panel.append(e.to_string());
-                -1
+                Err(mpsc::TryRecvError::Empty) => break false,
+                Err(mpsc::TryRecvError::Disconnected) => break true,
             }
         };
+        if self.exited.is_none() {
+            self.exited = match self.child.try_wait() {
+                Ok(None) => return None,
+                Ok(Some(s)) => Some((Instant::now(), s.code().unwrap_or(-1))),
+                Err(e) => {
+                    panel.append(e.to_string());
+                    Some((Instant::now(), -1))
+                }
+            };
+        }
+        let (at, code) = self.exited.unwrap();
+        // A helper that outlived the job can hold the pipes open forever; once the
+        // job itself has exited, give the readers a moment, then finish anyway.
+        if !drained && at.elapsed() < Duration::from_millis(500) {
+            return None;
+        }
         if self.cancelled.is_some() && (code != 0 || self.kind != JobKind::Flash) {
             panel.status = format!("{} cancelled", self.title);
             panel.outcome = Some(Outcome::Warn);
@@ -346,7 +364,7 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         if self.kind == JobKind::Normal {
-            let _ = self.child.kill();
+            self.signal_group(libc::SIGKILL);
             let _ = self.child.wait();
         }
     }
@@ -425,12 +443,14 @@ mod tests {
             echo '@saved file.iso'
             case "$1" in
                 wait) exec /bin/sleep 10 ;;
+                orphan) /bin/sleep 30 & exit 0 ;;
                 flash) read -r line; exit 1 ;;
             esac
             printf last >&2"#,
         );
         for (arg, kind) in [
             ("done", JobKind::Normal),
+            ("orphan", JobKind::Normal),
             ("wait", JobKind::Normal),
             ("flash", JobKind::Flash),
         ] {
@@ -452,7 +472,7 @@ mod tests {
                 if let Some(result) = job.poll(&mut panel) {
                     break result;
                 }
-                if arg != "done" && job.saved.is_some() {
+                if matches!(arg, "wait" | "flash") && job.saved.is_some() {
                     job.cancel();
                     assert!(!job.can_cancel());
                 }
@@ -466,10 +486,13 @@ mod tests {
                 assert!(matches!(result, Success::Saved));
                 assert!(panel.log.contains(&"last".into()));
                 assert_eq!(panel.status, "Test completed successfully");
+            } else if arg == "orphan" {
+                // The background sleep still holds stdout; the job must finish anyway.
+                assert!(matches!(result, Success::Saved));
             } else {
                 assert_eq!(panel.status, "Test cancelled");
             }
         }
-        assert_eq!(stub.log(), "done\nwait\nflash\n");
+        assert_eq!(stub.log(), "done\norphan\nwait\nflash\n");
     }
 }

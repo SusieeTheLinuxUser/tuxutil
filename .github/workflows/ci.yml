@@ -36,6 +36,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
+      - run: cargo check --no-default-features
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
   ci-ok:

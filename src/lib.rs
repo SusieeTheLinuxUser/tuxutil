@@ -4,6 +4,8 @@
 pub mod apps;
 pub mod cli;
 pub mod flash;
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod isodl;
 pub mod linuxiso;
 pub mod runner;

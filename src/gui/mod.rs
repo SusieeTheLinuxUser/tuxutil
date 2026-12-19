@@ -382,7 +382,7 @@ mod tests {
         fn build(name: &str, body: &str, record_url_env: bool) -> Self {
             let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("target/gui-{name}-{}", std::process::id()));
-            fs::create_dir(&dir).unwrap();
+            fs::create_dir_all(&dir).unwrap();
             let script = dir.join("stub");
             let url_line = if record_url_env {
                 "test -n \"$TUXUTIL_DOWNLOAD_URL\" && printf 'TUXUTIL_DOWNLOAD_URL=%s\\n' \"$TUXUTIL_DOWNLOAD_URL\" >> \"$0.log\"\n"

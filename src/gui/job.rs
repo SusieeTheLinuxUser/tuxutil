@@ -236,6 +236,7 @@ pub struct Job {
     saved: Option<String>,
     cancelled: Option<Instant>,
     exited: Option<(Instant, i32)>,
+    drained: bool,
 }
 
 impl Job {
@@ -277,6 +278,7 @@ impl Job {
             saved: None,
             cancelled: None,
             exited: None,
+            drained: false,
         })
     }
 
@@ -295,9 +297,13 @@ impl Job {
         }
     }
 
-    /// The child leads its own process group (see spawn). Its pgid is not reused
-    /// while any member lives, so this is safe even after the leader was reaped.
+    /// The child leads its own process group (see spawn). A pgid is not reused while
+    /// any member lives. Once the leader is reaped and the pipes are closed, the group
+    /// may be gone and its number reused, so then nothing is signalled.
     fn signal_group(&self, sig: i32) {
+        if self.exited.is_some() && self.drained {
+            return;
+        }
         unsafe {
             libc::kill(-(self.child.id() as i32), sig);
         }
@@ -312,19 +318,20 @@ impl Job {
             self.signal_group(libc::SIGKILL);
         }
         // Drain both streams before finishing so a final @saved cannot race exit.
-        let drained = loop {
-            match self.lines.try_recv() {
-                Ok(Line::Progress(n, msg)) => panel.progress = (n, msg),
-                Ok(Line::Saved(path)) => {
-                    panel.append(format!("@saved {path}"));
-                    self.saved = Some(path);
+        self.drained = self.drained
+            || loop {
+                match self.lines.try_recv() {
+                    Ok(Line::Progress(n, msg)) => panel.progress = (n, msg),
+                    Ok(Line::Saved(path)) => {
+                        panel.append(format!("@saved {path}"));
+                        self.saved = Some(path);
+                    }
+                    Ok(Line::Log(line)) => panel.append(line),
+                    Ok(Line::Ignore) => (),
+                    Err(mpsc::TryRecvError::Empty) => break false,
+                    Err(mpsc::TryRecvError::Disconnected) => break true,
                 }
-                Ok(Line::Log(line)) => panel.append(line),
-                Ok(Line::Ignore) => (),
-                Err(mpsc::TryRecvError::Empty) => break false,
-                Err(mpsc::TryRecvError::Disconnected) => break true,
-            }
-        };
+            };
         if self.exited.is_none() {
             self.exited = match self.child.try_wait() {
                 Ok(None) => return None,
@@ -338,7 +345,7 @@ impl Job {
         let (at, code) = self.exited.unwrap();
         // A helper that outlived the job can hold the pipes open forever; once the
         // job itself has exited, give the readers a moment, then finish anyway.
-        if !drained && at.elapsed() < Duration::from_millis(500) {
+        if !self.drained && at.elapsed() < Duration::from_millis(500) {
             return None;
         }
         if self.cancelled.is_some() && (code != 0 || self.kind != JobKind::Flash) {

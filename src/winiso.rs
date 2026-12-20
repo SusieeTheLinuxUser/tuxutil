@@ -1699,8 +1699,30 @@ fn own_work_dir(work_dir: Option<&str>, output_path: &Path) -> Result<PathBuf, C
     unique_dir(&parent, "tuxutil-winiso-")
 }
 
-/// Removes `work` on drop, including when a later step returns early.
+/// The work directory of the build running in this process, if any. outln!
+/// exits the process on a closed stdout without unwinding, which would skip
+/// DirGuard::drop and leave the multi-GB work dir behind, so build_in also
+/// registers an atexit handler (process::exit runs atexit handlers).
+static EXIT_WORK_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+extern "C" fn remove_work_dir_at_exit() {
+    if let Ok(mut slot) = EXIT_WORK_DIR.lock() {
+        if let Some(dir) = slot.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Removes `work` on drop, including when a later step returns early — and on
+/// process::exit (closed stdout), via the atexit handler.
 fn build_in(work: PathBuf, body: impl FnOnce(&Path) -> Result<(), CliErr>) -> Result<(), CliErr> {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| unsafe {
+        libc::atexit(remove_work_dir_at_exit);
+    });
+    if let Ok(mut slot) = EXIT_WORK_DIR.lock() {
+        *slot = Some(work.clone());
+    }
     let guard = DirGuard::new(work);
     body(&guard.path)
 }

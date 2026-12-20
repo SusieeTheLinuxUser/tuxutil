@@ -1385,7 +1385,17 @@ mod tests {
             let status = child.wait().unwrap();
             assert!(!status.success(), "the pidfd signal must reach the child");
             drop(_unreg);
-            // Unregistered: nothing to signal, and no panic.
+            // Unregistered: nothing is signalled. A live child with that pid
+            // must survive signal_child, so the registry guard is what protects it.
+            let mut other = Command::new("stub-loop").spawn().unwrap();
+            signal_child(other.id(), libc::SIGTERM);
+            assert!(
+                matches!(other.try_wait(), Ok(None)),
+                "an unregistered pid must not be signalled"
+            );
+            let _ = other.kill();
+            let _ = other.wait();
+            // And the call itself must not panic for a pid that is not tracked at all.
             signal_child(pid, libc::SIGTERM);
         });
     }

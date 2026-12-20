@@ -496,7 +496,7 @@ pub fn main() -> i32 {
                 if let Some(sub) = cmd.find_subcommand_mut("winiso") {
                     let _ = sub.print_help();
                 }
-                println!();
+                crate::outln!();
                 Ok(1)
             }
             Some(WinisoCommands::Info { iso, json }) => crate::winiso::cmd_info(&iso, json),

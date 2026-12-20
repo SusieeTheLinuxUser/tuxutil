@@ -1699,8 +1699,30 @@ fn own_work_dir(work_dir: Option<&str>, output_path: &Path) -> Result<PathBuf, C
     unique_dir(&parent, "tuxutil-winiso-")
 }
 
-/// Removes `work` on drop, including when a later step returns early.
+/// The work directory of the build running in this process, if any. outln!
+/// exits the process on a closed stdout without unwinding, which would skip
+/// DirGuard::drop and leave the multi-GB work dir behind, so build_in also
+/// registers an atexit handler (process::exit runs atexit handlers).
+static EXIT_WORK_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+extern "C" fn remove_work_dir_at_exit() {
+    if let Ok(mut slot) = EXIT_WORK_DIR.lock() {
+        if let Some(dir) = slot.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Removes `work` on drop, including when a later step returns early — and on
+/// process::exit (closed stdout), via the atexit handler.
 fn build_in(work: PathBuf, body: impl FnOnce(&Path) -> Result<(), CliErr>) -> Result<(), CliErr> {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| unsafe {
+        libc::atexit(remove_work_dir_at_exit);
+    });
+    if let Ok(mut slot) = EXIT_WORK_DIR.lock() {
+        *slot = Some(work.clone());
+    }
     let guard = DirGuard::new(work);
     body(&guard.path)
 }
@@ -1726,7 +1748,7 @@ pub fn build_iso(
     validate_username(username).map_err(die)?;
     if system::dry_run() {
         // ponytail: later steps depend on real files, so dry-run only states the plan.
-        println!(
+        crate::outln!(
             "Would build {} from {}: extract with 7z, export one edition with wimlib-imagex, add autounattend.xml, write the ISO with xorriso.",
             output_abs.display(),
             iso_abs.display()
@@ -1822,9 +1844,11 @@ fn do_build(
     )?;
     let editions = parse_wiminfo(&info.stdout).map_err(die)?;
     let edition = resolve_edition(&editions, &opts.edition).map_err(die)?;
-    println!(
+    crate::outln!(
         "Selected edition: {} (index {}, build {})",
-        edition.name, edition.index, edition.build
+        edition.name,
+        edition.index,
+        edition.build
     );
 
     let apps = get_apps_to_remove(opts);
@@ -1903,7 +1927,7 @@ fn do_build(
             publish_or_split(&esd, &sources, "install.esd")?
         } else {
             std::fs::remove_file(&esd).map_err(io_err)?;
-            println!("Solid image is over 4GB; splitting a non-solid WIM for Setup.");
+            crate::outln!("Solid image is over 4GB; splitting a non-solid WIM for Setup.");
             publish_or_split(&new_wim, &sources, "install.wim")?
         }
     } else if opts.compression == "lzx" {
@@ -1919,7 +1943,7 @@ fn do_build(
         std::fs::remove_file(&new_wim).map_err(io_err)?;
         publish_or_split(&plain, &sources, "install.wim")?
     };
-    println!("Install image: {name} (source image bytes before split/move: {size})");
+    crate::outln!("Install image: {name} (source image bytes before split/move: {size})");
 
     system::progress(68, "Writing autounattend.xml...");
     let xml_path = extract_dir.join("autounattend.xml");
@@ -1944,7 +1968,7 @@ fn do_build(
     assert_under_limit(&extract_dir)?;
     let (bios, _uefi, uefi_rel) = choose_boot_files(&extract_dir).map_err(die)?;
     let label = iso_label(iso_path);
-    println!(
+    crate::outln!(
         "Boot records: BIOS {}, UEFI {uefi_rel}, label {label}",
         bios.display()
     );
@@ -1972,7 +1996,7 @@ fn do_build(
             gb_f64(output_size)
         ),
     );
-    println!(
+    crate::outln!(
         "Build complete: {}\n  Size: {:.2} GB (original: {:.2} GB)",
         output_path.display(),
         gb_f64(output_size),
@@ -2241,11 +2265,11 @@ pub fn cmd_info(iso: &str, as_json: bool) -> Result<i32, CliErr> {
                 "build": e.build,
             })).collect::<Vec<_>>()
         });
-        println!("{}", serde_json::to_string_pretty(&data).unwrap());
+        crate::outln!("{}", serde_json::to_string_pretty(&data).unwrap());
     } else {
-        println!("Found {} edition(s):", editions.len());
+        crate::outln!("Found {} edition(s):", editions.len());
         for edition in &editions {
-            println!(
+            crate::outln!(
                 "  [{}] {} ({}, {} GB, build {})",
                 edition.index,
                 edition.name,
@@ -2261,12 +2285,12 @@ pub fn cmd_info(iso: &str, as_json: bool) -> Result<i32, CliErr> {
 pub fn cmd_options(as_json: bool) -> Result<i32, CliErr> {
     let options = option_table();
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&options).unwrap());
+        crate::outln!("{}", serde_json::to_string_pretty(&options).unwrap());
     } else {
         for opt in &options {
             let flag = opt["flag"].as_str().unwrap_or("");
             let help = opt["help"].as_str().unwrap_or("");
-            println!("  {flag:<30} {help}");
+            crate::outln!("  {flag:<30} {help}");
         }
     }
     Ok(0)

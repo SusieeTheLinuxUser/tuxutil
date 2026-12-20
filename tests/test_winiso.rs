@@ -533,3 +533,32 @@ fn missing_tools_are_named() {
     let err = stderr(&out);
     assert!(err.contains("Missing tools: 7z, wimlib-imagex"), "{err}");
 }
+
+#[test]
+fn json_output_survives_a_closed_stdout_pipe() {
+    // `tuxutil winiso options --json | head -n1` closes the pipe early. The
+    // write then fails with EPIPE: outln! reports it and exits 1, while a
+    // plain println! would panic with exit 101.
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    drop(read_end); // no reader: the child's first stdout write gets EPIPE
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuxutil"));
+    cmd.args(["winiso", "options", "--json"])
+        .stdout(std::process::Stdio::from(write_end))
+        .stderr(std::process::Stdio::piped());
+    let out = cmd.output().expect("run tuxutil");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "must exit 1, not panic with 101; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot write to stdout"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

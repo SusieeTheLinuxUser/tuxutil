@@ -653,6 +653,28 @@ pub fn tracked_children() -> Vec<libc::pid_t> {
         .unwrap_or_default()
 }
 
+/// Signal exactly one tracked child by pid. The pidfd binds the signal to the
+/// exact process even after it has been reaped, so a PID that was reused in
+/// the meantime can never be signalled; the bare-kill fallback (kernels
+/// without pidfd_open) only fires while the child is still registered, and
+/// /proc/<pid> existing means it has not been reaped yet, so the pid is still
+/// ours. Used by query()'s timeout, which kills after its wait thread may
+/// already have reaped the child.
+pub(crate) fn signal_child(pid: u32, sig: libc::c_int) {
+    let pid = pid as libc::pid_t;
+    let Ok(guard) = CHILDREN.lock() else {
+        return;
+    };
+    let Some(child) = guard.iter().find(|c| c.pid == pid) else {
+        return;
+    };
+    if child.pidfd >= 0 {
+        pidfd_send_signal(child.pidfd, sig);
+    } else if Path::new(&format!("/proc/{pid}")).exists() {
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
 /// Signal exactly the tracked children — never a whole process group, which
 /// could reach unrelated processes sharing it. Each signal goes through the
 /// child's pidfd, so it reaches the exact process even if the PID was reused.
@@ -916,10 +938,11 @@ pub fn query(cmd: &[String], timeout: Duration) -> Output {
         },
         // Timed out or the wait failed: same answer Python gives (127).
         _ => {
+            // Kill through the child's pidfd, not the bare PID: the wait thread
+            // may have reaped it in the meantime, and a reused PID must never
+            // be signalled.
             #[cfg(unix)]
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
+            signal_child(pid, libc::SIGKILL);
             Output::not_found()
         }
     }
@@ -1333,6 +1356,37 @@ mod tests {
                 !tracked_children().contains(&(pid as libc::pid_t)),
                 "the child must be unregistered"
             );
+        });
+    }
+
+    #[test]
+    fn signal_child_signals_exactly_the_registered_child() {
+        // query()'s timeout path kills through signal_child: the pidfd must
+        // reach the exact child, and an unregistered pid must be a no-op.
+        let _g = env_lock();
+        let tmp = TempDir::new("sigchild");
+        write_stub(
+            tmp.path(),
+            "stub-loop",
+            "i=0; while [ $i -lt 2000000000 ]; do i=$((i+1)); done",
+        );
+        with_path(tmp.path(), || {
+            let mut child = Command::new("stub-loop").spawn().unwrap();
+            let pid = child.id();
+            register_child(pid);
+            struct Unregister(u32);
+            impl Drop for Unregister {
+                fn drop(&mut self) {
+                    unregister_child(self.0);
+                }
+            }
+            let _unreg = Unregister(pid);
+            signal_child(pid, libc::SIGTERM);
+            let status = child.wait().unwrap();
+            assert!(!status.success(), "the pidfd signal must reach the child");
+            drop(_unreg);
+            // Unregistered: nothing to signal, and no panic.
+            signal_child(pid, libc::SIGTERM);
         });
     }
 

@@ -1824,7 +1824,9 @@ fn do_build(
     let edition = resolve_edition(&editions, &opts.edition).map_err(die)?;
     crate::outln!(
         "Selected edition: {} (index {}, build {})",
-        edition.name, edition.index, edition.build
+        edition.name,
+        edition.index,
+        edition.build
     );
 
     let apps = get_apps_to_remove(opts);

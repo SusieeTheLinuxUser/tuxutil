@@ -585,12 +585,18 @@ fn build_with_closed_stdout_still_removes_the_work_dir() {
         path.push(rest);
     }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuxutil"));
-    cmd.args(["winiso", "build", iso.to_str().unwrap(), "-o", out_iso.to_str().unwrap()])
-        .env("PATH", &path)
-        .env("XDG_CACHE_HOME", &fx.dir)
-        .env("TUXUTIL_STUB_DIR", &fx.dir)
-        .stdout(std::process::Stdio::from(write_end))
-        .stderr(std::process::Stdio::piped());
+    cmd.args([
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+    ])
+    .env("PATH", &path)
+    .env("XDG_CACHE_HOME", &fx.dir)
+    .env("TUXUTIL_STUB_DIR", &fx.dir)
+    .stdout(std::process::Stdio::from(write_end))
+    .stderr(std::process::Stdio::piped());
     let out = cmd.output().expect("run tuxutil");
     assert_eq!(
         out.status.code(),

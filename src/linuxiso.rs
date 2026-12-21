@@ -4331,10 +4331,7 @@ mod tests {
         assert!(!abs.to_string_lossy().starts_with('-'));
         // Zero seconds boots at once; syslinux reads `TIMEOUT 0` as "wait forever".
         assert_eq!(set_timeout("TIMEOUT 50\n", 0, "syslinux"), "TIMEOUT 1\n");
-        assert_eq!(
-            set_timeout("set timeout=5\n", 0, "grub"),
-            "set timeout=0\n"
-        );
+        assert_eq!(set_timeout("set timeout=5\n", 0, "grub"), "set timeout=0\n");
         assert_eq!(fat_timeout("::/EFI/BOOT/grub.cfg", Some(5)), Some(5));
         assert_eq!(fat_timeout("::/README.txt", Some(5)), None);
         let stopped = job_status(true, 0);

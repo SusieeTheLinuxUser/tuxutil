@@ -232,6 +232,9 @@ class TestGetAppsToRemove(unittest.TestCase):
         opts = winiso.BuildOptions(remove_apps=["MyApp1", "MyApp2"])
         apps = winiso._get_apps_to_remove(opts)
         self.assertEqual(apps, ["MyApp1", "MyApp2"])
+        # What the GUI sends: the whole removal list plus the apps to keep.
+        opts.keep_apps = ["myapp1"]
+        self.assertEqual(winiso._get_apps_to_remove(opts), ["MyApp2"])
 
     def test_keep_apps(self):
         opts = winiso.BuildOptions(keep_apps=["Microsoft.BingNews"])

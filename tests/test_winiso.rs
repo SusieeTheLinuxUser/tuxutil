@@ -613,3 +613,65 @@ fn build_with_closed_stdout_still_removes_the_work_dir() {
         .collect();
     assert!(leftovers.is_empty(), "work dir left behind: {leftovers:?}");
 }
+
+#[test]
+fn cancelling_a_build_removes_the_work_dir() {
+    // Ctrl+C and the GUI's Cancel send SIGINT to the whole process group.
+    use std::os::unix::process::CommandExt;
+    let fx = Fixture::new("sigint-build");
+    tool_stubs(&fx);
+    // Extraction that fills the work dir and then hangs until it is signalled.
+    fx.stub(
+        "7z",
+        r#"
+for a in "$@"; do case $a in -o*) mkdir -p "${a#-o}/sources" ;; esac; done
+if [ "$1" = x ]; then
+  : > "$TUXUTIL_STUB_DIR/extracting"
+  exec sleep 60
+fi
+echo sources/install.wim
+"#,
+    );
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"windows").unwrap();
+    let mut path = fx.dir.as_os_str().to_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let child = Command::new(env!("CARGO_BIN_EXE_tuxutil"))
+        .args(["winiso", "build"])
+        .arg(&iso)
+        .arg("-o")
+        .arg(fx.dir.join("out.iso"))
+        .env("PATH", &path)
+        .env("XDG_CACHE_HOME", &fx.dir)
+        .env("TUXUTIL_STUB_DIR", &fx.dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("run tuxutil");
+    let marker = fx.dir.join("extracting");
+    for _ in 0..200 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let started = marker.exists();
+    assert_eq!(
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) },
+        0,
+        "the build ended early"
+    );
+    let out = child.wait_with_output().unwrap();
+    assert!(started, "extraction never started: {}", stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("Interrupted."), "{}", stderr(&out));
+    let leftovers: Vec<_> = std::fs::read_dir(&fx.dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("tuxutil-winiso-"))
+        .collect();
+    assert!(leftovers.is_empty(), "work dir left behind: {leftovers:?}");
+}

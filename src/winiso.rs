@@ -3,6 +3,7 @@
 //! updates the install image, xorriso writes an El Torito ISO. No root, no mounts.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{json, Value};
 
@@ -435,7 +436,10 @@ fn win_run(
     stdin_text: Option<&str>,
     extra_env: &[(&str, &str)],
 ) -> Result<Output, CliErr> {
-    match system::run_opts(cmd, check, capture, stdin_text, extra_env) {
+    check_interrupt()?;
+    let result = system::run_opts(cmd, check, capture, stdin_text, extra_env);
+    check_interrupt()?;
+    match result {
         Ok(out) => Ok(out),
         Err(system::RunError::NotFound(name)) => Err(CliErr::Run(system::RunError::NotFound(name))),
         Err(system::RunError::Failed { code, cmd }) => Err(die(format!(
@@ -744,22 +748,25 @@ fn validate_username(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An explicit removal list replaces the default one, and `keep_apps` wins over
+/// both: the GUI always sends its (prefilled) removal list along with the keeps.
 fn get_apps_to_remove(opts: &BuildOptions) -> Vec<String> {
-    if let Some(apps) = &opts.remove_apps {
-        return apps.clone();
-    }
+    let remove = opts.remove_apps.clone().unwrap_or_else(|| {
+        BLOAT_APPS
+            .iter()
+            .filter(|(_, default)| *default)
+            .map(|(name, _)| (*name).to_string())
+            .collect()
+    });
     let keep: Vec<String> = opts
         .keep_apps
         .iter()
         .flatten()
         .map(|a| a.to_lowercase())
         .collect();
-    BLOAT_APPS
-        .iter()
-        .filter(|(name, default)| {
-            if !default {
-                return false;
-            }
+    remove
+        .into_iter()
+        .filter(|name| {
             let lower = name.to_lowercase();
             // The setup script matches '*name*' as a substring of the package
             // name, so a kept package whose name contains this entry would
@@ -767,7 +774,6 @@ fn get_apps_to_remove(opts: &BuildOptions) -> Vec<String> {
             // also drop the MicrosoftTeams entry).
             !keep.iter().any(|k| k.contains(&lower))
         })
-        .map(|(name, _)| (*name).to_string())
         .collect()
 }
 
@@ -1713,12 +1719,35 @@ extern "C" fn remove_work_dir_at_exit() {
     }
 }
 
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_sig: i32) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+/// Ctrl+C and the GUI's Cancel send SIGINT to the whole process group. Dying on
+/// it would skip DirGuard and AtomicOutput and leave gigabytes behind, so build_in
+/// only records it: the running tool still dies (exec resets the handler), and
+/// this then stops the build through the normal error path.
+/// ponytail: noticed when a tool ends, so our own file copies finish first.
+fn check_interrupt() -> Result<(), CliErr> {
+    if INTERRUPTED.load(Ordering::Relaxed) {
+        return Err(die("Interrupted."));
+    }
+    Ok(())
+}
+
 /// Removes `work` on drop, including when a later step returns early — and on
 /// process::exit (closed stdout), via the atexit handler.
 fn build_in(work: PathBuf, body: impl FnOnce(&Path) -> Result<(), CliErr>) -> Result<(), CliErr> {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| unsafe {
         libc::atexit(remove_work_dir_at_exit);
+        let handler = on_interrupt as *const () as libc::sighandler_t;
+        // Stay immune when started that way (a script's background job).
+        if libc::signal(libc::SIGINT, handler) == libc::SIG_IGN {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+        }
     });
     if let Ok(mut slot) = EXIT_WORK_DIR.lock() {
         *slot = Some(work.clone());
@@ -2564,6 +2593,12 @@ Default Language:       en-US
             ..BuildOptions::default()
         };
         assert_eq!(get_apps_to_remove(&explicit), ["MyApp1", "MyApp2"]);
+        // What the GUI sends: the whole removal list plus the apps to keep.
+        let both = BuildOptions {
+            keep_apps: Some(vec!["myapp1".into()]),
+            ..explicit
+        };
+        assert_eq!(get_apps_to_remove(&both), ["MyApp2"]);
         let keep = BuildOptions {
             keep_apps: Some(vec!["Microsoft.BingNews".into()]),
             ..BuildOptions::default()

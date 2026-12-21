@@ -4528,7 +4528,7 @@ mod tests {
             }
         )
         .contains("TIMEOUT 50"));
-        assert_eq!(syslinux_tenths(0), "0");
+        assert_eq!(syslinux_tenths(0), "1"); // 0 would wait forever
         assert_eq!(
             syslinux_tenths(i64::MAX),
             ((i64::MAX as i128) * 10).to_string()

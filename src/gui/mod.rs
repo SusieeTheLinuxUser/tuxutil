@@ -384,7 +384,7 @@ fn ok_color(ui: &egui::Ui) -> egui::Color32 {
 mod tests {
     use super::*;
     use egui_kittest::{kittest::Queryable, Harness};
-    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Instant};
+    use std::{fs, path::PathBuf, time::Instant};
 
     pub(super) struct Stub(PathBuf);
     impl Stub {
@@ -400,18 +400,13 @@ mod tests {
             let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("target/gui-{name}-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
-            let script = dir.join("stub");
             let url_line = if record_url_env {
                 "test -n \"$TUXUTIL_DOWNLOAD_URL\" && printf 'TUXUTIL_DOWNLOAD_URL=%s\\n' \"$TUXUTIL_DOWNLOAD_URL\" >> \"$0.log\"\n"
             } else {
                 ""
             };
-            fs::write(
-                &script,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\n{url_line}{body}\n"),
-            )
-            .unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            let body = format!("printf '%s\\n' \"$*\" >> \"$0.log\"\n{url_line}{body}");
+            crate::system::tests::write_stub(&dir, "stub", &body);
             Self(dir)
         }
         pub fn cli(&self) -> Vec<String> {

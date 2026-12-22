@@ -299,13 +299,26 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
        the name `tuxutil.desktop`: the window finds its icon by it.
      - Both scripts: where the file can't run (ARM, musl distros such as Alpine, NixOS),
        build from source with `cargo build --release --locked` (Rust 1.95 or newer and a
-       C compiler, never tried on those systems) or stop with a clear message.
+       C compiler) or stop with a clear message. Tried in containers on 2026-12-22, as
+       debug builds: Alpine 3.25 with its own `cargo` package builds it and the window
+       opens; for 64-bit ARM it was cross-built, and `--version` and `doctor` run. Rust
+       from rustup makes a static program on musl by default. That can't load libraries
+       at run time, which the window needs, so set
+       `RUSTFLAGS="-C target-feature=-crt-static"` there. NixOS was not tried.
      - Move `apps.json`, `tweaks.json` and `isodl.json` out of `tuxutil/` (the
        `include_str!` lines in `src/apps.rs`, `src/tweaks.rs`, `src/isodl.rs`). Reword
        the Windows 11 note in `isodl.json`: the Rust window opens Microsoft's page in
        the browser, so it doesn't take the file from there.
      - Port `tests/test_run_sh.py` (offline copy, broken download), the only Python test
-       file without a Rust twin.
+       file without a Rust twin. In the other files 48 checks have none, or only half
+       of one; PR #93 lists them. First the ones that guard people's data:
+       `test_gui_passes_dry_run_to_the_cli`,
+       `test_cmd_write_hands_the_picked_disk_to_the_root_side`,
+       `test_backing_partition_refused_at_the_write_recheck`,
+       `test_loop_backing_blocks_every_disk`,
+       `test_file_created_during_the_download_is_not_replaced` and `test_valid_xml`.
+       `test_copy_and_verify_on_image_file` has a twin that only runs with
+       `TUXUTIL_FLASH_REAL_FAT_TEST=1`: let CI set that.
      - Remove the Python package, `tests/*.py`, `pyproject.toml` and the CI job `test`
        (also in `ci-ok`). `Cargo.toml` is then the only place with the version.
      - Text: README ("Start it", the Windows 11 download, the screenshots, "What has

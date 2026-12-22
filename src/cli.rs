@@ -10,7 +10,7 @@ use crate::system::{self, RunError};
 #[derive(Parser)]
 #[command(
     name = "tuxutil",
-    about = "Winutil for Linux (Rust port in progress; the Python app is the shipping one until cutover)",
+    about = "Winutil for Linux",
     disable_version_flag = true
 )]
 struct Cli {

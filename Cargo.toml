@@ -41,7 +41,7 @@ gui = ["dep:eframe", "dep:rfd"]
 version = "0.38"
 optional = true
 default-features = false
-features = ["glow", "wayland", "x11", "default_fonts", "accesskit"]
+features = ["glow", "wayland", "x11", "default_fonts", "system_fonts", "clipboard", "accesskit"]
 
 [dependencies.rfd]
 version = "0.18"

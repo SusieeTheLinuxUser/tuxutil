@@ -56,6 +56,14 @@ impl Catalog {
             vec![self.kind.into(), "list".into(), "--json".into()],
         );
     }
+    /// Reload after a job, as even a failed one may have changed something. The ticks
+    /// only go when it worked, so a refused password doesn't cost the whole selection.
+    pub fn job_done(&mut self, cx: &mut Cx, worked: bool) {
+        if worked {
+            self.rows.iter_mut().for_each(|r| r.checked = false);
+        }
+        self.refresh(cx);
+    }
     pub fn answer(&mut self, answer: Answer) {
         let mut rows = match json::<Vec<Row>>(answer) {
             Ok(rows) => rows,
@@ -64,7 +72,9 @@ impl Catalog {
                 return;
             }
         };
+        let ticked = self.selected();
         for row in &mut rows {
+            row.checked = ticked.contains(&row.id);
             if row.category.is_empty() {
                 row.category = "General".into();
             }

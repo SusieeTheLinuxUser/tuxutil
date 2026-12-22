@@ -196,13 +196,18 @@ impl Field {
                         .inner
                     });
                     ui.horizontal(|ui| {
-                        let edit = ui.text_edit_singleline(new);
-                        if let Some(id) = label {
-                            edit.labelled_by(id);
-                        }
-                        if ui.button("Add").clicked() && !new.trim().is_empty() {
+                        // A fixed id: the automatic one changes with every entry added
+                        // above, and the field would lose the focus.
+                        let edit = ui.add(egui::TextEdit::singleline(new).id_salt("new"));
+                        let enter =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (ui.button("Add").clicked() || enter) && !new.trim().is_empty() {
                             items.push(new.trim().into());
                             new.clear();
+                            edit.request_focus();
+                        }
+                        if let Some(id) = label {
+                            edit.labelled_by(id);
                         }
                     });
                 }
@@ -263,5 +268,27 @@ fn schema_order_and_values() {
             "hi",
             "--choice=-q"
         ]
+    );
+}
+
+#[test]
+fn enter_adds_a_list_entry_and_keeps_the_focus() {
+    let schema = serde_json::json!([{"type":"list","flag":"--add-pkg","label":"Packages"}]);
+    let mut h = egui_kittest::Harness::new_ui_state(
+        |ui, form: &mut Form| form.ui(ui),
+        Form::new(schema.as_array().unwrap()),
+    );
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("Packages").click();
+    h.run();
+    for package in ["git", " htop ", " "] {
+        h.get_by_label("Packages").type_text(package);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+    }
+    assert_eq!(
+        h.state().collect_args(),
+        ["--add-pkg", "git", "--add-pkg", "htop"]
     );
 }

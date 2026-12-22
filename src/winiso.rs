@@ -1537,15 +1537,16 @@ fn assert_under_limit(root: &Path) -> Result<(), CliErr> {
     Ok(())
 }
 
-fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
+fn copy_dir(src: &Path, dst: &Path) -> Result<(), CliErr> {
+    std::fs::create_dir_all(dst).map_err(io_err)?;
+    for entry in std::fs::read_dir(src).map_err(io_err)? {
+        check_interrupt()?;
+        let entry = entry.map_err(io_err)?;
         let to = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        if entry.file_type().map_err(io_err)?.is_dir() {
             copy_dir(&entry.path(), &to)?;
         } else {
-            std::fs::copy(entry.path(), &to)?;
+            std::fs::copy(entry.path(), &to).map_err(io_err)?;
         }
     }
     Ok(())
@@ -1558,7 +1559,7 @@ fn stage_winpe_drivers(extract_dir: &Path, driver_dirs: &[String]) -> Result<(),
     let dest_root = extract_dir.join("$WinPEDriver$");
     std::fs::create_dir_all(&dest_root).map_err(io_err)?;
     for (name, directory) in driver_names(driver_dirs) {
-        copy_dir(Path::new(&directory), &dest_root.join(name)).map_err(io_err)?;
+        copy_dir(Path::new(&directory), &dest_root.join(name))?;
     }
     Ok(())
 }
@@ -1663,6 +1664,7 @@ fn unique_dir(parent: &Path, prefix: &str) -> Result<PathBuf, CliErr> {
 }
 
 fn get_editions(iso_path: &str) -> Result<Vec<Edition>, CliErr> {
+    catch_interrupt();
     let dest = unique_dir(&cache_dir(), "winiso-info-")?;
     let _guard = DirGuard::new(dest.clone());
     for name in ["sources/install.wim", "sources/install.esd"] {
@@ -1726,10 +1728,22 @@ extern "C" fn on_interrupt(_sig: i32) {
 }
 
 /// Ctrl+C and the GUI's Cancel send SIGINT to the whole process group. Dying on
-/// it would skip DirGuard and AtomicOutput and leave gigabytes behind, so build_in
-/// only records it: the running tool still dies (exec resets the handler), and
-/// this then stops the build through the normal error path.
-/// ponytail: noticed when a tool ends, so our own file copies finish first.
+/// it would skip DirGuard and AtomicOutput and leave gigabytes behind, so it is
+/// only recorded: the running tool still dies (exec resets the handler), and
+/// check_interrupt then stops the job through the normal error path.
+fn catch_interrupt() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| unsafe {
+        let handler = on_interrupt as *const () as libc::sighandler_t;
+        // Stay immune when started that way (a script's background job).
+        if libc::signal(libc::SIGINT, handler) == libc::SIG_IGN {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+        }
+    });
+}
+
+/// ponytail: checked around tools and between copied files, so one huge driver
+/// file still finishes first.
 fn check_interrupt() -> Result<(), CliErr> {
     if INTERRUPTED.load(Ordering::Relaxed) {
         return Err(die("Interrupted."));
@@ -1743,12 +1757,8 @@ fn build_in(work: PathBuf, body: impl FnOnce(&Path) -> Result<(), CliErr>) -> Re
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| unsafe {
         libc::atexit(remove_work_dir_at_exit);
-        let handler = on_interrupt as *const () as libc::sighandler_t;
-        // Stay immune when started that way (a script's background job).
-        if libc::signal(libc::SIGINT, handler) == libc::SIG_IGN {
-            libc::signal(libc::SIGINT, libc::SIG_IGN);
-        }
     });
+    catch_interrupt();
     if let Ok(mut slot) = EXIT_WORK_DIR.lock() {
         *slot = Some(work.clone());
     }
@@ -1974,7 +1984,15 @@ fn do_build(
     };
     crate::outln!("Install image: {name} (source image bytes before split/move: {size})");
 
-    system::progress(68, "Writing autounattend.xml...");
+    // Before autounattend.xml: a build killed during this long copy must not
+    // leave the account password behind in the work dir.
+    if let Some(dirs) = &opts.driver_dirs {
+        if !dirs.is_empty() {
+            system::progress(68, "Copying drivers to $WinPEDriver$...");
+            stage_winpe_drivers(&extract_dir, dirs)?;
+        }
+    }
+    system::progress(70, "Writing autounattend.xml...");
     let xml_path = extract_dir.join("autounattend.xml");
     write_crlf(&xml_path, &generate_autounattend(&edition, opts), false)?;
     if !edition.edition_id.is_empty() {
@@ -1987,12 +2005,6 @@ fn do_build(
             ),
         )
         .map_err(io_err)?;
-    }
-    if let Some(dirs) = &opts.driver_dirs {
-        if !dirs.is_empty() {
-            system::progress(70, "Copying drivers to $WinPEDriver$...");
-            stage_winpe_drivers(&extract_dir, dirs)?;
-        }
     }
     assert_under_limit(&extract_dir)?;
     let (bios, _uefi, uefi_rel) = choose_boot_files(&extract_dir).map_err(die)?;

@@ -614,64 +614,131 @@ fn build_with_closed_stdout_still_removes_the_work_dir() {
     assert!(leftovers.is_empty(), "work dir left behind: {leftovers:?}");
 }
 
-#[test]
-fn cancelling_a_build_removes_the_work_dir() {
-    // Ctrl+C and the GUI's Cancel send SIGINT to the whole process group.
+/// Start tuxutil in its own process group, as the GUI does, so a test can cancel it.
+fn spawn_group(fx: &Fixture, args: &[&str]) -> std::process::Child {
     use std::os::unix::process::CommandExt;
-    let fx = Fixture::new("sigint-build");
-    tool_stubs(&fx);
-    // Extraction that fills the work dir and then hangs until it is signalled.
-    fx.stub(
-        "7z",
-        r#"
-for a in "$@"; do case $a in -o*) mkdir -p "${a#-o}/sources" ;; esac; done
-if [ "$1" = x ]; then
-  : > "$TUXUTIL_STUB_DIR/extracting"
-  exec sleep 60
-fi
-echo sources/install.wim
-"#,
-    );
-    let iso = fx.dir.join("in.iso");
-    std::fs::write(&iso, b"windows").unwrap();
     let mut path = fx.dir.as_os_str().to_os_string();
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap_or_default());
-    let child = Command::new(env!("CARGO_BIN_EXE_tuxutil"))
-        .args(["winiso", "build"])
-        .arg(&iso)
-        .arg("-o")
-        .arg(fx.dir.join("out.iso"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuxutil"));
+    cmd.args(args)
         .env("PATH", &path)
         .env("XDG_CACHE_HOME", &fx.dir)
         .env("TUXUTIL_STUB_DIR", &fx.dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .expect("run tuxutil");
-    let marker = fx.dir.join("extracting");
+        .process_group(0);
+    // `cargo test &` in a script starts us with SIGINT ignored, which is inherited.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    cmd.spawn().expect("run tuxutil")
+}
+
+/// Cancel like the GUI does: SIGINT to the group, SIGKILL after 10 seconds.
+fn cancel(mut child: std::process::Child) -> Output {
+    let group = -(child.id() as i32);
+    unsafe { libc::kill(group, libc::SIGINT) };
     for _ in 0..200 {
-        if marker.exists() {
+        if child.try_wait().unwrap().is_some() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let started = marker.exists();
-    assert_eq!(
-        unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) },
-        0,
-        "the build ended early"
-    );
-    let out = child.wait_with_output().unwrap();
-    assert!(started, "extraction never started: {}", stderr(&out));
-    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
-    assert!(stderr(&out).contains("Interrupted."), "{}", stderr(&out));
-    let leftovers: Vec<_> = std::fs::read_dir(&fx.dir)
+    unsafe { libc::kill(group, libc::SIGKILL) };
+    child.wait_with_output().unwrap()
+}
+
+fn assert_cancelled_cleanly(out: &Output, dir: &Path) {
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(out));
+    assert!(stderr(out).contains("Interrupted."), "{}", stderr(out));
+    let leftovers: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("tuxutil-winiso-"))
+        .filter(|n| n.starts_with("tuxutil-winiso-") || n.starts_with("winiso-info-"))
         .collect();
     assert!(leftovers.is_empty(), "work dir left behind: {leftovers:?}");
+}
+
+#[test]
+fn cancelling_while_a_tool_runs_removes_the_work_dir() {
+    let fx = Fixture::new("sigint-tool");
+    tool_stubs(&fx);
+    // Extraction that hangs until it is signalled.
+    fx.stub(
+        "7z",
+        r#"
+if [ "$1" = l ]; then echo sources/install.wim; exit 0; fi
+: > "$TUXUTIL_STUB_DIR/extracting"
+exec sleep 60
+"#,
+    );
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    let marker = fx.dir.join("extracting");
+    std::fs::write(&iso, b"windows").unwrap();
+    let iso = iso.to_str().unwrap();
+    let build = ["winiso", "build", iso, "-o", out_iso.to_str().unwrap()];
+    let info = ["winiso", "info", iso];
+    // build works next to the output, info in $XDG_CACHE_HOME/tuxutil.
+    for (args, work_parent) in [
+        (&build[..], fx.dir.clone()),
+        (&info[..], fx.dir.join("tuxutil")),
+    ] {
+        let _ = std::fs::remove_file(&marker);
+        let child = spawn_group(&fx, args);
+        for _ in 0..200 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let out = cancel(child);
+        assert!(marker.exists(), "never extracted: {}", stderr(&out));
+        assert_cancelled_cleanly(&out, &work_parent);
+    }
+}
+
+#[test]
+fn cancelling_a_driver_copy_removes_the_work_dir() {
+    use std::io::BufRead;
+    let fx = Fixture::new("sigint-drivers");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    std::fs::write(&iso, b"windows").unwrap();
+    // Many files to cancel in, then a fifo: a copy that ignores the cancel
+    // reaches it and hangs until the SIGKILL.
+    let many = fx.dir.join("many");
+    let stuck = fx.dir.join("stuck");
+    std::fs::create_dir(&many).unwrap();
+    std::fs::create_dir(&stuck).unwrap();
+    for n in 0..5000 {
+        std::fs::write(many.join(format!("{n}.sys")), b"x").unwrap();
+    }
+    let fifo = std::ffi::CString::new(stuck.join("fifo").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut child = spawn_group(
+        &fx,
+        &[
+            "winiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            out_iso.to_str().unwrap(),
+            "--drivers",
+            many.to_str().unwrap(),
+            "--drivers",
+            stuck.to_str().unwrap(),
+        ],
+    );
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let copying = lines.any(|l| l.unwrap().contains("Copying drivers"));
+    let out = cancel(child);
+    assert!(copying, "never copied drivers: {}", stderr(&out));
+    assert_cancelled_cleanly(&out, &fx.dir);
 }

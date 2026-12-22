@@ -13,8 +13,10 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# isodl downloads + selfupdate version check; rustls so no system OpenSSL is needed.
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+# isodl downloads + selfupdate version check; rustls so no system OpenSSL is needed. native-roots
+# adds the distro's certificate store (a company or school CA) to the bundled roots; without socks,
+# an ALL_PROXY=socks5://... in the environment breaks every request.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "rustls-tls-native-roots", "socks"] }
 # flash write/verify hashing (docs/rust-port-plan.md §3: native I/O with sha2, no dd)
 sha2 = "0.10"
 # isodl catalog patterns (the shared isodl.json holds regexes); the small, dependency-free engine.

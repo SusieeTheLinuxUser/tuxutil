@@ -13,7 +13,15 @@ python -m tuxutil --version
 
 To install it from your checkout, see the README: `sh install.sh --from-local .`
 
-CI runs both commands above on Python 3.10 and 3.13 for every pull request and every push to `dev` or `main`. A push to another branch runs CI only once it has an open PR. The required check for merging is `ci-ok`, which passes only if the test job succeeded. Tests must pass with no root, no ISOs, and no network.
+The Rust version that will replace the Python app ([plan](docs/rust-port-plan.md)) lives in `src/`. A change to it also has to pass:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+CI runs all of this (the Python part on 3.10 and 3.13) and builds the Rust release binary for every pull request and every push to `dev` or `main`. A push to another branch runs CI only once it has an open PR. The required check for merging is `ci-ok`, which passes only if every job succeeded. Tests must pass with no root, no ISOs, and no network.
 
 ## Branches
 

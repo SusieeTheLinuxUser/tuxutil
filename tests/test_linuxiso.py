@@ -128,6 +128,13 @@ class BootTextTest(unittest.TestCase):
         self.assertIn("TIMEOUT 50", linuxiso.patch_boot_text("TIMEOUT 1\n", timeout=5, kind="syslinux"))
         self.assertIn("set timeout=5", linuxiso.patch_boot_text("set timeout=30\n", timeout=5, kind="grub"))
         self.assertIn("timeout 5", linuxiso.patch_boot_text("timeout 15\n", timeout=5, kind="loader"))
+        # Zero seconds boots at once; syslinux reads TIMEOUT 0 as "wait forever".
+        self.assertEqual(linuxiso.patch_boot_text("TIMEOUT 50\n", timeout=0, kind="syslinux"), "TIMEOUT 1\n")
+
+    def test_compression_level_line_is_not_the_compressor(self):
+        report = "Compression zstd\n\tcompression-level 19\nBlock size 131072\n"
+        with patch.object(linuxiso.subprocess, "run", return_value=SimpleNamespace(stdout=report)):
+            self.assertEqual(linuxiso._squash_info("x"), ("zstd", "131072"))
 
     def test_label_rewrite(self):
         out = linuxiso.patch_boot_text("root=live:CDLABEL=OLD\n", old_label="OLD", new_label="NEW")

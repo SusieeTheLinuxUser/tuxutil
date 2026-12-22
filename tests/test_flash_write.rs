@@ -533,6 +533,59 @@ fn closed_stdin_cannot_stop_a_flash_unless_asked() {
     assert!(target.ends_with(b"END"), "the full ISO was written");
 }
 
+/// The GUI can die in the middle of a Windows flash. The running tool must stop, and
+/// the extracted files (5 GB and more) must not stay in /var/tmp.
+#[test]
+fn losing_the_gui_stops_the_tool_and_removes_the_scratch_folder() {
+    // First every pipe closes at once, as when the GUI dies; then only stdout.
+    for (tag, code) in [("deadgui", 143), ("nostdout", 1)] {
+        let fx = Fixture::new(tag);
+        write_stub(
+            &fx.dir,
+            "7z",
+            r#"here=$(dirname "$0"); case "$1" in
+             l) printf '%s\n' '----------' 'Path = sources/install.wim' 'Size = 4096' 'Folder = -' '';;
+             x) for a in "$@"; do case "$a" in -o*) mkdir -p "${a#-o}/sources";; esac; done
+                echo $$ > "$here/pid.new"; mv "$here/pid.new" "$here/pid"
+                while [ ! -e "$here/go" ]; do sleep 0.02; done;;
+           esac"#,
+        );
+        write_stub(&fx.dir, "xorriso", "echo 'No System Area was loaded'");
+        for tool in ["sfdisk", "mkfs.vfat", "mcopy", "wimlib-imagex"] {
+            write_stub(&fx.dir, tool, "exit 0");
+        }
+        let mut child = spawn_writer(&fx, &["--cancel-on-eof"], Stdio::piped());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(fx.dir.join("pid")) {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < deadline, "7z never started");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let stdin = child.stdin.take(); // wait() would close it, which is a cancel
+        drop(child.stdout.take());
+        if tag == "deadgui" {
+            drop((child.stderr.take(), stdin));
+        } else {
+            std::mem::forget(stdin);
+            std::fs::write(fx.dir.join("go"), "").unwrap();
+        }
+        assert_eq!(child.wait().unwrap().code(), Some(code), "{tag}");
+        assert!(
+            !Path::new("/proc").join(pid.trim()).exists(),
+            "{tag}: 7z still runs"
+        );
+        let left: Vec<_> = std::fs::read_dir(&fx.work)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("tuxutil-flash-"))
+            .collect();
+        assert!(left.is_empty(), "{tag}: scratch left behind: {left:?}");
+    }
+}
+
 // --- the Windows (FAT hybrid) path, refused before any wipe ---
 
 #[test]

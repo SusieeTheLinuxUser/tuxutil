@@ -1216,12 +1216,10 @@ fn live_mountpoint_source(mountpoint: &str) -> Option<String> {
     if out.code != 0 {
         return None;
     }
-    let source = out.stdout.trim().to_string();
-    if source.is_empty() {
-        None
-    } else {
-        Some(source)
-    }
+    // Stacked mounts print one line each. The last is on top: with systemd's
+    // automount that is the stick, over its "systemd-1" placeholder.
+    let source = out.stdout.lines().last()?.trim();
+    (!source.is_empty()).then(|| source.to_string())
 }
 
 /// Unmount exactly the approved mount INSTANCE: `umount <mountpoint>`, and
@@ -1245,7 +1243,9 @@ fn unmount_one(device: Option<&str>, mountpoint: Option<&str>) -> bool {
     if live.as_deref() != Some(approved.as_str()) {
         return false;
     }
-    let out = system::query(&["umount".into(), mp.into()], Duration::from_secs(30));
+    // umount first writes out everything still in memory. After a big copy onto a
+    // slow stick that takes many minutes, so this is only a limit for a dead stick.
+    let out = system::query(&["umount".into(), mp.into()], Duration::from_secs(3600));
     out.code == 0
 }
 
@@ -2011,11 +2011,21 @@ fn make_scratch() -> Result<PathBuf, CliErr> {
     ))
 }
 
-struct ScratchGuard(PathBuf);
+/// Also an atexit handler: when stdout is gone (the GUI died), outln! exits the
+/// process at once and ScratchGuard never drops.
+extern "C" fn remove_scratch() {
+    if let Ok(mut guard) = SCRATCH_DIR.lock() {
+        if let Some(dir) = guard.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+struct ScratchGuard;
 
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        remove_scratch();
     }
 }
 
@@ -2411,7 +2421,7 @@ pub fn write_windows(
         *guard = Some(w.clone());
         w
     };
-    let _scratch = ScratchGuard(work.clone());
+    let _scratch = ScratchGuard;
     let tree = work.join("extract");
     extract_iso(iso, &tree)?;
     let root = extracted_root(&tree);
@@ -2503,6 +2513,7 @@ fn block_sigterm() {
 /// finally blocks; a Rust signal handler cannot run cleanup safely, so the reaper
 /// thread sigwaits for the signal and does the shutdown in normal thread context.
 fn start_sigterm_reaper() {
+    unsafe { libc::atexit(remove_scratch) };
     block_sigterm();
     std::thread::spawn(|| unsafe {
         let set = stop_signals();
@@ -2530,12 +2541,7 @@ fn start_sigterm_reaper() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        if let Ok(mut guard) = SCRATCH_DIR.lock() {
-            if let Some(dir) = guard.take() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-        }
-        std::process::exit(143);
+        std::process::exit(143); // remove_scratch runs at exit
     });
 }
 
@@ -2551,7 +2557,12 @@ pub fn cancel_on_stdin_eof() {
                 Ok(_) => {}
             }
         }
-        crate::outln!("flash: cancelled; flash the stick again before using it.");
+        // Not outln!: when the GUI died, stdout is gone too, and exiting on that would
+        // leave the running tool writing to the stick with nobody left to stop it.
+        let _ = writeln!(
+            std::io::stdout(),
+            "flash: cancelled; flash the stick again before using it."
+        );
         // Repeated, as one that lands just before the reaper starts waiting
         // wouldn't wake it.
         loop {

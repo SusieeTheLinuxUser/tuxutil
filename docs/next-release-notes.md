@@ -10,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/SusieeTheLinuxUser/tuxutil/main/run
 - Updates, installs, removals and tweaks can no longer be cancelled halfway, and the window stays open until they finish. Stopping them could leave your system half-updated.
 - Removing apps asks first, and lists the apps.
 - Windows ISO: "Apps to Keep" now wins over "Apps to Remove". Before, those apps were removed anyway.
-- Linux ISO: a volume label can only have letters, digits, `_`, `.` and `-`, because a space in it made a stick that didn't boot. A boot menu timeout of 0 now starts right away on BIOS PCs instead of waiting forever.
+- Linux ISO: a volume label can only have letters, digits, `_`, `.` and `-`, because a space in it made a stick that didn't boot. A boot menu timeout of 0 now starts right away on BIOS PCs instead of waiting forever. The rebuilt system keeps the compression type of the original ISO; before, some were switched to xz, which loads slower.
 
 **TuxUtil as a single file (new, optional)**
 

@@ -25,6 +25,7 @@ pub fn run(dry_run: bool) -> i32 {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("tuxutil") // install.sh's tuxutil.desktop, for the taskbar icon
             .with_inner_size([1000., 720.])
             .with_min_inner_size([900., 600.]),
         ..Default::default()

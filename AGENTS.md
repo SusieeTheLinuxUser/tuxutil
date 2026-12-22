@@ -77,12 +77,13 @@ Agents run on the owner's daily PC, often unattended.
 - After the PR merges, wait until CI on `main` is green. Its `binary` job built the file to ship from that exact commit, in Ubuntu 22.04, so it runs on x86_64 distros with glibc 2.35 or newer. Never ship a binary built on your own PC: it would need that PC's newer glibc. Fetch it and check it:
   ```sh
   git fetch origin
-  run=$(gh run list --workflow CI --branch main --commit "$(git rev-parse origin/main)" --json databaseId -q '.[0].databaseId')
-  rm -rf dist && gh run download "${run:?no CI run for this commit}" -n tuxutil-x86_64-linux -D dist &&
+  sha=$(git rev-parse origin/main)
+  run=$(gh run list --workflow CI --branch main --commit "$sha" --event push --status success --json databaseId -q '.[0].databaseId')
+  rm -rf dist && gh run download "${run:?no green CI run for this commit}" -n tuxutil-x86_64-linux -D dist &&
     (cd dist && sha256sum -c tuxutil-x86_64-linux.sha256 && chmod +x tuxutil-x86_64-linux && ./tuxutil-x86_64-linux --version)
   ```
   It must end with the new version number. GitHub keeps that download for 90 days.
-- Then tag `main` (`git tag -a vX.Y.Z -m vX.Y.Z origin/main`), push the tag, and publish both files with short user-facing notes in the same style as the last release (the `curl … run.sh | sh` line, "New in this release", "Not tested yet"):
+- Then tag that same commit, even if `main` has moved on (`git tag -a vX.Y.Z -m vX.Y.Z "$sha"`), push the tag, and publish both files with short user-facing notes in the same style as the last release (the `curl … run.sh | sh` line, "New in this release", "Not tested yet"):
   ```sh
   gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file notes.md dist/tuxutil-x86_64-linux dist/tuxutil-x86_64-linux.sha256
   ```

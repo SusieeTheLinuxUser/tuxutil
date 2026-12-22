@@ -83,11 +83,11 @@ Agents run on the owner's daily PC, often unattended.
     (cd dist && sha256sum -c tuxutil-x86_64-linux.sha256 && chmod +x tuxutil-x86_64-linux && ./tuxutil-x86_64-linux --version)
   ```
   It must end with the new version number. GitHub keeps that download for 90 days.
-- Then tag that same commit, even if `main` has moved on (`git tag -a vX.Y.Z -m vX.Y.Z "$sha"`), push the tag, and publish both files with short user-facing notes in the same style as the last release (the `curl … run.sh | sh` line, "New in this release", "Not tested yet"):
+- Then tag that same commit, even if `main` has moved on (`git tag -a vX.Y.Z -m vX.Y.Z "$sha"`), push the tag, and publish with short user-facing notes in the same style as the last release (the `curl … run.sh | sh` line, "New in this release", "Not tested yet"). Leave the two `dist/` files out of this command until the owner has OK'd step (b) of the cutover, the first release with the binary:
   ```sh
   gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file notes.md dist/tuxutil-x86_64-linux dist/tuxutil-x86_64-linux.sha256
   ```
-  Keep the two file names: `releases/latest/download/<name>` is the link that `run.sh` and `install.sh` will use after the cutover. Check that the release shows as Latest and that both links download. The first release with these files is step (b) of the cutover, so it needs the owner's OK. A release before that has no files.
+  Keep the two file names: `releases/latest/download/<name>` is the link that `run.sh` and `install.sh` will use after the cutover. Check that the release shows as Latest and that both links download.
 - `dev` and `main` drift: some fixes land on `main` directly and some only on `dev`. The repo allows squash merges only, so their histories never match and `git log origin/main..origin/dev` always lists old commits. Compare content instead: `git diff origin/main origin/dev --stat`.
 - To sync (as done for v0.2.5): one PR into `main` that cherry-picks (`git cherry-pick -x`) the dev-only PR commits plus the version bump, and one PR into `dev` that cherry-picks the main-only commits plus the same bump. Done when `git diff origin/main origin/dev` is empty. Flash files (`flash.py`, the flash part of `gui.py`) need a real read on conflict, never "take one side".
 

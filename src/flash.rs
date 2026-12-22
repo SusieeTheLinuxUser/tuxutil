@@ -4006,7 +4006,7 @@ mod review_fix_tests {
         let f = tmp.path().join("disk.img");
         std::fs::write(&f, vec![0u8; 64]).unwrap();
         let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, false).unwrap();
-        let mut tool = std::process::Command::new("sleep")
+        let mut tool = std::process::Command::new("/bin/sleep")
             .arg("60")
             .spawn()
             .unwrap();

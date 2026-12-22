@@ -1536,7 +1536,7 @@ fn fd_is_block(fd: libc::c_int) -> bool {
 }
 
 // BLKFLSBUF, _IO(0x12, 97) — not exposed by the libc crate.
-const BLKFLSBUF: libc::c_ulong = 0x1261;
+const BLKFLSBUF: libc::Ioctl = 0x1261;
 
 /// Drop the page cache for this open. On a block device also flush the kernel's
 /// buffer cache through the fd itself (ioctl), never by re-resolving a path.

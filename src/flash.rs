@@ -1416,7 +1416,24 @@ fn assert_writable_target_with(
     Ok(real)
 }
 
-/// Kernel check, then keep other writers away while writing. An O_RDWR|O_EXCL
+/// How long to wait for someone else's lock on the stick. udev holds one for a
+/// moment after any program that wrote to the disk closes it.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// flock `fd` exclusively, waiting up to `wait` for the current holder to let go.
+fn lock_exclusive(fd: libc::c_int, wait: Duration) -> std::io::Result<()> {
+    let start = std::time::Instant::now();
+    while unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock || start.elapsed() >= wait {
+            return Err(err);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// Kernel check, then keep other writers away while writing. An O_EXCL
 /// open fails with EBUSY if anything still holds an exclusive claim on the
 /// disk (md, LVM, btrfs member — things no lsblk mountpoint shows).
 ///
@@ -1452,7 +1469,14 @@ impl HeldDevice {
             std::ffi::CString::new(path).map_err(|e| CliErr::Msg(format!("write failed: {e}")))?;
         // Probe: an exclusive open only succeeds when nothing else claims the
         // device, so a still-mounted or member disk is refused right here.
-        let probe = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_EXCL) };
+        // Read-only when it is closed again below: closing a writable open makes
+        // udev lock and re-read the disk at that very moment.
+        let mode = if exclusive {
+            libc::O_RDWR
+        } else {
+            libc::O_RDONLY
+        };
+        let probe = unsafe { libc::open(c.as_ptr(), mode | libc::O_EXCL | libc::O_CLOEXEC) };
         if probe < 0 {
             return Err(refuse(format!(
                 "{path} is in use: {}",
@@ -1473,8 +1497,7 @@ impl HeldDevice {
         }
         if exclusive {
             // Keep the exclusive fd itself as the hold (raw path).
-            if unsafe { libc::flock(probe, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                let err = std::io::Error::last_os_error();
+            if let Err(err) = lock_exclusive(probe, LOCK_WAIT) {
                 unsafe { libc::close(probe) };
                 return Err(refuse(format!("{path} is in use: {err}")));
             }
@@ -1485,7 +1508,7 @@ impl HeldDevice {
         unsafe { libc::close(probe) };
         // FAT tool path: non-exclusive hold so the child tools can reopen the
         // device through this fd, flocked so cooperative writers stay out.
-        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(refuse(format!(
                 "{path} cannot be opened for writing: {}",
@@ -1505,8 +1528,7 @@ impl HeldDevice {
                 "{path} changed since the safety checks (device identity mismatch); refusing"
             )));
         }
-        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let err = std::io::Error::last_os_error();
+        if let Err(err) = lock_exclusive(fd, LOCK_WAIT) {
             unsafe { libc::close(fd) };
             return Err(refuse(format!("{path} is in use: {err}")));
         }
@@ -3985,6 +4007,29 @@ mod review_fix_tests {
         // test files hold nothing
         let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false).unwrap();
         assert!(held.file().is_none());
+    }
+
+    #[test]
+    fn held_device_waits_for_udev_to_let_go_of_the_stick() {
+        // udev locks a disk for a moment after any writer closes it. A regular file
+        // stands in for the stick, a second open for udev.
+        let tmp = TempDir::new("udevlock");
+        let f = tmp.path().join("disk.img");
+        std::fs::write(&f, vec![0u8; 64]).unwrap();
+        for exclusive in [true, false] {
+            let udev = std::fs::File::open(&f).unwrap();
+            assert_eq!(unsafe { libc::flock(udev.as_raw_fd(), libc::LOCK_SH) }, 0);
+            let done = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(udev);
+            });
+            let _held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, exclusive).unwrap();
+            done.join().unwrap();
+            // A holder that stays is still refused in the end.
+            let late = std::fs::File::open(&f).unwrap();
+            let err = lock_exclusive(late.as_raw_fd(), Duration::from_millis(50)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        }
     }
 
     #[test]

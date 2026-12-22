@@ -3,6 +3,8 @@
 //! No root, no network, no real tools: stub executables on PATH and fixture
 //! os-release files via TUXUTIL_OS_RELEASE only.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -33,13 +35,7 @@ impl Fixture {
 
     /// An executable stub named `name` with the given shell body.
     fn stub(&self, name: &str, body: &str) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = self.dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        common::write_stub(&self.dir, name, body);
     }
 
     fn run(&self, args: &[&str]) -> Output {

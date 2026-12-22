@@ -287,9 +287,7 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
         newest CI run on `dev`.
      2. Bring the Rust code to `main`, where it isn't yet, with the usual sync PR and
         version bump, then follow "Releasing".
-     3. The release notes say that the binary is new and optional, that it needs x86_64
-        and glibc 2.35 (Ubuntu 22.04, Debian 12 or newer), how to start it (`chmod +x`),
-        and that the one-liner still starts the Python app.
+     3. The release notes are drafted in [next-release-notes.md](next-release-notes.md).
    - **(c) The switch, in one PR, only after (b) is out. Needs the owner's OK.**
      - `run.sh`: download `releases/latest/download/tuxutil-x86_64-linux` and its
        `.sha256`, check it, cache it, start it. Keep today's fallback to the cached copy
@@ -304,10 +302,8 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
        `include_str!` lines in `src/apps.rs`, `src/tweaks.rs`, `src/isodl.rs`). Reword
        the Windows 11 note in `isodl.json`: the Rust window opens Microsoft's page in
        the browser, so it doesn't take the file from there.
-     - Port the two Python tests that have no Rust twin: `tests/test_catalog.py` (rules
-       for the two catalogs) and `tests/test_run_sh.py` (offline copy, broken download).
-       Four tests in `tests/test_gui.py` have none either: closing during a job, during a
-       flash and during a root job, and the question before apps are removed.
+     - Port `tests/test_run_sh.py` (offline copy, broken download), the only Python test
+       file without a Rust twin.
      - Remove the Python package, `tests/*.py`, `pyproject.toml` and the CI job `test`
        (also in `ci-ok`). `Cargo.toml` is then the only place with the version.
      - Text: README ("Start it", the Windows 11 download, the screenshots, "What has

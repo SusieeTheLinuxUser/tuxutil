@@ -50,7 +50,7 @@ winiso options --json, linuxiso options --json:
 - `tests/test_isodl.rs` downloads from a fake HTTP server on 127.0.0.1 inside the test (Range, 416, cut-off bodies, redirects), never the internet. `TUXUTIL_ISO_CATALOG=<file.json>` swaps the embedded catalog for one whose sources point at that server.
 - GUI (`src/gui/`, cargo feature `gui`, default on; `cargo check --no-default-features` keeps a CLI-only build working): eframe with the glow backend, `rfd` on its xdg-portal backend (no GTK headers to build). Each tab is a plain state struct plus a thin `ui()`; tabs ask the App for work only through `Cx` (`query`, `start_job`, `open_url`). Tests are headless: unit tests on the state structs and `egui_kittest` clicks on the real widgets, with `App::new(cli, opener)` given a stub script that records argv/env. A `#[cfg(test)]` guard in `gui/job.rs` refuses to spawn the test binary itself, `xdg-open`, `tuxutil` or system changers. Never run `cargo run`, `tuxutil gui` or bare `tuxutil` as an agent: it opens a window on the owner's screen.
 - `tests/test_tweak_scripts.rs` runs the file-editing tweak scripts on a scratch `/etc`, with only text tools on `PATH`.
-- Rust integration tests in `tests/test_*.rs` drive the compiled binary (`env!("CARGO_BIN_EXE_tuxutil")`); pure logic gets unit tests in the modules. Same constraint: no root, no ISOs, no network, stub executables on `PATH` only. `TUXUTIL_OS_RELEASE` points `system::detect` at a fixture file (the Python tests mock `detect()` instead).
+- Rust integration tests in `tests/test_*.rs` drive the compiled binary (`env!("CARGO_BIN_EXE_tuxutil")`); pure logic gets unit tests in the modules. Same constraint: no root, no ISOs, no network, stub executables on `PATH` only. Write those stubs with `write_stub` from `tests/common/mod.rs`, which the unit tests share: a script the test process writes itself sometimes can't start ("Text file busy"). `TUXUTIL_OS_RELEASE` points `system::detect` at a fixture file (the Python tests mock `detect()` instead).
 
 ## Code style
 Smallest thing that works. No unrequested abstractions, no new dependencies, no scaffolding for later. Mark deliberate shortcuts with a `ponytail:` comment naming the limit. Non-trivial logic gets a small `unittest` in `tests/test_<module>.py`. Tests must pass in CI with no root, no ISOs and no network.
@@ -74,7 +74,7 @@ Agents run on the owner's daily PC, often unattended.
 ## Releasing
 - Bump `version` in `pyproject.toml`, `__version__` in `tuxutil/__init__.py`, and `version` in `Cargo.toml` (the Rust port's version source) in a "Release vX.Y.Z" PR into `main`. Then run `cargo update --workspace`, which writes the new version into `Cargo.lock` and leaves every dependency alone; without it the `binary` job fails, because it builds with `--locked`. The update check (`selfupdate.py`) reads `pyproject.toml` and compares it with GitHub's latest release, so a missed bump makes the app say the new version "is out" forever.
 - `run.sh` downloads the `main` branch tarball, not a tag, so whatever is on `main` ships the moment it merges.
-- After the PR merges, wait until CI on `main` is green. Its `binary` job built the file to ship from that exact commit, in Ubuntu 22.04, so it runs on x86_64 distros with glibc 2.35 or newer. Never ship a binary built on your own PC: it would need that PC's newer glibc. Fetch it and check it:
+- After the PR merges, wait until CI on `main` is green. Its `binary` job built the file to ship from that exact commit, in Ubuntu 22.04, so it runs on x86_64 distros with glibc 2.35 or newer. The job also pins the Rust version (`--default-toolchain`); raise it in a PR of its own. Never ship a binary built on your own PC: it would need that PC's newer glibc. Fetch it and check it:
   ```sh
   git fetch origin
   sha=$(git rev-parse origin/main)
@@ -83,7 +83,7 @@ Agents run on the owner's daily PC, often unattended.
     (cd dist && sha256sum -c tuxutil-x86_64-linux.sha256 && chmod +x tuxutil-x86_64-linux && ./tuxutil-x86_64-linux --version)
   ```
   It must end with the new version number. GitHub keeps that download for 90 days.
-- Then tag that same commit, even if `main` has moved on (`git tag -a vX.Y.Z -m vX.Y.Z "$sha"`), push the tag, and publish with short user-facing notes in the same style as the last release (the `curl … run.sh | sh` line, "New in this release", "Not tested yet"). Leave the two `dist/` files out of this command until the owner has OK'd step (b) of the cutover, the first release with the binary:
+- Then tag that same commit, even if `main` has moved on (`git tag -a vX.Y.Z -m vX.Y.Z "$sha"`), push the tag, and publish with short user-facing notes in the same style as the last release (the `curl … run.sh | sh` line, "New in this release", "Not tested yet"). The draft for the next release is `docs/next-release-notes.md`; delete it once it is used. Until the owner has OK'd step (b) of the cutover, the first release with the binary, leave out the two `dist/` files and the draft's part about the single file:
   ```sh
   gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file notes.md dist/tuxutil-x86_64-linux dist/tuxutil-x86_64-linux.sha256
   ```

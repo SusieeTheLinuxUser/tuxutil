@@ -1037,8 +1037,9 @@ pub fn self_cmd() -> Result<Vec<String>, String> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
+    use crate::test_common::write_stub;
     use std::sync::{Mutex, OnceLock};
 
     /// Env-mutating tests (PATH, DISPLAY, DRY_RUN) must not run concurrently.
@@ -1073,20 +1074,6 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-
-    pub(crate) fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        // Written by a child. While this process has a script open for writing, a child that
-        // another test starts can inherit it, and running the script fails: "Text file busy".
-        let sh = Command::new("/bin/sh")
-            .args(["-c", r#"printf '#!/bin/sh\n%s\n' "$1" > "$0""#])
-            .args([path.as_os_str(), body.as_ref()])
-            .status();
-        assert!(sh.unwrap().success());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
     }
 
     /// Run f with PATH replaced by just the stub dir, so probes see only stubs.

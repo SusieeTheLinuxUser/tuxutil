@@ -1,6 +1,8 @@
 //! Integration tests for `tuxutil tweaks`: same assertions as tests/test_tweaks.py,
 //! driven through the compiled binary with a stub systemctl on PATH.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -28,13 +30,7 @@ impl Fixture {
     }
 
     fn stub(&self, name: &str, body: &str) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = self.dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        common::write_stub(&self.dir, name, body);
     }
 
     /// systemctl stub: unit list without systemd-zram-setup@.service (so zram is

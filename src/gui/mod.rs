@@ -383,7 +383,11 @@ fn ok_color(ui: &egui::Ui) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::{kittest::Queryable, Harness};
+    use egui::{accesskit::Role, ViewportCommand, ViewportId};
+    use egui_kittest::{
+        kittest::{NodeT, Queryable},
+        Harness,
+    };
     use std::{fs, path::PathBuf, time::Instant};
 
     pub(super) struct Stub(PathBuf);
@@ -406,7 +410,7 @@ mod tests {
                 ""
             };
             let body = format!("printf '%s\\n' \"$*\" >> \"$0.log\"\n{url_line}{body}");
-            crate::system::tests::write_stub(&dir, "stub", &body);
+            crate::test_common::write_stub(&dir, "stub", &body);
             Self(dir)
         }
         pub fn cli(&self) -> Vec<String> {
@@ -422,16 +426,27 @@ mod tests {
         }
     }
 
+    fn window(stub: &Stub) -> Harness<'static, App> {
+        Harness::builder().with_size([1000., 720.]).build_ui_state(
+            |ui, app: &mut App| app.draw(ui),
+            App::new(stub.cli(), stub.cli()),
+        )
+    }
+
     pub(super) fn settle(h: &mut Harness<'_, App>) {
-        let start = Instant::now();
         h.run_steps(3);
-        while h.state().cx.job_running() || !h.state().cx.pending.is_empty() {
+        step_until(h, |app| !app.cx.job_running() && app.cx.pending.is_empty());
+        h.run_steps(3);
+    }
+
+    fn step_until(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !done(h.state()) {
             // Only here to stop a hang. A very busy PC once needed more than 5 seconds.
             assert!(start.elapsed() < Duration::from_secs(30));
             thread::sleep(Duration::from_millis(5));
             h.step();
         }
-        h.run_steps(3);
     }
 
     #[test]
@@ -444,10 +459,7 @@ mod tests {
             "apps install") test -e "$0.again" || { : > "$0.again"; exit 1; } ;; # fails once
         esac"#,
         );
-        let mut h = Harness::builder().with_size([1000., 720.]).build_ui_state(
-            |ui, app: &mut App| app.draw(ui),
-            App::new(stub.cli(), stub.cli()),
-        );
+        let mut h = window(&stub);
         settle(&mut h);
         // The tick survives the failed install and is gone after the one that worked,
         // so the third click has nothing to do.
@@ -468,5 +480,110 @@ mod tests {
             "doctor --json\nupdate\napps list --json\n".to_owned()
                 + &"apps install p\napps list --json\n".repeat(2)
         );
+    }
+
+    #[test]
+    fn removing_apps_asks_first() {
+        let stub = Stub::new(
+            "remove",
+            r#"case "$1 $2" in
+            "doctor --json") echo '{}' ;;
+            "apps list") echo '[{"name":"Player","id":"p","available":true},{"name":"Editor","id":"e","available":true}]' ;;
+        esac"#,
+        );
+        let mut h = window(&stub);
+        settle(&mut h);
+        for label in ["Apps", "Player (p)", "Remove Selected"] {
+            h.get_by_label(label).click();
+            settle(&mut h);
+        }
+        // It lists the ticked app and no other.
+        let question = "Remove these apps?\n\n• Player\n\n";
+        h.get_by_label_contains(question);
+        h.get_by_role_and_label(Role::Button, "No").click();
+        settle(&mut h);
+        assert!(h.query_by_label_contains(question).is_none());
+        assert!(!stub.log().contains("remove"));
+
+        h.get_by_label("Remove Selected").click();
+        settle(&mut h);
+        h.get_by_role_and_label(Role::Button, "Yes").click();
+        h.step();
+        let (_, job) = h.state().cx.active.as_ref().unwrap();
+        assert!(job.kind == JobKind::Root);
+        settle(&mut h);
+        assert!(stub.log().ends_with("apps remove p\napps list --json\n"));
+    }
+
+    fn told_window(h: &Harness<'_, App>, command: ViewportCommand) -> bool {
+        h.output().viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&command)
+    }
+
+    /// Press the window's X. True if the app keeps the window open.
+    fn press_x(h: &mut Harness<'_, App>) -> bool {
+        let viewports = &mut h.input_mut().viewports;
+        let window = viewports.get_mut(&ViewportId::ROOT).unwrap();
+        window.events.push(egui::ViewportEvent::Close);
+        h.step();
+        told_window(h, ViewportCommand::CancelClose)
+    }
+
+    #[test]
+    fn closing_during_a_job() {
+        let ask = "A job is still running. Closing will stop it. Close anyway?";
+        for (kind, text, stay) in [
+            (JobKind::Normal, ask, "No"),
+            (JobKind::Root, ROOT_JOB_BUSY, "OK"),
+            (JobKind::Flash, FLASH_BUSY, "OK"),
+        ] {
+            // The job runs until stub.busy is gone, so it also ends when this test fails.
+            let stub = Stub::new(
+                "close",
+                r#"
+                test "$1" = work || exit 0
+                trap 'echo cleaned up >> "$0.log"; exit 1' INT
+                : > "$0.busy"
+                while test -e "$0.busy"; do /bin/sleep 0.05; done"#,
+            );
+            let busy = stub.0.join("stub.busy");
+            let mut h = window(&stub);
+            settle(&mut h);
+            assert!(!press_x(&mut h));
+
+            h.state_mut().cx.start_job(JobSpec {
+                args: vec!["work".into()],
+                title: "Work".into(),
+                kind,
+                env: vec![],
+                on_success: Success::None,
+            });
+            step_until(&mut h, |_| busy.exists());
+            assert!(press_x(&mut h));
+            h.run_steps(3);
+            h.get_by_label(text);
+            let cancel = h.get_by_label("Cancel").accesskit_node();
+            assert_eq!(cancel.is_disabled(), kind == JobKind::Root);
+            h.get_by_role_and_label(Role::Button, stay).click();
+            h.run_steps(3);
+            assert!(h.query_by_label(text).is_none());
+            assert!(h.state().cx.job_running());
+
+            assert!(press_x(&mut h));
+            h.run_steps(3);
+            let yes = h.query_by_role_and_label(Role::Button, "Yes");
+            assert_eq!(yes.is_some(), kind == JobKind::Normal);
+            if let Some(yes) = yes {
+                yes.click();
+            } else {
+                fs::remove_file(&busy).unwrap();
+            }
+            step_until(&mut h, |app| !app.cx.job_running());
+            // Only a yes stops the job, and the window waits until it has cleaned up.
+            let stopped = kind == JobKind::Normal;
+            assert_eq!(stub.log().ends_with("cleaned up\n"), stopped);
+            assert_eq!(told_window(&h, ViewportCommand::Close), stopped);
+        }
     }
 }

@@ -1,6 +1,8 @@
 //! `winiso info/options/build` through the compiled binary.
 //! External tools are stub executables on PATH. No root, no real ISO, no network.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -24,10 +26,7 @@ impl Fixture {
     }
 
     fn stub(&self, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let path = self.dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_stub(&self.dir, name, body);
     }
 
     /// `system_path` keeps /usr/bin visible so a stub can call mkdir and head.

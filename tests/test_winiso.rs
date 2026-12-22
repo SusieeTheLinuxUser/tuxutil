@@ -619,15 +619,7 @@ fn spawn_group(fx: &Fixture, args: &[&str]) -> std::process::Child {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .process_group(0);
-    // `cargo test &` or nohup starts us with these ignored, which is inherited.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGHUP, libc::SIG_DFL);
-            Ok(())
-        });
-    }
-    cmd.spawn().expect("run tuxutil")
+    common::allow_cancel(&mut cmd).spawn().expect("run tuxutil")
 }
 
 /// Cancel like the GUI does: SIGINT to the group, SIGKILL after 10 seconds.

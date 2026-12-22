@@ -17,3 +17,17 @@ pub fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
+
+/// Let `cmd` be cancelled. `cargo test &` in a script, or nohup, starts the tests with these
+/// signals ignored, and everything they start inherits that.
+#[allow(dead_code)] // not every test file cancels something
+pub fn allow_cancel(cmd: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            Ok(())
+        })
+    }
+}

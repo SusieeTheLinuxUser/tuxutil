@@ -3,6 +3,8 @@
 
 use std::process::Command;
 
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n");
+
 fn tuxutil(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tuxutil"))
         .args(args)
@@ -14,14 +16,14 @@ fn tuxutil(args: &[&str]) -> std::process::Output {
 fn version_is_bare_like_argparse() {
     let out = tuxutil(&["--version"]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "0.2.7\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), VERSION);
 }
 
 #[test]
 fn version_works_with_dry_run() {
     let out = tuxutil(&["--dry-run", "--version"]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "0.2.7\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), VERSION);
 }
 
 #[test]
@@ -30,7 +32,7 @@ fn version_before_an_invalid_subcommand_wins_like_argparse() {
     // unknown subcommand is reported.
     let out = tuxutil(&["--version", "frobnicate"]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "0.2.7\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), VERSION);
 }
 
 #[test]

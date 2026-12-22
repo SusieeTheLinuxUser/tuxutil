@@ -169,8 +169,8 @@ src/
     iso_builder.rs       # shared winiso/linuxiso tab (download row with browser handoff)
     flash.rs             # Flash USB tab
 tests/                   # integration tests driving the compiled binary (CARGO_BIN_EXE_tuxutil)
-  test_system.rs  test_apps.rs  test_tweaks.rs  test_tweak_scripts.rs  test_winiso.rs  test_linuxiso.rs
-  test_flash.rs  test_isodl.rs  test_selfupdate.rs  test_cli.rs
+  test_system.rs  test_apps.rs  test_tweaks.rs  test_tweak_scripts.rs  test_catalog.rs  test_winiso.rs
+  test_linuxiso.rs  test_flash.rs  test_flash_write.rs  test_isodl.rs  test_cli.rs  common/
 install.sh  run.sh       # reworked at cutover (see phase 7)
 ```
 
@@ -282,11 +282,13 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
      checksum, and the CI job `binary` builds that file without publishing it.
    - **(b) First release with the binary. Needs the owner's OK.**
      1. Someone opens the binary on a real desktop first: click through the tabs, pick a
-        file, copy and paste, run one job that asks for the password. Agents only ever
+        file, copy and paste, run one job that asks for the password. Minimize the window
+        during that job and close it from the taskbar: it must stay open. Agents only ever
         ran the window headless. The file is the `tuxutil-x86_64-linux` artifact of the
         newest CI run on `dev`.
-     2. Bring the Rust code to `main`, where it isn't yet, with the usual sync PR and
-        version bump, then follow "Releasing".
+     2. Sync `dev` to `main` with the version bump, then follow "Releasing". That brings
+        the Rust code to `main`, if an earlier release didn't. On its own it changes
+        nothing for users: `run.sh` and `install.sh` still start the Python app.
      3. The release notes are drafted in [next-release-notes.md](next-release-notes.md).
    - **(c) The switch, in one PR, only after (b) is out. Needs the owner's OK.**
      - `run.sh`: download `releases/latest/download/tuxutil-x86_64-linux` and its

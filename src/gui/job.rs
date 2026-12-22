@@ -192,6 +192,7 @@ fn spawn(
             path.file_name().and_then(|s| s.to_str()),
             Some("xdg-open" | "tuxutil")
         ));
+        crate::test_common::allow_cancel(&mut cmd);
     }
     cmd.spawn()
 }

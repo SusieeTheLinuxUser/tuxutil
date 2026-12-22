@@ -649,7 +649,7 @@ fn cancel_with(mut child: std::process::Child, sig: i32) -> Output {
     unsafe { libc::kill(group, sig) };
     for _ in 0..200 {
         if child.try_wait().unwrap().is_some() {
-            break;
+            return child.wait_with_output().unwrap();
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -725,8 +725,11 @@ fn cancelling_a_driver_copy_removes_the_work_dir() {
     let stuck = fx.dir.join("stuck");
     std::fs::create_dir(&many).unwrap();
     std::fs::create_dir(&stuck).unwrap();
-    for n in 0..5000 {
-        std::fs::write(many.join(format!("{n}.sys")), b"x").unwrap();
+    // Hard links: quick to make here, but copied one by one, so the copy lasts
+    // long enough for the signal to land in it on a busy machine.
+    std::fs::write(many.join("0.sys"), b"x").unwrap();
+    for n in 1..30000 {
+        std::fs::hard_link(many.join("0.sys"), many.join(format!("{n}.sys"))).unwrap();
     }
     let fifo = std::ffi::CString::new(stuck.join("fifo").to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);

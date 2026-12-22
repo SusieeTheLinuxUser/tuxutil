@@ -467,7 +467,7 @@ impl IsoBuilderTab {
                         ui.small(&e.notes);
                     }
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let link_label = ui.label("Paste a link");
                     ui.text_edit_singleline(&mut self.url)
                         .labelled_by(link_label.id);

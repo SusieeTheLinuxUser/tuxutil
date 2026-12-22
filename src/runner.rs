@@ -4,6 +4,7 @@
 //! uses [`RealRunner`]; unit tests use [`FakeRunner`], which records each argv
 //! and starts nothing, so the real (not dry-run) path can be tested safely.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::cli::CliErr;
@@ -45,13 +46,33 @@ pub trait Runner {
 
 pub struct RealRunner;
 
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_sig: i32) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
 impl Runner for RealRunner {
     fn dry_run(&self) -> bool {
         system::dry_run()
     }
 
     fn exec(&self, cmd: &[String]) -> Result<(), RunError> {
-        system::exec(cmd, true, false, system::Stdin::Inherit, &[]).map(|_| ())
+        // Ctrl-C reaches the child too. Dying on it here would give the prompt back while
+        // the package manager still works, or waits for an answer, as root. A handler and
+        // not SIG_IGN, because the child would inherit that and never stop.
+        let handler = on_interrupt as *const () as libc::sighandler_t;
+        let old = unsafe { libc::signal(libc::SIGINT, handler) };
+        if old == libc::SIG_IGN {
+            unsafe { libc::signal(libc::SIGINT, old) }; // a script's background job
+        }
+        let result = system::exec(cmd, true, false, system::Stdin::Inherit, &[]);
+        unsafe { libc::signal(libc::SIGINT, old) };
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            eprintln!("Interrupted.");
+            std::process::exit(130);
+        }
+        result.map(|_| ())
     }
 
     fn query(&self, cmd: &[String], timeout: Duration) -> Output {

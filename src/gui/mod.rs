@@ -25,6 +25,7 @@ pub fn run(dry_run: bool) -> i32 {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("tuxutil") // install.sh's tuxutil.desktop, for the taskbar icon
             .with_inner_size([1000., 720.])
             .with_min_inner_size([900., 600.]),
         ..Default::default()
@@ -187,11 +188,12 @@ impl App {
         if flashing {
             self.flash.refresh(cx);
         }
+        let worked = matches!(cx.panel.outcome, Some(Outcome::Ok));
         match action {
             Success::Reload => match owner {
                 Tab::Doctor => doctor::refresh(cx),
-                Tab::Apps => self.apps.refresh(cx),
-                Tab::Tweaks => self.tweaks.refresh(cx),
+                Tab::Apps => self.apps.job_done(cx, worked),
+                Tab::Tweaks => self.tweaks.job_done(cx, worked),
                 _ => (),
             },
             Success::FlashImage(path) => self.flash.set_image(path),
@@ -351,8 +353,12 @@ fn job_panel(ui: &mut egui::Ui, cx: &mut Cx) {
         ui.add(egui::ProgressBar::new(*n as f32 / 100.).text(format!("{n}% - {msg}")));
     }
     if p.visible {
+        // By default it shrinks to four lines and to the width of the text, and the
+        // mouse wheel does nothing beside the text.
         egui::ScrollArea::both()
             .max_height(180.)
+            .min_scrolled_height(180.)
+            .auto_shrink(false)
             .stick_to_bottom(true)
             .show_rows(
                 ui,
@@ -378,7 +384,7 @@ fn ok_color(ui: &egui::Ui) -> egui::Color32 {
 mod tests {
     use super::*;
     use egui_kittest::{kittest::Queryable, Harness};
-    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Instant};
+    use std::{fs, path::PathBuf, time::Instant};
 
     pub(super) struct Stub(PathBuf);
     impl Stub {
@@ -394,18 +400,13 @@ mod tests {
             let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("target/gui-{name}-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
-            let script = dir.join("stub");
             let url_line = if record_url_env {
                 "test -n \"$TUXUTIL_DOWNLOAD_URL\" && printf 'TUXUTIL_DOWNLOAD_URL=%s\\n' \"$TUXUTIL_DOWNLOAD_URL\" >> \"$0.log\"\n"
             } else {
                 ""
             };
-            fs::write(
-                &script,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\n{url_line}{body}\n"),
-            )
-            .unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            let body = format!("printf '%s\\n' \"$*\" >> \"$0.log\"\n{url_line}{body}");
+            crate::system::tests::write_stub(&dir, "stub", &body);
             Self(dir)
         }
         pub fn cli(&self) -> Vec<String> {
@@ -425,7 +426,8 @@ mod tests {
         let start = Instant::now();
         h.run_steps(3);
         while h.state().cx.job_running() || !h.state().cx.pending.is_empty() {
-            assert!(start.elapsed() < Duration::from_secs(5));
+            // Only here to stop a hang. A very busy PC once needed more than 5 seconds.
+            assert!(start.elapsed() < Duration::from_secs(30));
             thread::sleep(Duration::from_millis(5));
             h.step();
         }
@@ -439,6 +441,7 @@ mod tests {
             r#"case "$1 $2" in
             "doctor --json") echo '{"name":"Mint","id":"mint","family":"debian","missing":[]}' ;;
             "apps list") echo '[{"name":"Player","id":"p","available":true}]' ;;
+            "apps install") test -e "$0.again" || { : > "$0.again"; exit 1; } ;; # fails once
         esac"#,
         );
         let mut h = Harness::builder().with_size([1000., 720.]).build_ui_state(
@@ -446,11 +449,15 @@ mod tests {
             App::new(stub.cli(), stub.cli()),
         );
         settle(&mut h);
+        // The tick survives the failed install and is gone after the one that worked,
+        // so the third click has nothing to do.
         for label in [
             "Updates",
             "Run Update",
             "Apps",
             "Player (p)",
+            "Install Selected",
+            "Install Selected",
             "Install Selected",
         ] {
             h.get_by_label(label).click();
@@ -458,7 +465,8 @@ mod tests {
         }
         assert_eq!(
             stub.log(),
-            "doctor --json\nupdate\napps list --json\napps install p\napps list --json\n"
+            "doctor --json\nupdate\napps list --json\n".to_owned()
+                + &"apps install p\napps list --json\n".repeat(2)
         );
     }
 }

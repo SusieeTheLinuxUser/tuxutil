@@ -1,12 +1,10 @@
 # Rust port plan for TuxUtil
 
-Status: phases 0-5 (crate skeleton, CI Rust job, `system.rs`, CLI, doctor/update,
-read-only listings, dry-run plans, `winiso`, `linuxiso`, `flash list/write`, app and
-tweak actions, `selfupdate`, `iso download`) are merged into `dev` (#82, #83, #84, #86,
-#87). Phase 6, the egui GUI (`src/gui/`, all 7 tabs), is done in its PR. Next is
-phase 7, the cutover.
-The Python app stays the shipping app until the phases
-below are done and cut over.
+Status: phases 0-6 (every command and the egui GUI) are merged into `dev` (#82, #83,
+#84, #86, #87, #89), and so is step (a) of phase 7, the cutover: the Rust version is
+ready to replace the Python one. Steps (b), the first release with the binary, and (c),
+the switch, are left; section 6 lists what each one takes.
+The Python app stays the shipping app until (c).
 
 Why: TuxUtil is the only Python app left, and the rule for this user's apps is
 "no Python; Rust first". A Rust port also removes the PySide6/system-Qt dependency
@@ -128,18 +126,17 @@ already work through the CLI, so there is still one implementation of every feat
   of truth, embedded with `include_str!` until cutover) and all `--json` output.
 - `regex-lite` (picked for isodl; small, no dependencies) — isodl page/checksum patterns, winiso WIM info parsing, boot-text patching.
 - `sha2` — ISO download checksums, flash write/verify hashing.
-- `reqwest` (blocking, rustls) — isodl downloads + selfupdate version check, no
-  system OpenSSL.
+- `reqwest` (blocking, rustls, the system's certificate store, SOCKS proxies) — isodl
+  downloads + selfupdate version check, no system OpenSSL.
 - `libc` (or `nix` for just the fcntl/ioctl bits) — `O_EXCL` device open, block-device
   checks, zram `/sys` parsing stays plain file reads.
-- `tempfile` — work dirs, atomic output (write `.partial`, rename).
-- `anyhow`/`thiserror` — error plumbing; CLI maps errors to exit codes like today.
 - `eframe`/`egui` (feature `gui`, default on) — the desktop GUI; `rfd` for native file
   pickers (ISO/device/output paths); `egui_kittest` (dev-dependency) for headless GUI
   tests (see section 7).
 - Everything else is `std`: process spawning (`std::process::Command`, argv arrays,
   never a shell), threads + `std::sync::mpsc` for progress, os-release parsing
-  (trivial key=value), file I/O for flashing (1 MiB blocks, read-back verify).
+  (trivial key=value), file I/O for flashing (1 MiB blocks, read-back verify), work dirs
+  and atomic output (write `.partial`, rename), errors.
 
 No Rust-native ISO/WIM/squashfs libraries: `7z`, `wimlib-imagex`, `xorriso`,
 `unsquashfs`, `mksquashfs`, `mkfs.erofs`, `unshare`, `chroot`, `lsblk`, `findmnt`,
@@ -276,17 +273,48 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
    every catalog one (verify by default). The CLI still allows a bare
    `iso download URL` without `--sha256`, which is unverified — the GUI does not
    offer that path. Linux ISO downloads from the catalog are unchanged.
-8. **Phase 7 — cutover, in this order.** (a) merge the Rust code and CI, and in the
-   same PR update the release procedure in AGENTS.md (which currently says "No binary
-   assets") to describe publishing a prebuilt binary asset with `gh release create` —
-   this must land *before* step (b), or the first binary release has no documented
-   way to attach its asset; (b) publish the first release that carries the prebuilt
-   binary asset; (c) only then merge the `install.sh`/`run.sh` switch to fetching
-   that binary (until asset (b) exists, `run.sh` keeps a working fallback — build
-   from the source tarball with `cargo build --release --locked`, since `main`
-   ships on merge but releases are created after it). Version source becomes
-   `Cargo.toml` only, the Python package and its tests are removed in one PR. Done
-   when `cargo test` is the only test suite and `ci-ok` is green.
+8. **Phase 7 — cutover, in this order.** The order matters because `main` ships the
+   moment it merges, but release files only exist after a release.
+   - **(a) Prepare: done (2026-12-22).** Both apps were compared command by command
+     (options, `--json`, exit codes, error text, `--dry-run` plans, progress lines, GUI
+     tabs). The differences that mattered are fixed in the Rust code, and the full list
+     is in that PR. AGENTS.md "Releasing" now describes shipping the binary with its
+     checksum, and the CI job `binary` builds that file without publishing it.
+   - **(b) First release with the binary. Needs the owner's OK.**
+     1. Someone opens the binary on a real desktop first: click through the tabs, pick a
+        file, copy and paste, run one job that asks for the password. Agents only ever
+        ran the window headless. The file is the `tuxutil-x86_64-linux` artifact of the
+        newest CI run on `dev`.
+     2. Bring the Rust code to `main`, where it isn't yet, with the usual sync PR and
+        version bump, then follow "Releasing".
+     3. The release notes say that the binary is new and optional, that it needs x86_64
+        and glibc 2.35 (Ubuntu 22.04, Debian 12 or newer), how to start it (`chmod +x`),
+        and that the one-liner still starts the Python app.
+   - **(c) The switch, in one PR, only after (b) is out. Needs the owner's OK.**
+     - `run.sh`: download `releases/latest/download/tuxutil-x86_64-linux` and its
+       `.sha256`, check it, cache it, start it. Keep today's fallback to the cached copy
+       when offline. Delete the old `~/.cache/tuxutil/app` and `venv` (about 680 MB).
+     - `install.sh`: put that file at `~/.local/bin/tuxutil`, or build it from the
+       checkout with `--from-local`. Delete the old `~/.local/share/tuxutil/venv`. Keep
+       the name `tuxutil.desktop`: the window finds its icon by it.
+     - Both scripts: where the file can't run (ARM, musl distros such as Alpine, NixOS),
+       build from source with `cargo build --release --locked` (Rust 1.95 or newer and a
+       C compiler, never tried on those systems) or stop with a clear message.
+     - Move `apps.json`, `tweaks.json` and `isodl.json` out of `tuxutil/` (the
+       `include_str!` lines in `src/apps.rs`, `src/tweaks.rs`, `src/isodl.rs`). Reword
+       the Windows 11 note in `isodl.json`: the Rust window opens Microsoft's page in
+       the browser, so it doesn't take the file from there.
+     - Port the two Python tests that have no Rust twin: `tests/test_catalog.py` (rules
+       for the two catalogs) and `tests/test_run_sh.py` (offline copy, broken download).
+       Four tests in `tests/test_gui.py` have none either: closing during a job, during a
+       flash and during a root job, and the question before apps are removed.
+     - Remove the Python package, `tests/*.py`, `pyproject.toml` and the CI job `test`
+       (also in `ci-ok`). `Cargo.toml` is then the only place with the version.
+     - Text: README ("Start it", the Windows 11 download, the screenshots, "What has
+       been tested"), CONTRIBUTING "Build and test", and AGENTS.md (Architecture, Rust
+       port, Code style, Releasing: a merge into `main` then no longer ships by itself).
+
+     Done when `cargo test` is the only test suite and `ci-ok` is green.
 
 ## 7. Tests and CI carryover
 
@@ -305,9 +333,10 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
 - Same hard constraint: tests pass with no root, no real ISOs, no network, no block
   devices — fixtures and stub executables only.
 - CI: keep the existing Python matrix until cutover; add a stable-toolchain Rust job
-  running `cargo test` (plus `clippy -- -D warnings` and `fmt --check`); `ci-ok`
-  requires both jobs. Nothing here touches the owner's local toolchain — CI runners
-  only.
+  running `cargo test` (plus `clippy -- -D warnings` and `fmt --check`), and the job
+  `binary`, which builds the release file in Ubuntu 22.04 and starts it on Debian 12,
+  Fedora and Arch; `ci-ok` requires all of them. Nothing here touches the owner's local
+  toolchain — CI runners only.
 
 ## 8. Risks
 
@@ -331,7 +360,6 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
   existing unit tests; don't "simplify".
 - **Install/run model change** — `run.sh` currently downloads a source tarball and
   needs `python3`; after cutover it must fetch a prebuilt binary (release assets) or
-  build with cargo. Release flow in AGENTS.md (version bump in `pyproject.toml` +
-  `__init__.py`, tagging, `gh release create`) is updated to `Cargo.toml` + binary
-  assets in the cutover PR.
+  build with cargo. The release steps in AGENTS.md already cover the binary and its
+  checksum; the scripts change in phase 7 (c).
 - **Scope** — Linux-only, same as today; no Windows/macOS targets for the Rust port.

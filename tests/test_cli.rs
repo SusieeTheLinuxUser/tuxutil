@@ -199,3 +199,38 @@ fn failed_escalated_command_is_one_line_with_its_exit_code() {
         "{err}"
     );
 }
+
+/// Ctrl-C goes to the package manager as well, and that may first finish its work.
+/// The prompt must not come back while it still runs as root.
+#[test]
+fn ctrl_c_waits_for_the_package_manager() {
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let fx = Fixture::new("ctrlc");
+    fx.os_release("ID=debian\nPRETTY_NAME=\"Test Debian\"\n");
+    fx.stub(
+        "pkexec",
+        "trap '' INT; echo started; /bin/sleep 1; : > \"$0.finished\"",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tuxutil"))
+        .args(["doctor", "--install"])
+        .env("PATH", &fx.dir)
+        .env("DISPLAY", ":0") // desktop session: as_root picks pkexec
+        .env("TUXUTIL_RELEASES_URL", "http://127.0.0.1:1/")
+        .env("TUXUTIL_OS_RELEASE", fx.dir.join("os-release"))
+        .process_group(0) // a terminal's Ctrl-C signals the whole group
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(lines.any(|l| l.unwrap() == "started"));
+    let group = -(child.id() as i32);
+    assert_eq!(unsafe { libc::kill(group, libc::SIGINT) }, 0);
+    let status = child.wait().unwrap();
+    assert!(fx.dir.join("pkexec.finished").exists());
+    assert_eq!(status.code(), Some(130));
+    let err = stderr(&child.wait_with_output().unwrap());
+    assert!(err.ends_with("Interrupted.\n"), "{err}");
+}

@@ -483,9 +483,9 @@ fn disk_space_failure_removes_the_work_dir() {
     let iso = fx.dir.join("in.iso");
     let out_iso = fx.dir.join("out.iso");
     let file = std::fs::File::create(&iso).unwrap();
-    let avail = free_bytes(&fx.dir);
-    let logical = avail / 3 + 1024 * 1024;
-    file.set_len(logical).expect("sparse iso");
+    // A build needs three times the ISO's size, so this stays too big even when another
+    // program frees some space meanwhile.
+    file.set_len(free_bytes(&fx.dir)).expect("sparse iso");
     let out = fx.run_tools(&[
         "winiso",
         "build",
@@ -539,11 +539,7 @@ fn json_output_survives_a_closed_stdout_pipe() {
     // `tuxutil winiso options --json | head -n1` closes the pipe early. The
     // write then fails with EPIPE: outln! reports it and exits 1, while a
     // plain println! would panic with exit 101.
-    use std::os::unix::io::{FromRawFd, OwnedFd};
-    let mut fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let (read_end, write_end) = std::io::pipe().unwrap();
     drop(read_end); // no reader: the child's first stdout write gets EPIPE
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuxutil"));
     cmd.args(["winiso", "options", "--json"])
@@ -568,16 +564,12 @@ fn build_with_closed_stdout_still_removes_the_work_dir() {
     // outln! exits the process on EPIPE without unwinding, so DirGuard::drop
     // does not run; the atexit handler registered by build_in must remove the
     // multi-GB work dir anyway.
-    use std::os::unix::io::{FromRawFd, OwnedFd};
     let fx = Fixture::new("epipe-build");
     tool_stubs(&fx);
     let iso = fx.dir.join("in.iso");
     let out_iso = fx.dir.join("out.iso");
     std::fs::write(&iso, b"windows").unwrap();
-    let mut fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let (read_end, write_end) = std::io::pipe().unwrap();
     drop(read_end); // no reader: the first progress line gets EPIPE
     let mut path = fx.dir.as_os_str().to_os_string();
     path.push(":");

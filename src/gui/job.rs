@@ -162,7 +162,7 @@ fn spawn(
     base: &[String],
     args: &[String],
     env: &[(String, String)],
-    flash: bool,
+    kind: JobKind,
 ) -> io::Result<Child> {
     let mut cmd = Command::new(&base[0]);
     cmd.args(&base[1..])
@@ -170,11 +170,19 @@ fn spawn(
         .env_remove("TUXUTIL_PASSWORD")
         .env_remove("TUXUTIL_DOWNLOAD_URL")
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .stdin(if flash { Stdio::piped() } else { Stdio::null() })
+        .stdin(if kind == JobKind::Flash {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Own process group, so a cancel also stops the job's helpers (7z, xorriso, curl).
-        .process_group(0);
+        .stderr(Stdio::piped());
+    // Own process group, so a cancel also stops the job's helpers (7z, xorriso, curl).
+    // Not for jobs that become root: sudo and doas may ask for the password in the terminal
+    // TuxUtil was started from, and a background group is stopped the moment it tries.
+    if kind == JobKind::Normal {
+        cmd.process_group(0);
+    }
     #[cfg(test)]
     {
         crate::system::refuse_system_changers(&cmd);
@@ -190,7 +198,7 @@ fn spawn(
 
 pub type Answer = (i32, String, String);
 pub fn query(base: &[String], args: &[String]) -> Answer {
-    match spawn(base, args, &[], false).and_then(Child::wait_with_output) {
+    match spawn(base, args, &[], JobKind::Normal).and_then(Child::wait_with_output) {
         Ok(out) => (
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -262,7 +270,7 @@ impl Job {
         panel.progress = (0, format!("Starting {title}…"));
         panel.status = format!("Running: {title}…");
         panel.outcome = None;
-        let mut child = match spawn(base, &args, &env, kind == JobKind::Flash) {
+        let mut child = match spawn(base, &args, &env, kind) {
             Ok(child) => child,
             Err(e) => {
                 panel.append(e.to_string());
@@ -303,8 +311,9 @@ impl Job {
         }
     }
 
-    /// The child leads its own process group (see spawn). Until it is reaped it is at
-    /// least a zombie, so its pgid cannot be reused; after that nothing is signalled.
+    /// Normal jobs only: their child leads its own process group (see spawn). Until it is
+    /// reaped it is at least a zombie, so its pgid cannot be reused; after that nothing is
+    /// signalled.
     fn signal_group(&self, sig: i32) {
         if self.exited.is_some() {
             return;
@@ -449,6 +458,25 @@ mod tests {
         }
         assert_eq!(positional("-a"), "./-a");
         assert_eq!(positional("a"), "a");
+    }
+    #[test]
+    fn root_jobs_stay_in_the_terminals_process_group() {
+        // Otherwise sudo cannot ask for the password there and hangs, uncancellable.
+        let stub = Stub::new(
+            "group",
+            "read -r a b c d group e < /proc/$$/stat; echo $group",
+        );
+        let ours = unsafe { libc::getpgrp() }.to_string();
+        for (kind, stays) in [
+            (JobKind::Normal, false),
+            (JobKind::Root, true),
+            (JobKind::Flash, true),
+        ] {
+            let child = spawn(&stub.cli(), &[], &[], kind).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let group = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(group.trim() == ours, stays, "{group} {ours}");
+        }
     }
     #[test]
     fn stream_and_cancel() {

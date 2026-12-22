@@ -2,7 +2,7 @@
 //! listing/dry-run tests, driven through the compiled binary, plus real downloads
 //! from a fake HTTP server on 127.0.0.1 (never the internet).
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -23,6 +23,9 @@ fn run(args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
+        // Without these two, a test of the proxy itself would skip it.
+        "no_proxy",
+        "NO_PROXY",
     ] {
         cmd.env_remove(var);
     }
@@ -1123,5 +1126,54 @@ fn malformed_partial_responses_are_refused() {
         std::fs::read(dir.join("r.iso.part")).unwrap(),
         &data()[..20]
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_socks_proxy_from_the_environment_is_used() {
+    // Behind an SSH tunnel or Tor, ALL_PROXY=socks5h://... is often the only proxy variable set.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("socks5h://{}", listener.local_addr().unwrap());
+    let asked_for = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut hello = [0; 2]; // version, how many login methods follow
+        stream.read_exact(&mut hello).unwrap();
+        stream.read_exact(&mut vec![0; hello[1].into()]).unwrap();
+        stream.write_all(&[5, 0]).unwrap(); // no login needed
+        let mut connect = [0; 5]; // version, connect, 0, "a host name", its length
+        stream.read_exact(&mut connect).unwrap();
+        let mut host = vec![0; connect[4].into()];
+        stream.read_exact(&mut host).unwrap();
+        stream.read_exact(&mut [0; 2]).unwrap(); // port
+        stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap(); // connected
+        handle(stream, "");
+        String::from_utf8(host).unwrap()
+    });
+    let dir = scratch("socks");
+    let url = "http://iso.example.test/files/socks.iso";
+    let out = download(url, &dir, &[], &[("ALL_PROXY", &proxy)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(asked_for.join().unwrap(), "iso.example.test");
+    assert_eq!(std::fs::read(dir.join("socks.iso")).unwrap(), data());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_distros_certificate_store_is_read() {
+    // That is where a company or school puts its own CA. There is no TLS server here, so a store
+    // with nothing but a broken certificate stands in: it can only cause an error if it is read.
+    let dir = scratch("castore");
+    let store = dir.join("ca.pem");
+    let broken = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    std::fs::write(&store, broken).unwrap();
+    let url = format!("{}/files/castore.iso", server());
+    // cargo sets SSL_CERT_DIR for the tests it starts.
+    let env = [
+        ("SSL_CERT_FILE", store.to_str().unwrap()),
+        ("SSL_CERT_DIR", ""),
+    ];
+    let out = download(&url, &dir, &[], &env);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(stderr(&out).contains("builder error"), "{}", stderr(&out));
     let _ = std::fs::remove_dir_all(&dir);
 }

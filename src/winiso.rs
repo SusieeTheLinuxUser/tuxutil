@@ -397,6 +397,11 @@ fn io_err(err: std::io::Error) -> CliErr {
     die(err.to_string())
 }
 
+/// Like io_err, but says which file or folder it was about.
+fn path_err(path: &Path) -> impl Fn(std::io::Error) -> CliErr + '_ {
+    move |err| die(format!("{}: {err}", path.display()))
+}
+
 /// Python's html.escape(quote=True).
 fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -1323,7 +1328,8 @@ fn wim_update_lines(
     ));
     for (name, directory) in driver_names(driver_dirs) {
         lines.push(format!(
-            "add {} {}",
+            // A linked file or folder would be a dead link in the image.
+            "add --dereference {} {}",
             wim_quote(&directory),
             wim_quote(&format!("/Drivers/{name}"))
         ));
@@ -1538,15 +1544,19 @@ fn assert_under_limit(root: &Path) -> Result<(), CliErr> {
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> Result<(), CliErr> {
-    std::fs::create_dir_all(dst).map_err(io_err)?;
-    for entry in std::fs::read_dir(src).map_err(io_err)? {
+    std::fs::create_dir_all(dst).map_err(path_err(dst))?;
+    for entry in std::fs::read_dir(src).map_err(path_err(src))? {
         check_interrupt()?;
-        let entry = entry.map_err(io_err)?;
-        let to = dst.join(entry.file_name());
-        if entry.file_type().map_err(io_err)?.is_dir() {
-            copy_dir(&entry.path(), &to)?;
+        let entry = entry.map_err(path_err(src))?;
+        let (from, to) = (entry.path(), dst.join(entry.file_name()));
+        // Not entry.file_type(): a link to a folder is a folder here, as in Python.
+        if from.is_dir() {
+            copy_dir(&from, &to)?;
         } else {
-            std::fs::copy(entry.path(), &to).map_err(io_err)?;
+            std::fs::copy(&from, &to).map_err(|err| {
+                let (from, to) = (from.display(), to.display());
+                die(format!("cannot copy {from} to {to}: {err}"))
+            })?;
         }
     }
     Ok(())
@@ -1647,7 +1657,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn unique_dir(parent: &Path, prefix: &str) -> Result<PathBuf, CliErr> {
-    std::fs::create_dir_all(parent).map_err(io_err)?;
+    std::fs::create_dir_all(parent).map_err(path_err(parent))?;
     for n in 0..100 {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1657,7 +1667,7 @@ fn unique_dir(parent: &Path, prefix: &str) -> Result<PathBuf, CliErr> {
         match create_private_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(io_err(err)),
+            Err(err) => return Err(path_err(&dir)(err)),
         }
     }
     Err(die("could not create a work directory".to_string()))
@@ -1819,7 +1829,7 @@ pub fn build_iso(
         return Err(die(format!("Unknown compression: {}", opts.compression)));
     }
     if let Some(parent) = output_abs.parent() {
-        std::fs::create_dir_all(parent).map_err(io_err)?;
+        std::fs::create_dir_all(parent).map_err(path_err(parent))?;
     }
     let work = own_work_dir(work_dir, &output_abs)?;
     build_in(work, |work| {
@@ -2026,7 +2036,7 @@ fn do_build(
         None,
         &[],
     )?;
-    partial.commit().map_err(io_err)?;
+    partial.commit().map_err(path_err(output_path))?;
 
     system::progress(95, "Cleaning up...");
     let _ = std::fs::remove_dir_all(work_dir);
@@ -3025,7 +3035,7 @@ Default Language:       en-US
         let kept =
             wim_update_lines("/tmp/tuxutil-setup.ps1", &["/drv/net".into()], false).join("\n");
         assert!(!kept.contains("OneDrive"));
-        assert!(kept.contains("add /drv/net /Drivers/net"));
+        assert!(kept.contains("add --dereference /drv/net /Drivers/net"));
         let secret = "p<q>&secret";
         let joined = wim_export_argv("src.wim", 1, "out.esd", "solid")
             .unwrap()
@@ -3039,6 +3049,34 @@ Default Language:       en-US
                 .any(|l| l.contains("\"/home/u/My Drivers\"")
                     && l.contains("\"/Drivers/My Drivers\""))
         );
+    }
+
+    #[test]
+    fn driver_copy_follows_linked_folders_and_names_what_failed() {
+        let root = std::env::temp_dir().join(format!("tuxutil-winiso-drv-{}", uniq()));
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(root.join("drivers")).unwrap();
+        std::fs::write(root.join("real/net.inf"), "x").unwrap();
+        std::os::unix::fs::symlink("../real", root.join("drivers/net")).unwrap();
+        copy_dir(&root.join("drivers"), &root.join("copy")).unwrap();
+        assert!(root.join("copy/net/net.inf").is_file());
+
+        std::os::unix::fs::symlink("gone", root.join("drivers/old.sys")).unwrap();
+        let failed = [
+            (
+                copy_dir(&root.join("drivers"), &root.join("copy")),
+                "drivers/old.sys to ",
+            ),
+            (
+                unique_dir(&root.join("real/net.inf"), "w-").map(|_| ()),
+                "real/net.inf: ",
+            ),
+        ];
+        let _ = std::fs::remove_dir_all(&root);
+        for (result, name) in failed {
+            let text = format!("{:?}", result.unwrap_err());
+            assert!(text.contains(name), "{text}");
+        }
     }
 
     #[test]

@@ -243,7 +243,13 @@ fn run_namespace(cmd: &[String], extra_env: &[(&str, &str)]) -> Result<JobStatus
         return Ok(job_status(false, 0));
     }
     let mut command = Command::new(&cmd[0]);
-    command.args(&cmd[1..]).process_group(0);
+    // Not the terminal's stdin: this is a background group, so apt in the image would be
+    // stopped as soon as it touches the terminal, and the build would hang. Nothing in a
+    // build asks a question, and from the GUI there is no stdin either.
+    command
+        .args(&cmd[1..])
+        .process_group(0)
+        .stdin(std::process::Stdio::null());
     for (key, value) in extra_env {
         command.env(key, value);
     }
@@ -520,7 +526,8 @@ pub fn cmd_build(args: &BuildCli) -> Result<i32, CliErr> {
     let out = Path::new(&args.output);
     // Host tools such as `du` treat an operand that starts with "-" as an option.
     // An absolute scratch parent cannot, even when the output directory is `-work`.
-    let parent = absolute_dir(parent_dir(out));
+    // A link as output is followed: the build writes next to the file it points at.
+    let parent = absolute_dir(parent_dir(&resolve_out(out)));
     let iso_size = std::fs::metadata(&args.iso).map_err(io_err)?.len();
     let free = free_bytes(&parent)?;
     let need = bytes_needed(iso_size);

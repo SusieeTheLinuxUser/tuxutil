@@ -23,6 +23,9 @@ fn run(args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
+        // Without these two, a test of the proxy itself would skip it.
+        "no_proxy",
+        "NO_PROXY",
     ] {
         cmd.env_remove(var);
     }

@@ -1328,7 +1328,8 @@ fn wim_update_lines(
     ));
     for (name, directory) in driver_names(driver_dirs) {
         lines.push(format!(
-            "add {} {}",
+            // A linked file or folder would be a dead link in the image.
+            "add --dereference {} {}",
             wim_quote(&directory),
             wim_quote(&format!("/Drivers/{name}"))
         ));
@@ -3034,7 +3035,7 @@ Default Language:       en-US
         let kept =
             wim_update_lines("/tmp/tuxutil-setup.ps1", &["/drv/net".into()], false).join("\n");
         assert!(!kept.contains("OneDrive"));
-        assert!(kept.contains("add /drv/net /Drivers/net"));
+        assert!(kept.contains("add --dereference /drv/net /Drivers/net"));
         let secret = "p<q>&secret";
         let joined = wim_export_argv("src.wim", 1, "out.esd", "solid")
             .unwrap()

@@ -1735,9 +1735,12 @@ fn catch_interrupt() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| unsafe {
         let handler = on_interrupt as *const () as libc::sighandler_t;
-        // Stay immune when started that way (a script's background job).
-        if libc::signal(libc::SIGINT, handler) == libc::SIG_IGN {
-            libc::signal(libc::SIGINT, libc::SIG_IGN);
+        // SIGHUP: the terminal was closed.
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // Stay immune when started that way (nohup, a script's background job).
+            if libc::signal(sig, handler) == libc::SIG_IGN {
+                libc::signal(sig, libc::SIG_IGN);
+            }
         }
     });
 }

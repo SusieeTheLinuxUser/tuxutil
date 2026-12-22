@@ -628,10 +628,11 @@ fn spawn_group(fx: &Fixture, args: &[&str]) -> std::process::Child {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .process_group(0);
-    // `cargo test &` in a script starts us with SIGINT ignored, which is inherited.
+    // `cargo test &` or nohup starts us with these ignored, which is inherited.
     unsafe {
         cmd.pre_exec(|| {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
             Ok(())
         });
     }
@@ -639,9 +640,13 @@ fn spawn_group(fx: &Fixture, args: &[&str]) -> std::process::Child {
 }
 
 /// Cancel like the GUI does: SIGINT to the group, SIGKILL after 10 seconds.
-fn cancel(mut child: std::process::Child) -> Output {
+fn cancel(child: std::process::Child) -> Output {
+    cancel_with(child, libc::SIGINT)
+}
+
+fn cancel_with(mut child: std::process::Child, sig: i32) -> Output {
     let group = -(child.id() as i32);
-    unsafe { libc::kill(group, libc::SIGINT) };
+    unsafe { libc::kill(group, sig) };
     for _ in 0..200 {
         if child.try_wait().unwrap().is_some() {
             break;
@@ -685,9 +690,12 @@ exec sleep 60
     let build = ["winiso", "build", iso, "-o", out_iso.to_str().unwrap()];
     let info = ["winiso", "info", iso];
     // build works next to the output, info in $XDG_CACHE_HOME/tuxutil.
-    for (args, work_parent) in [
-        (&build[..], fx.dir.clone()),
-        (&info[..], fx.dir.join("tuxutil")),
+    // SIGHUP is what closing the terminal sends.
+    for (args, work_parent, sig) in [
+        (&build[..], fx.dir.clone(), libc::SIGINT),
+        (&build[..], fx.dir.clone(), libc::SIGHUP),
+        (&build[..], fx.dir.clone(), libc::SIGTERM),
+        (&info[..], fx.dir.join("tuxutil"), libc::SIGINT),
     ] {
         let _ = std::fs::remove_file(&marker);
         let child = spawn_group(&fx, args);
@@ -697,7 +705,7 @@ exec sleep 60
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        let out = cancel(child);
+        let out = cancel_with(child, sig);
         assert!(marker.exists(), "never extracted: {}", stderr(&out));
         assert_cancelled_cleanly(&out, &work_parent);
     }

@@ -11,7 +11,10 @@ use crate::system::{self, RunError};
 #[command(
     name = "tuxutil",
     about = "Winutil for Linux",
-    disable_version_flag = true
+    disable_version_flag = true,
+    // In every command, a repeated option keeps its last value, as in argparse.
+    // List options (--add-pkg, --drivers, ...) still add up.
+    args_override_self = true
 )]
 struct Cli {
     /// print commands instead of running them
@@ -170,10 +173,6 @@ enum LinuxisoCommands {
         json: bool,
     },
     /// build a customized ISO
-    ///
-    /// A repeated scalar flag keeps the last value, as argparse does.
-    /// `--add-pkg`, `--remove-pkg`, and `--kernel-arg` still accumulate.
-    #[command(args_override_self = true)]
     Build {
         iso: String,
         /// output ISO path
@@ -823,6 +822,29 @@ mod tests {
                 assert_eq!(label, "TWO");
             }
             _ => panic!("expected linuxiso build"),
+        }
+        let winiso = "tuxutil --dry-run --dry-run winiso build in.iso -o a.iso -o b.iso \
+             --locale en-GB --locale pl-PL --compact-os --compact-os \
+             --remove-apps A --remove-apps B --drivers x --drivers y";
+        match Cli::try_parse_from(winiso.split_whitespace())
+            .expect("winiso takes repeated options too")
+            .command
+        {
+            Some(Commands::Winiso {
+                command:
+                    Some(WinisoCommands::Build {
+                        output,
+                        locale,
+                        remove_apps,
+                        drivers,
+                        ..
+                    }),
+            }) => {
+                assert_eq!((output.as_str(), locale.as_str()), ("b.iso", "pl-PL"));
+                assert_eq!(remove_apps, Some(vec!["A".into(), "B".into()]));
+                assert_eq!(drivers, Some(vec!["x".into(), "y".into()]));
+            }
+            _ => panic!("expected winiso build"),
         }
         let omitted =
             Cli::try_parse_from(["tuxutil", "linuxiso", "build", "in.iso", "-o", "out.iso"]);

@@ -20,6 +20,9 @@ sha2 = "0.10"
 # isodl catalog patterns (the shared isodl.json holds regexes); the small, dependency-free engine.
 regex-lite = "0.1"
 
+[profile.release]
+strip = true # 25 MB -> 19 MB
+
 [lib]
 name = "tuxutil"
 path = "src/lib.rs"

@@ -388,14 +388,16 @@ def _validate_username(name: str):
 
 
 def _get_apps_to_remove(opts: BuildOptions) -> list:
-    if opts.remove_apps is not None:
-        return list(opts.remove_apps)
+    # An explicit list replaces the default one, and keep_apps wins over both:
+    # the GUI always sends its (prefilled) removal list along with the keeps.
+    remove = opts.remove_apps
+    if remove is None:
+        remove = [name for name, default in BLOAT_APPS if default]
     keep = {a.lower() for a in (opts.keep_apps or [])}
     # The setup script matches '*name*' as a substring of the package name, so a
     # kept package whose name contains a default entry would still be removed
     # by it (keeping Microsoft.MicrosoftTeams must also drop MicrosoftTeams).
-    return [name for name, default in BLOAT_APPS
-            if default and not any(name.lower() in k for k in keep)]
+    return [name for name in remove if not any(name.lower() in k for k in keep)]
 
 
 def _check_disk_space(work_dir: str, iso_path: str):

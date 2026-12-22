@@ -1779,8 +1779,9 @@ fn separator_at(body: &str) -> Option<usize> {
 
 /// Syslinux stores the menu timeout in tenths of a second. The product is a
 /// decimal in the config file, so it is widened past `i64` instead of panicking.
+/// `TIMEOUT 0` means "wait forever" there, so zero seconds becomes one tenth.
 fn syslinux_tenths(seconds: i64) -> String {
-    ((seconds as i128) * 10).to_string()
+    ((seconds as i128) * 10).max(1).to_string()
 }
 
 fn set_timeout(text: &str, seconds: i64, kind: &str) -> String {
@@ -3051,18 +3052,16 @@ fn unpack_erofs(image: &Path, dest: &Path) -> Result<(), CliErr> {
     Ok(())
 }
 
+/// Only the `Compression <name>` line. An image packed with a non-default level
+/// also gets an indented `compression-level 19` line, which is not a compressor.
 fn source_compression(report: &str) -> Option<String> {
-    let mut comp = None;
-    for line in report.lines() {
-        if line.to_lowercase().contains("compression") {
-            if let Some(tok) = line.split_whitespace().last() {
-                if !tok.is_empty() {
-                    comp = Some(tok.to_lowercase());
-                }
-            }
-        }
-    }
-    comp
+    report.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        words
+            .next()
+            .filter(|w| w.eq_ignore_ascii_case("compression"))?;
+        words.next().map(str::to_lowercase)
+    })
 }
 
 /// The source compressor comes from a successful `unsquashfs -s` only. A failed
@@ -4306,6 +4305,11 @@ mod tests {
     fn source_compression_guest_family_and_child_status() {
         assert_eq!(source_compression("Compression lz4\n"), Some("lz4".into()));
         assert_eq!(source_compression("Block size 131072\n"), None);
+        // `unsquashfs -s` on an image made with `-Xcompression-level 19`.
+        assert_eq!(
+            source_compression("Compression zstd\n\tcompression-level 19\nBlock size 131072\n"),
+            Some("zstd".into())
+        );
         // A failed probe or one without a compressor line is an error, not xz.
         assert!(squash_info_report(1, "").is_err());
         assert!(squash_info_report(0, "Block size 131072\n").is_err());
@@ -4325,6 +4329,9 @@ mod tests {
         let abs = absolute_dir(Path::new("-work"));
         assert!(abs.is_absolute());
         assert!(!abs.to_string_lossy().starts_with('-'));
+        // Zero seconds boots at once; syslinux reads `TIMEOUT 0` as "wait forever".
+        assert_eq!(set_timeout("TIMEOUT 50\n", 0, "syslinux"), "TIMEOUT 1\n");
+        assert_eq!(set_timeout("set timeout=5\n", 0, "grub"), "set timeout=0\n");
         assert_eq!(fat_timeout("::/EFI/BOOT/grub.cfg", Some(5)), Some(5));
         assert_eq!(fat_timeout("::/README.txt", Some(5)), None);
         let stopped = job_status(true, 0);
@@ -4521,7 +4528,7 @@ mod tests {
             }
         )
         .contains("TIMEOUT 50"));
-        assert_eq!(syslinux_tenths(0), "0");
+        assert_eq!(syslinux_tenths(0), "1"); // 0 would wait forever
         assert_eq!(
             syslinux_tenths(i64::MAX),
             ((i64::MAX as i128) * 10).to_string()

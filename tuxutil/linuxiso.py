@@ -510,7 +510,8 @@ def _append_cmdline(body, args):
 
 def _set_timeout(text, seconds, kind):
     if kind == "syslinux":
-        value = str(seconds * 10)  # syslinux TIMEOUT is in tenths of a second
+        # syslinux TIMEOUT is in tenths of a second, and 0 means "wait forever".
+        value = str(max(seconds * 10, 1))
         if re.search(r"(?im)^\s*timeout\s+\S+", text):
             return re.sub(r"(?im)^(\s*timeout\s+)\S+", rf"\g<1>{value}", text)
         return f"TIMEOUT {value}\n" + text
@@ -993,8 +994,9 @@ def _squash_info(image):
     comp, block = "xz", None
     for line in (result.stdout or "").splitlines():
         low = line.lower()
-        if "compression" in low:
-            comp = line.split()[-1].lower()
+        # Not the indented "compression-level 19" line of a non-default level.
+        if low.startswith("compression "):
+            comp = low.split()[1]
         if "block size" in low:
             token = line.split()[-1]
             if token.isdigit():

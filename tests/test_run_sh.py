@@ -18,7 +18,7 @@ class RunScriptTests(unittest.TestCase):
         self.tarball = pathlib.Path(self.temp.name) / "source.tar.gz"
         with tarfile.open(self.tarball, "w:gz") as archive:
             for path in ROOT.iterdir():
-                if path.name not in {".git", ".work", "__pycache__"}:
+                if path.name not in {".git", ".work", "__pycache__", "target"}:
                     archive.add(path, arcname=f"tuxutil-main/{path.name}")
 
     def tearDown(self):

@@ -3,6 +3,7 @@
 //! updates the install image, xorriso writes an El Torito ISO. No root, no mounts.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{json, Value};
 
@@ -435,7 +436,10 @@ fn win_run(
     stdin_text: Option<&str>,
     extra_env: &[(&str, &str)],
 ) -> Result<Output, CliErr> {
-    match system::run_opts(cmd, check, capture, stdin_text, extra_env) {
+    check_interrupt()?;
+    let result = system::run_opts(cmd, check, capture, stdin_text, extra_env);
+    check_interrupt()?;
+    match result {
         Ok(out) => Ok(out),
         Err(system::RunError::NotFound(name)) => Err(CliErr::Run(system::RunError::NotFound(name))),
         Err(system::RunError::Failed { code, cmd }) => Err(die(format!(
@@ -744,22 +748,25 @@ fn validate_username(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An explicit removal list replaces the default one, and `keep_apps` wins over
+/// both: the GUI always sends its (prefilled) removal list along with the keeps.
 fn get_apps_to_remove(opts: &BuildOptions) -> Vec<String> {
-    if let Some(apps) = &opts.remove_apps {
-        return apps.clone();
-    }
+    let remove = opts.remove_apps.clone().unwrap_or_else(|| {
+        BLOAT_APPS
+            .iter()
+            .filter(|(_, default)| *default)
+            .map(|(name, _)| (*name).to_string())
+            .collect()
+    });
     let keep: Vec<String> = opts
         .keep_apps
         .iter()
         .flatten()
         .map(|a| a.to_lowercase())
         .collect();
-    BLOAT_APPS
-        .iter()
-        .filter(|(name, default)| {
-            if !default {
-                return false;
-            }
+    remove
+        .into_iter()
+        .filter(|name| {
             let lower = name.to_lowercase();
             // The setup script matches '*name*' as a substring of the package
             // name, so a kept package whose name contains this entry would
@@ -767,7 +774,6 @@ fn get_apps_to_remove(opts: &BuildOptions) -> Vec<String> {
             // also drop the MicrosoftTeams entry).
             !keep.iter().any(|k| k.contains(&lower))
         })
-        .map(|(name, _)| (*name).to_string())
         .collect()
 }
 
@@ -1531,15 +1537,16 @@ fn assert_under_limit(root: &Path) -> Result<(), CliErr> {
     Ok(())
 }
 
-fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
+fn copy_dir(src: &Path, dst: &Path) -> Result<(), CliErr> {
+    std::fs::create_dir_all(dst).map_err(io_err)?;
+    for entry in std::fs::read_dir(src).map_err(io_err)? {
+        check_interrupt()?;
+        let entry = entry.map_err(io_err)?;
         let to = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        if entry.file_type().map_err(io_err)?.is_dir() {
             copy_dir(&entry.path(), &to)?;
         } else {
-            std::fs::copy(entry.path(), &to)?;
+            std::fs::copy(entry.path(), &to).map_err(io_err)?;
         }
     }
     Ok(())
@@ -1552,7 +1559,7 @@ fn stage_winpe_drivers(extract_dir: &Path, driver_dirs: &[String]) -> Result<(),
     let dest_root = extract_dir.join("$WinPEDriver$");
     std::fs::create_dir_all(&dest_root).map_err(io_err)?;
     for (name, directory) in driver_names(driver_dirs) {
-        copy_dir(Path::new(&directory), &dest_root.join(name)).map_err(io_err)?;
+        copy_dir(Path::new(&directory), &dest_root.join(name))?;
     }
     Ok(())
 }
@@ -1657,6 +1664,7 @@ fn unique_dir(parent: &Path, prefix: &str) -> Result<PathBuf, CliErr> {
 }
 
 fn get_editions(iso_path: &str) -> Result<Vec<Edition>, CliErr> {
+    catch_interrupt();
     let dest = unique_dir(&cache_dir(), "winiso-info-")?;
     let _guard = DirGuard::new(dest.clone());
     for name in ["sources/install.wim", "sources/install.esd"] {
@@ -1713,6 +1721,39 @@ extern "C" fn remove_work_dir_at_exit() {
     }
 }
 
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_sig: i32) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+/// Ctrl+C and the GUI's Cancel send SIGINT to the whole process group. Dying on
+/// it would skip DirGuard and AtomicOutput and leave gigabytes behind, so it is
+/// only recorded: the running tool still dies (exec resets the handler), and
+/// check_interrupt then stops the job through the normal error path.
+fn catch_interrupt() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| unsafe {
+        let handler = on_interrupt as *const () as libc::sighandler_t;
+        // SIGHUP: the terminal was closed.
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // Stay immune when started that way (nohup, a script's background job).
+            if libc::signal(sig, handler) == libc::SIG_IGN {
+                libc::signal(sig, libc::SIG_IGN);
+            }
+        }
+    });
+}
+
+/// ponytail: checked around tools and between copied files, so one huge driver
+/// file still finishes first.
+fn check_interrupt() -> Result<(), CliErr> {
+    if INTERRUPTED.load(Ordering::Relaxed) {
+        return Err(die("Interrupted."));
+    }
+    Ok(())
+}
+
 /// Removes `work` on drop, including when a later step returns early — and on
 /// process::exit (closed stdout), via the atexit handler.
 fn build_in(work: PathBuf, body: impl FnOnce(&Path) -> Result<(), CliErr>) -> Result<(), CliErr> {
@@ -1720,6 +1761,7 @@ fn build_in(work: PathBuf, body: impl FnOnce(&Path) -> Result<(), CliErr>) -> Re
     REGISTER.call_once(|| unsafe {
         libc::atexit(remove_work_dir_at_exit);
     });
+    catch_interrupt();
     if let Ok(mut slot) = EXIT_WORK_DIR.lock() {
         *slot = Some(work.clone());
     }
@@ -1945,7 +1987,15 @@ fn do_build(
     };
     crate::outln!("Install image: {name} (source image bytes before split/move: {size})");
 
-    system::progress(68, "Writing autounattend.xml...");
+    // Before autounattend.xml: a build killed during this long copy must not
+    // leave the account password behind in the work dir.
+    if let Some(dirs) = &opts.driver_dirs {
+        if !dirs.is_empty() {
+            system::progress(68, "Copying drivers to $WinPEDriver$...");
+            stage_winpe_drivers(&extract_dir, dirs)?;
+        }
+    }
+    system::progress(70, "Writing autounattend.xml...");
     let xml_path = extract_dir.join("autounattend.xml");
     write_crlf(&xml_path, &generate_autounattend(&edition, opts), false)?;
     if !edition.edition_id.is_empty() {
@@ -1958,12 +2008,6 @@ fn do_build(
             ),
         )
         .map_err(io_err)?;
-    }
-    if let Some(dirs) = &opts.driver_dirs {
-        if !dirs.is_empty() {
-            system::progress(70, "Copying drivers to $WinPEDriver$...");
-            stage_winpe_drivers(&extract_dir, dirs)?;
-        }
     }
     assert_under_limit(&extract_dir)?;
     let (bios, _uefi, uefi_rel) = choose_boot_files(&extract_dir).map_err(die)?;
@@ -2564,6 +2608,12 @@ Default Language:       en-US
             ..BuildOptions::default()
         };
         assert_eq!(get_apps_to_remove(&explicit), ["MyApp1", "MyApp2"]);
+        // What the GUI sends: the whole removal list plus the apps to keep.
+        let both = BuildOptions {
+            keep_apps: Some(vec!["myapp1".into()]),
+            ..explicit
+        };
+        assert_eq!(get_apps_to_remove(&both), ["MyApp2"]);
         let keep = BuildOptions {
             keep_apps: Some(vec!["Microsoft.BingNews".into()]),
             ..BuildOptions::default()

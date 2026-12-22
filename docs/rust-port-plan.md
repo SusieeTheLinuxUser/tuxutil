@@ -306,11 +306,13 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
        the browser, so it doesn't take the file from there.
      - Port the two Python tests that have no Rust twin: `tests/test_catalog.py` (rules
        for the two catalogs) and `tests/test_run_sh.py` (offline copy, broken download).
+       Four tests in `tests/test_gui.py` have none either: closing during a job, during a
+       flash and during a root job, and the question before apps are removed.
      - Remove the Python package, `tests/*.py`, `pyproject.toml` and the CI job `test`
        (also in `ci-ok`). `Cargo.toml` is then the only place with the version.
      - Text: README ("Start it", the Windows 11 download, the screenshots, "What has
-       been tested"), CONTRIBUTING "Build and test", and AGENTS.md (Architecture, Code
-       style, Releasing: a merge into `main` then no longer ships by itself).
+       been tested"), CONTRIBUTING "Build and test", and AGENTS.md (Architecture, Rust
+       port, Code style, Releasing: a merge into `main` then no longer ships by itself).
 
      Done when `cargo test` is the only test suite and `ci-ok` is green.
 

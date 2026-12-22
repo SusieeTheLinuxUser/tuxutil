@@ -78,10 +78,10 @@ Agents run on the owner's daily PC, often unattended.
   ```sh
   git fetch origin
   run=$(gh run list --workflow CI --branch main --commit "$(git rev-parse origin/main)" --json databaseId -q '.[0].databaseId')
-  gh run download "$run" -n tuxutil-x86_64-linux -D dist
-  (cd dist && sha256sum -c tuxutil-x86_64-linux.sha256 && chmod +x tuxutil-x86_64-linux && ./tuxutil-x86_64-linux --version)
+  rm -rf dist && gh run download "${run:?no CI run for this commit}" -n tuxutil-x86_64-linux -D dist &&
+    (cd dist && sha256sum -c tuxutil-x86_64-linux.sha256 && chmod +x tuxutil-x86_64-linux && ./tuxutil-x86_64-linux --version)
   ```
-  GitHub keeps that download for 90 days.
+  It must end with the new version number. GitHub keeps that download for 90 days.
 - Then tag `main` (`git tag -a vX.Y.Z -m vX.Y.Z origin/main`), push the tag, and publish both files with short user-facing notes in the same style as the last release (the `curl … run.sh | sh` line, "New in this release", "Not tested yet"):
   ```sh
   gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file notes.md dist/tuxutil-x86_64-linux dist/tuxutil-x86_64-linux.sha256

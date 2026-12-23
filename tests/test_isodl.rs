@@ -370,6 +370,11 @@ fn sha(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// The files that /appears.iso and /swapped.iso change. The tests name them here and not in
+/// the link, because any program on this computer can send the server a link.
+static APPEARS: OnceLock<PathBuf> = OnceLock::new();
+static SWAPPED: OnceLock<PathBuf> = OnceLock::new();
+
 /// Every request the server saw, as "PATH RANGE" ("-" without a Range header).
 fn requests() -> &'static Mutex<Vec<String>> {
     static LOG: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -509,16 +514,14 @@ fn handle(mut stream: TcpStream, base: &str) {
             )
         }
         "/files/distro-2.iso.sha256" => return text(&mut stream, format!("{hash}  distro-2.iso\n")),
+        // While these two download, something happens to a file on this side.
+        "/appears.iso" => std::fs::write(APPEARS.get().unwrap(), "mine").unwrap(),
+        "/swapped.iso" => {
+            let part = SWAPPED.get().unwrap();
+            std::fs::remove_file(part).unwrap();
+            std::os::unix::fs::symlink(part.with_file_name("keep.txt"), part).unwrap();
+        }
         _ => {}
-    }
-    // While these two download, something happens to the files on this side. The rest of
-    // the link is the path of the file.
-    if let Some(iso) = path.strip_prefix("/appears") {
-        std::fs::write(iso, "mine").unwrap();
-    }
-    if let Some(part) = path.strip_prefix("/swapped") {
-        std::fs::remove_file(part).unwrap();
-        std::os::unix::fs::symlink(Path::new(part).with_file_name("keep.txt"), part).unwrap();
     }
     if path.ends_with("/SUMS") {
         return respond(
@@ -735,7 +738,8 @@ fn resume_works_and_a_server_ignoring_range_starts_over() {
 fn a_file_that_appears_during_the_download_is_not_replaced() {
     let dir = scratch("appears");
     let iso = dir.join("a.iso");
-    let url = format!("{}/appears{}", server(), iso.display());
+    APPEARS.set(iso.clone()).unwrap();
+    let url = format!("{}/appears.iso", server());
     let out = run(&["iso", "download", &url, "-o", iso.to_str().unwrap()], &[]);
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     assert!(
@@ -756,7 +760,8 @@ fn a_part_swapped_during_the_download_is_never_saved() {
     let dir = scratch("swapped");
     std::fs::write(dir.join("keep.txt"), "keep this").unwrap();
     let (iso, part) = (dir.join("a.iso"), dir.join("a.iso.part"));
-    let url = format!("{}/swapped{}", server(), part.display());
+    SWAPPED.set(part).unwrap();
+    let url = format!("{}/swapped.iso", server());
     let out = run(&["iso", "download", &url, "-o", iso.to_str().unwrap()], &[]);
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     assert!(

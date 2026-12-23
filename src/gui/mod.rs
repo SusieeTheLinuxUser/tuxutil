@@ -182,7 +182,10 @@ impl App {
             return;
         };
         let (owner, mut job) = cx.active.take().unwrap();
-        self.closing = false;
+        // The question goes away with the job. If the window was minimized, nobody saw it.
+        if std::mem::take(&mut self.closing) {
+            cx.panel.status += ". The window stayed open for this job. You can close it now.";
+        }
         let current = cx.tab;
         cx.tab = owner;
         if flashing {
@@ -637,6 +640,8 @@ mod tests {
             let stopped = kind == JobKind::Normal;
             assert_eq!(stub.log().ends_with("cleaned up\n"), stopped);
             assert_eq!(told_window(&h, ViewportCommand::Close), stopped);
+            // Nobody answered the question in time, so the window still says why it is open.
+            assert!(stopped || h.query_by_label_contains("stayed open").is_some());
         }
     }
 }

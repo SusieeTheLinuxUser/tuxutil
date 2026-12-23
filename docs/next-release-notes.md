@@ -6,7 +6,7 @@ curl -fsSL https://raw.githubusercontent.com/SusieeTheLinuxUser/tuxutil/main/run
 
 **New in this release**
 - USB flashing: a drive that is in use now says where, such as "mounted at /run/media/you/BACKUP". TuxUtil warns that everything on it will be erased, and no longer picks it for you. A drive that is plugged in but not opened can still be picked, so always check the name and size.
-- USB flashing: if the stick or memory card was swapped after you picked it, nothing is written, even when the new one is the same model and size. On Linux kernels older than 5.15 (October 2021) TuxUtil can't always tell those two apart, so check the drive again before you start.
+- USB flashing: right before it writes, TuxUtil checks that the stick or memory card is still the one you picked. If it was swapped, nothing is written, even when the new one is the same model and size. On Linux kernels older than 5.15 (October 2021) TuxUtil can't always tell those two apart, so check the drive again before you start.
 - Updates, installs, removals and tweaks can no longer be cancelled halfway, and the window stays open until they finish. Stopping them could leave your system half-updated, so don't close the terminal you started TuxUtil from either.
 - Removing apps asks first, and lists the apps.
 - Windows ISO: "Apps to Keep" now wins over "Apps to Remove". Before, those apps were removed anyway. Use the names from the removal list, such as `MSTeams`.

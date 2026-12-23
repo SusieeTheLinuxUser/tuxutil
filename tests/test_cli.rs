@@ -3,6 +3,8 @@
 //! No root, no network, no real tools: stub executables on PATH and fixture
 //! os-release files via TUXUTIL_OS_RELEASE only.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -33,13 +35,7 @@ impl Fixture {
 
     /// An executable stub named `name` with the given shell body.
     fn stub(&self, name: &str, body: &str) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = self.dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        common::write_stub(&self.dir, name, body);
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -122,7 +118,7 @@ fn doctor_json_shape() {
     assert_eq!(v["family"], "debian");
     let missing = v["missing"].as_array().unwrap();
     assert!(missing.iter().any(|m| m == "xorriso"), "{missing:?}");
-    assert_eq!(v["tuxutil"]["version"], "0.2.7");
+    assert_eq!(v["tuxutil"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["tuxutil"]["update_available"], false);
     assert_eq!(v["tuxutil"]["latest"], serde_json::Value::Null);
 }
@@ -140,7 +136,11 @@ fn doctor_text_output() {
         "{text}"
     );
     assert!(
-        text.contains("tuxutil 0.2.7 (couldn't check for updates)"),
+        text.contains(concat!(
+            "tuxutil ",
+            env!("CARGO_PKG_VERSION"),
+            " (couldn't check for updates)"
+        )),
         "{text}"
     );
 }
@@ -213,17 +213,16 @@ fn ctrl_c_waits_for_the_package_manager() {
         "pkexec",
         "trap '' INT; echo started; /bin/sleep 1; : > \"$0.finished\"",
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tuxutil"))
-        .args(["doctor", "--install"])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuxutil"));
+    cmd.args(["doctor", "--install"])
         .env("PATH", &fx.dir)
         .env("DISPLAY", ":0") // desktop session: as_root picks pkexec
         .env("TUXUTIL_RELEASES_URL", "http://127.0.0.1:1/")
         .env("TUXUTIL_OS_RELEASE", fx.dir.join("os-release"))
         .process_group(0) // a terminal's Ctrl-C signals the whole group
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let mut child = common::allow_cancel(&mut cmd).spawn().unwrap();
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
     assert!(lines.any(|l| l.unwrap() == "started"));
     let group = -(child.id() as i32);

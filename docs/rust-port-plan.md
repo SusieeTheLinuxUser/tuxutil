@@ -169,8 +169,8 @@ src/
     iso_builder.rs       # shared winiso/linuxiso tab (download row with browser handoff)
     flash.rs             # Flash USB tab
 tests/                   # integration tests driving the compiled binary (CARGO_BIN_EXE_tuxutil)
-  test_system.rs  test_apps.rs  test_tweaks.rs  test_tweak_scripts.rs  test_winiso.rs  test_linuxiso.rs
-  test_flash.rs  test_isodl.rs  test_selfupdate.rs  test_cli.rs
+  test_system.rs  test_apps.rs  test_tweaks.rs  test_tweak_scripts.rs  test_catalog.rs  test_winiso.rs
+  test_linuxiso.rs  test_flash.rs  test_flash_write.rs  test_isodl.rs  test_cli.rs  common/
 install.sh  run.sh       # reworked at cutover (see phase 7)
 ```
 
@@ -282,14 +282,14 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
      checksum, and the CI job `binary` builds that file without publishing it.
    - **(b) First release with the binary. Needs the owner's OK.**
      1. Someone opens the binary on a real desktop first: click through the tabs, pick a
-        file, copy and paste, run one job that asks for the password. Agents only ever
+        file, copy and paste, run one job that asks for the password. Minimize the window
+        during that job and close it from the taskbar: it must stay open. Agents only ever
         ran the window headless. The file is the `tuxutil-x86_64-linux` artifact of the
         newest CI run on `dev`.
-     2. Bring the Rust code to `main`, where it isn't yet, with the usual sync PR and
-        version bump, then follow "Releasing".
-     3. The release notes say that the binary is new and optional, that it needs x86_64
-        and glibc 2.35 (Ubuntu 22.04, Debian 12 or newer), how to start it (`chmod +x`),
-        and that the one-liner still starts the Python app.
+     2. Sync `dev` to `main` with the version bump, then follow "Releasing". That brings
+        the Rust code to `main`, if an earlier release didn't. On its own it changes
+        nothing for users: `run.sh` and `install.sh` still start the Python app.
+     3. The release notes are drafted in [next-release-notes.md](next-release-notes.md).
    - **(c) The switch, in one PR, only after (b) is out. Needs the owner's OK.**
      - `run.sh`: download `releases/latest/download/tuxutil-x86_64-linux` and its
        `.sha256`, check it, cache it, start it. Keep today's fallback to the cached copy
@@ -299,15 +299,26 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
        the name `tuxutil.desktop`: the window finds its icon by it.
      - Both scripts: where the file can't run (ARM, musl distros such as Alpine, NixOS),
        build from source with `cargo build --release --locked` (Rust 1.95 or newer and a
-       C compiler, never tried on those systems) or stop with a clear message.
+       C compiler) or stop with a clear message. Tried in containers on 2026-12-22, as
+       debug builds: Alpine 3.25 with its own `cargo` package builds it and the window
+       opens; for 64-bit ARM it was cross-built, and `--version` and `doctor` run. Rust
+       from rustup makes a static program on musl by default. That can't load libraries
+       at run time, which the window needs, so set
+       `RUSTFLAGS="-C target-feature=-crt-static"` there. NixOS was not tried.
      - Move `apps.json`, `tweaks.json` and `isodl.json` out of `tuxutil/` (the
        `include_str!` lines in `src/apps.rs`, `src/tweaks.rs`, `src/isodl.rs`). Reword
        the Windows 11 note in `isodl.json`: the Rust window opens Microsoft's page in
        the browser, so it doesn't take the file from there.
-     - Port the two Python tests that have no Rust twin: `tests/test_catalog.py` (rules
-       for the two catalogs) and `tests/test_run_sh.py` (offline copy, broken download).
-       Four tests in `tests/test_gui.py` have none either: closing during a job, during a
-       flash and during a root job, and the question before apps are removed.
+     - Port `tests/test_run_sh.py` (offline copy, broken download), the only Python test
+       file without a Rust twin. In the other files 48 checks have none, or only half
+       of one; PR #93 lists them. First the ones that guard people's data:
+       `test_gui_passes_dry_run_to_the_cli`,
+       `test_cmd_write_hands_the_picked_disk_to_the_root_side`,
+       `test_backing_partition_refused_at_the_write_recheck`,
+       `test_loop_backing_blocks_every_disk`,
+       `test_file_created_during_the_download_is_not_replaced` and `test_valid_xml`.
+       `test_copy_and_verify_on_image_file` has a twin that only runs with
+       `TUXUTIL_FLASH_REAL_FAT_TEST=1`: let CI set that.
      - Remove the Python package, `tests/*.py`, `pyproject.toml` and the CI job `test`
        (also in `ci-ok`). `Cargo.toml` is then the only place with the version.
      - Text: README ("Start it", the Windows 11 download, the screenshots, "What has

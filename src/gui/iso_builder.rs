@@ -566,12 +566,8 @@ impl IsoBuilderTab {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::tests::{settle, Stub};
-    use crate::gui::App;
-    use egui_kittest::{
-        kittest::{NodeT, Queryable},
-        Harness,
-    };
+    use crate::gui::tests::{settle, window, Stub};
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     fn test_cx() -> Cx {
         Cx {
@@ -779,10 +775,7 @@ mod tests {
             "iso download") echo '@saved /tmp/dl.iso' ;;
         esac"#,
         );
-        let mut h = Harness::builder().with_size([1000., 720.]).build_ui_state(
-            |ui, app: &mut App| app.draw(ui),
-            App::new(stub.cli(), stub.cli()),
-        );
+        let mut h = window(&stub);
         settle(&mut h);
         h.get_by_label("Windows ISO").click();
         settle(&mut h);

@@ -13,3 +13,7 @@ pub mod selfupdate;
 pub mod system;
 pub mod tweaks;
 pub mod winiso;
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_common;

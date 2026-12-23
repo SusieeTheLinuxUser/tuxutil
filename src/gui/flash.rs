@@ -226,14 +226,8 @@ impl FlashTab {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::{
-        tests::{settle, Stub},
-        App,
-    };
-    use egui_kittest::{
-        kittest::{NodeT, Queryable},
-        Harness,
-    };
+    use crate::gui::tests::{settle, window, Stub};
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     fn listed(rows: &str) -> FlashTab {
         let mut tab = FlashTab::new();
@@ -325,11 +319,8 @@ mod tests {
         );
         let image = format!("{}.iso", stub.cli()[0]);
         std::fs::write(&image, b"test").unwrap();
-        let mut app = App::new(stub.cli(), stub.cli());
-        app.flash.set_image(format!(" {image} "));
-        let mut h = Harness::builder()
-            .with_size([1000., 720.])
-            .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
+        let mut h = window(&stub);
+        h.state_mut().flash.set_image(format!(" {image} "));
         settle(&mut h);
         h.get_by_label("Flash USB").click();
         settle(&mut h);

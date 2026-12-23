@@ -69,7 +69,7 @@ This is what the result looks like, installed in a VM:
 3. Add or remove packages, copy in your own files, add a first-boot script, or set the hostname and kernel arguments.
 4. Press **Build ISO**.
 
-No root needed, as long as user namespaces, `/etc/subuid`, `/etc/subgid`, `newuidmap` and `newgidmap` are set up.
+No root needed, as long as user namespaces, `/etc/subuid`, `/etc/subgid`, `newuidmap` and `newgidmap` are set up. It needs util-linux 2.38 and squashfs-tools 4.6 or newer, so most ISOs can't be built on Ubuntu 22.04, Linux Mint 21 or Debian 12.
 
 Adding or removing packages runs the ISO's own package manager and scripts with access to your user's files, so only do it on ISOs you trust.
 

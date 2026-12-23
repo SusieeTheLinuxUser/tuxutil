@@ -1,6 +1,8 @@
 //! `winiso info/options/build` through the compiled binary.
 //! External tools are stub executables on PATH. No root, no real ISO, no network.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -24,10 +26,7 @@ impl Fixture {
     }
 
     fn stub(&self, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let path = self.dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_stub(&self.dir, name, body);
     }
 
     /// `system_path` keeps /usr/bin visible so a stub can call mkdir and head.
@@ -620,15 +619,7 @@ fn spawn_group(fx: &Fixture, args: &[&str]) -> std::process::Child {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .process_group(0);
-    // `cargo test &` or nohup starts us with these ignored, which is inherited.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGHUP, libc::SIG_DFL);
-            Ok(())
-        });
-    }
-    cmd.spawn().expect("run tuxutil")
+    common::allow_cancel(&mut cmd).spawn().expect("run tuxutil")
 }
 
 /// Cancel like the GUI does: SIGINT to the group, SIGKILL after 10 seconds.

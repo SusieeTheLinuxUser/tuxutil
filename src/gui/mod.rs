@@ -182,7 +182,10 @@ impl App {
             return;
         };
         let (owner, mut job) = cx.active.take().unwrap();
-        self.closing = false;
+        // The question goes away with the job. If the window was minimized, nobody saw it.
+        if std::mem::take(&mut self.closing) {
+            cx.panel.status += ". The window stayed open for this job. You can close it now.";
+        }
         let current = cx.tab;
         cx.tab = owner;
         if flashing {
@@ -211,20 +214,10 @@ impl App {
         cx.tab = current;
     }
 
-    fn close_request(&mut self, ctx: &egui::Context) {
-        let Some((_, job)) = &mut self.cx.active else {
-            if self.close_when_idle {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+    fn close_question(&mut self, ctx: &egui::Context) {
+        let Some((_, job)) = self.cx.active.as_mut().filter(|_| self.closing) else {
             return;
         };
-        if ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.closing = true;
-        }
-        if !self.closing {
-            return;
-        }
         let kind = job.kind;
         let modal = egui::Modal::new(egui::Id::unique("close")).show(ctx, |ui| {
             match kind {
@@ -245,7 +238,7 @@ impl App {
                 self.closing = false;
             }
             // Cancel, not drop: the UI keeps painting while the job cleans up (poll kills
-            // it after KILL_AFTER), then the line at the top closes the window.
+            // it after KILL_AFTER), then logic closes the window.
             if kind == JobKind::Normal && !self.close_when_idle && ui.button("Yes").clicked() {
                 job.cancel();
                 self.close_when_idle = true;
@@ -257,8 +250,7 @@ impl App {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
-        self.poll();
-        self.close_request(ui.ctx());
+        self.close_question(ui.ctx());
         let cx = &mut self.cx;
         egui::Panel::left("sidebar")
             .exact_size(165.)
@@ -307,12 +299,25 @@ impl App {
                 Tab::Flash => self.flash.ui(ui, cx),
             });
         });
-        if cx.job_running() || !cx.pending.is_empty() {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
-        }
     }
 }
 impl eframe::App for App {
+    // Runs before every ui, and alone while the window is minimized or covered. Closing it
+    // from the taskbar must not cut a job off then either.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll();
+        if self.cx.job_running() || !self.cx.pending.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if !self.cx.job_running() {
+            if self.close_when_idle {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing = true;
+        }
+    }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.draw(ui);
     }
@@ -383,7 +388,12 @@ fn ok_color(ui: &egui::Ui) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::{kittest::Queryable, Harness};
+    use eframe::App as _;
+    use egui::{accesskit::Role, ViewportCommand, ViewportId};
+    use egui_kittest::{
+        kittest::{NodeT, Queryable},
+        Harness,
+    };
     use std::{fs, path::PathBuf, time::Instant};
 
     pub(super) struct Stub(PathBuf);
@@ -406,7 +416,7 @@ mod tests {
                 ""
             };
             let body = format!("printf '%s\\n' \"$*\" >> \"$0.log\"\n{url_line}{body}");
-            crate::system::tests::write_stub(&dir, "stub", &body);
+            crate::test_common::write_stub(&dir, "stub", &body);
             Self(dir)
         }
         pub fn cli(&self) -> Vec<String> {
@@ -422,16 +432,33 @@ mod tests {
         }
     }
 
+    pub(super) fn window(stub: &Stub) -> Harness<'static, App> {
+        let mut frame = eframe::Frame::_new_kittest();
+        Harness::builder().with_size([1000., 720.]).build_ui_state(
+            move |ui, app: &mut App| {
+                app.logic(ui.ctx(), &mut frame);
+                app.ui(ui, &mut frame);
+            },
+            App::new(stub.cli(), stub.cli()),
+        )
+    }
+
     pub(super) fn settle(h: &mut Harness<'_, App>) {
-        let start = Instant::now();
         h.run_steps(3);
-        while h.state().cx.job_running() || !h.state().cx.pending.is_empty() {
+        step_until(h, |app| !app.cx.job_running() && app.cx.pending.is_empty());
+        h.run_steps(3);
+    }
+
+    fn step_until(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !done(h.state()) {
             // Only here to stop a hang. A very busy PC once needed more than 5 seconds.
             assert!(start.elapsed() < Duration::from_secs(30));
             thread::sleep(Duration::from_millis(5));
             h.step();
+            // Closing now would cut the job off.
+            assert!(!h.state().cx.job_running() || !told_window(h, ViewportCommand::Close));
         }
-        h.run_steps(3);
     }
 
     #[test]
@@ -444,10 +471,7 @@ mod tests {
             "apps install") test -e "$0.again" || { : > "$0.again"; exit 1; } ;; # fails once
         esac"#,
         );
-        let mut h = Harness::builder().with_size([1000., 720.]).build_ui_state(
-            |ui, app: &mut App| app.draw(ui),
-            App::new(stub.cli(), stub.cli()),
-        );
+        let mut h = window(&stub);
         settle(&mut h);
         // The tick survives the failed install and is gone after the one that worked,
         // so the third click has nothing to do.
@@ -461,6 +485,10 @@ mod tests {
             "Install Selected",
         ] {
             h.get_by_label(label).click();
+            h.step();
+            if let Some((_, job)) = &h.state().cx.active {
+                assert!(job.kind == JobKind::Root); // so it can't be cancelled halfway
+            }
             settle(&mut h);
         }
         assert_eq!(
@@ -468,5 +496,152 @@ mod tests {
             "doctor --json\nupdate\napps list --json\n".to_owned()
                 + &"apps install p\napps list --json\n".repeat(2)
         );
+    }
+
+    #[test]
+    fn removing_apps_asks_first() {
+        let stub = Stub::new(
+            "remove",
+            r#"case "$1 $2" in
+            "doctor --json") echo '{}' ;;
+            "apps list") echo '[{"name":"Player","id":"p","available":true},{"name":"Editor","id":"e","available":true}]' ;;
+        esac"#,
+        );
+        let mut h = window(&stub);
+        settle(&mut h);
+        for label in ["Apps", "Player (p)", "Remove Selected"] {
+            h.get_by_label(label).click();
+            settle(&mut h);
+        }
+        // It lists the ticked app and no other.
+        let question = "Remove these apps?\n\n• Player\n\n";
+        h.get_by_label_contains(question);
+        h.get_by_role_and_label(Role::Button, "No").click();
+        settle(&mut h);
+        assert!(h.query_by_label_contains(question).is_none());
+        assert!(!stub.log().contains("remove"));
+
+        h.get_by_label("Remove Selected").click();
+        settle(&mut h);
+        h.get_by_role_and_label(Role::Button, "Yes").click();
+        h.step();
+        let (_, job) = h.state().cx.active.as_ref().unwrap();
+        assert!(job.kind == JobKind::Root);
+        settle(&mut h);
+        assert!(stub.log().ends_with("apps remove p\napps list --json\n"));
+    }
+
+    #[test]
+    fn cancelling_a_flash() {
+        for (code, status) in [(1, "Work cancelled"), (0, "Work completed successfully")] {
+            // Cancel only closes its input. A signal would end it before it writes "ended".
+            let stub = Stub::new(
+                "cancel",
+                &format!(
+                    r#"
+                test "$1" = work || exit 0
+                : > "$0.busy"
+                read -r line
+                /bin/sleep 0.1
+                echo ended >> "$0.log"
+                exit {code}"#
+                ),
+            );
+            let mut h = window(&stub);
+            settle(&mut h);
+            start_work(&mut h, &stub, JobKind::Flash);
+            h.get_by_label("Cancel").click();
+            settle(&mut h);
+            assert!(stub.log().contains("work\nended\n"));
+            assert_eq!(h.state().cx.panel.status, status);
+        }
+    }
+
+    /// Start `stub work` and wait until it runs.
+    fn start_work(h: &mut Harness<'_, App>, stub: &Stub, kind: JobKind) {
+        h.state_mut().cx.start_job(JobSpec {
+            args: vec!["work".into()],
+            title: "Work".into(),
+            kind,
+            env: vec![],
+            on_success: Success::None,
+        });
+        step_until(h, |_| stub.0.join("stub.busy").exists());
+        h.run_steps(3);
+    }
+
+    fn told_window(h: &Harness<'_, App>, command: ViewportCommand) -> bool {
+        h.output().viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&command)
+    }
+
+    /// Close the window. True if the app keeps it open.
+    fn close(h: &mut Harness<'_, App>, minimized: bool) -> bool {
+        let mut input = h.input().clone();
+        let window = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+        window.events.push(egui::ViewportEvent::Close);
+        if minimized {
+            let mut frame = eframe::Frame::_new_kittest();
+            let ctx = h.ctx.clone();
+            let out = ctx.run_logic(&input, |ctx| h.state_mut().logic(ctx, &mut frame));
+            let commands = out.viewport_commands.get(&ViewportId::ROOT);
+            return commands.is_some_and(|c| c.contains(&ViewportCommand::CancelClose));
+        }
+        *h.input_mut() = input;
+        h.step();
+        told_window(h, ViewportCommand::CancelClose)
+    }
+
+    #[test]
+    fn closing_during_a_job() {
+        let ask = "A job is still running. Closing will stop it. Close anyway?";
+        for (kind, text, stay) in [
+            (JobKind::Normal, ask, "No"),
+            (JobKind::Root, ROOT_JOB_BUSY, "OK"),
+            (JobKind::Flash, FLASH_BUSY, "OK"),
+        ] {
+            // The job runs until stub.busy or this test is gone, so it never stays behind.
+            let stub = Stub::new(
+                "close",
+                r#"
+                test "$1" = work || exit 0
+                trap '/bin/sleep 0.3; echo cleaned up >> "$0.log"; exit 1' INT
+                : > "$0.busy"
+                while test -e "$0.busy" && kill -0 $PPID; do /bin/sleep 0.05; done"#,
+            );
+            let mut h = window(&stub);
+            settle(&mut h);
+            assert!(!close(&mut h, false) && !close(&mut h, true));
+
+            start_work(&mut h, &stub, kind);
+            assert!(close(&mut h, false));
+            h.run_steps(3);
+            h.get_by_label(text);
+            h.get_by_role_and_label(Role::Button, stay).click();
+            h.run_steps(3);
+            assert!(h.query_by_label(text).is_none());
+            assert!(h.state().cx.job_running());
+            // Cancel is greyed out for root jobs, and for a job that is being cancelled already.
+            let cancel = h.get_by_label("Cancel").accesskit_node();
+            assert_eq!(cancel.is_disabled(), kind == JobKind::Root);
+
+            assert!(close(&mut h, true));
+            h.run_steps(3);
+            let yes = h.query_by_role_and_label(Role::Button, "Yes");
+            assert_eq!(yes.is_some(), kind == JobKind::Normal);
+            if let Some(yes) = yes {
+                yes.click();
+            } else {
+                fs::remove_file(stub.0.join("stub.busy")).unwrap();
+            }
+            step_until(&mut h, |app| !app.cx.job_running());
+            // Only a yes stops the job, and the window waits until it has cleaned up.
+            let stopped = kind == JobKind::Normal;
+            assert_eq!(stub.log().ends_with("cleaned up\n"), stopped);
+            assert_eq!(told_window(&h, ViewportCommand::Close), stopped);
+            // Nobody answered the question in time, so the window still says why it is open.
+            assert!(stopped || h.query_by_label_contains("stayed open").is_some());
+        }
     }
 }

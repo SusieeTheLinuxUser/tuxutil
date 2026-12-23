@@ -2,6 +2,9 @@
 //! tests/test_flash.py's listing tests, driven through the compiled binary
 //! with stub lsblk/findmnt on PATH. No real block devices are touched.
 
+mod common;
+
+use common::write_stub;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -37,20 +40,9 @@ impl Fixture {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let lsblk = dir.join("lsblk");
-            std::fs::write(
-                &lsblk,
-                format!("#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then\nprintf '%s\\n' '{LSBLK_INVERSE}'\nelse\nprintf '%s\\n' '{LSBLK_NORMAL}'\nfi\n"),
-            )
-            .unwrap();
-            std::fs::set_permissions(&lsblk, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let findmnt = dir.join("findmnt");
-            std::fs::write(&findmnt, format!("#!/bin/sh\nprintf '%s\\n' '{FINDMNT}'\n")).unwrap();
-            std::fs::set_permissions(&findmnt, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let lsblk = format!("if [ \"$1\" = \"-s\" ]; then\nprintf '%s\\n' '{LSBLK_INVERSE}'\nelse\nprintf '%s\\n' '{LSBLK_NORMAL}'\nfi");
+        write_stub(&dir, "lsblk", &lsblk);
+        write_stub(&dir, "findmnt", &format!("printf '%s\\n' '{FINDMNT}'"));
         // fixture host files so the snapshot is deterministic
         std::fs::write(
             dir.join("swaps"),
@@ -154,9 +146,7 @@ fn flash_list_marks_swap_on_the_stick_unsafe() {
         r#"{"name":"sdb","path":"/dev/sdb","type":"disk","size":"32017047552","tran":"usb","rm":true,"model":"Stick","serial":"S2","fstype":null,"mountpoints":[null],"children":[{"name":"sdb1","path":"/dev/sdb1","type":"part","size":"32017000000","fstype":null,"mountpoints":[null]}]}"#,
     );
     assert_ne!(patched, lsblk, "the lsblk stub should have been patched");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(fx.dir.join("lsblk"), patched).unwrap();
-    std::fs::set_permissions(fx.dir.join("lsblk"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_stub(&fx.dir, "lsblk", &patched);
     let out = fx.run(&["flash", "list", "--json"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let rows: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();

@@ -3,6 +3,9 @@
 //! regular file under .work in TUXUTIL_FLASH_TEST_FILE mode, with stub
 //! xorriso/7z on PATH. No real block device is ever touched.
 
+mod common;
+
+use common::write_stub;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -110,14 +113,6 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
-}
-
-fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
 }
 
 fn stdout(out: &Output) -> String {

@@ -42,6 +42,7 @@ jobs:
   binary:
     # The file a release ships (AGENTS.md, Releasing). A binary needs at least the glibc it was
     # built with, so this builds in Ubuntu 22.04: glibc 2.35, the oldest distro run.sh supports.
+    # The Rust version is pinned, so a new compiler only comes in by a PR.
     # It publishes nothing. The result stays a CI artifact until a release uploads it.
     runs-on: ubuntu-latest
     steps:
@@ -53,7 +54,7 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src ubuntu:22.04 sh -ec '
             apt-get update
             apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
             ~/.cargo/bin/cargo build --release --locked'
           mkdir dist
           cp target/release/tuxutil dist/tuxutil-x86_64-linux

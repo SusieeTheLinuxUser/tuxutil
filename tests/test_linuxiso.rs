@@ -2,6 +2,8 @@
 //! External tools are stub executables on PATH. No root, no real ISO, no network.
 //! `--dry-run` must print the unshare re-exec and must not start it.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -25,10 +27,7 @@ impl Fixture {
     }
 
     fn stub(&self, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let path = self.dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_stub(&self.dir, name, body);
     }
 
     fn run_with(&self, args: &[&str], system_path: bool) -> Output {

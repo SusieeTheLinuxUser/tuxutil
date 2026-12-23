@@ -33,6 +33,14 @@ struct Tweak {
     _root: bool,
 }
 
+/// Lower-case words and numbers with single dashes between them, as people type them.
+fn good_id(id: &str) -> bool {
+    id.split('-').all(|part| {
+        let good = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+        !part.is_empty() && part.bytes().all(good)
+    })
+}
+
 /// Not empty, and no part is blank.
 fn filled<S: AsRef<str>>(parts: &[S]) -> bool {
     !parts.is_empty() && parts.iter().all(|part| !part.as_ref().trim().is_empty())
@@ -41,10 +49,11 @@ fn filled<S: AsRef<str>>(parts: &[S]) -> bool {
 #[test]
 fn every_app_follows_the_data_rules() {
     let apps: Vec<App> = serde_json::from_str(tuxutil::apps::CATALOG_JSON).unwrap();
+    assert!(apps.len() >= 80);
     let mut ids = HashSet::new();
     for app in &apps {
         let id = &app.id;
-        assert!(ids.insert(id), "duplicate id {id:?}");
+        assert!(ids.insert(id) && good_id(id), "duplicate or bad id {id:?}");
         let texts = [id, &app.name, &app.category, &app.description];
         assert!(filled(&texts), "{id}: empty text");
         // An empty "ubuntu" list is fine: Ubuntu then gets the Flatpak, not Debian's package.
@@ -56,8 +65,24 @@ fn every_app_follows_the_data_rules() {
             assert!(filled(names), "{id}: bad package list for {family}");
         }
         assert!(app.flatpak.iter().all(|f| filled(&[f])), "{id}: flatpak");
-        let somewhere = !native.is_empty() || app.flatpak.is_some();
-        assert!(somewhere, "{id}: neither packages nor flatpak");
+        for family in ["arch", "debian", "fedora", "suse"] {
+            let found = native.contains_key(family) || app.flatpak.is_some();
+            assert!(found, "{id}: neither a package for {family} nor a flatpak");
+        }
+    }
+    let used: HashSet<&str> = apps.iter().map(|app| app.category.as_str()).collect();
+    for category in [
+        "browsers",
+        "dev",
+        "gaming",
+        "media",
+        "office",
+        "chat",
+        "utilities",
+        "security",
+        "system",
+    ] {
+        assert!(used.contains(category), "no app in {category}");
     }
 }
 
@@ -67,7 +92,7 @@ fn every_tweak_follows_the_data_rules() {
     let mut ids = HashSet::new();
     for tweak in &tweaks {
         let id = &tweak.id;
-        assert!(ids.insert(id), "duplicate id {id:?}");
+        assert!(ids.insert(id) && good_id(id), "duplicate or bad id {id:?}");
         let texts = [id, &tweak.name, &tweak.category, &tweak.description];
         assert!(filled(&texts), "{id}: empty text");
         let risk = tweak.risk.as_str();
@@ -77,6 +102,25 @@ fn every_tweak_follows_the_data_rules() {
             assert!(good, "{id}: bad apply or undo {steps:?}");
         }
         assert!(filled(&tweak.check), "{id}: bad check");
+        let steps = tweak.apply.iter().chain(&tweak.undo).chain([&tweak.check]);
+        let all = steps.flatten().map(|word| word.to_lowercase() + " ");
+        let all: String = all.collect();
+        // No tweak switches a security system off, edits the boot loader or restarts the PC.
+        for word in [
+            "setenforce",
+            "aa-teardown",
+            "apparmor_parser",
+            "grubby",
+            "update-grub",
+            "shutdown",
+            "reboot",
+        ] {
+            assert!(!all.contains(word), "{id}: {word}");
+        }
+        if id == "systemd-timesyncd" {
+            // Fedora and openSUSE keep the clock right with chrony.
+            assert_eq!(tweak.families, ["arch", "debian"]);
+        }
         assert!(!tweak.families.is_empty(), "{id}: no families");
         for family in &tweak.families {
             assert!(FAMILIES.contains(&family.as_str()), "{id}: family {family}");

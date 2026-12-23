@@ -38,7 +38,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo check --no-default-features
       - run: cargo clippy --all-targets -- -D warnings
+      # One test formats and fills a disk image file with the real tools.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dosfstools fdisk mtools
       - run: cargo test
+        env:
+          TUXUTIL_FLASH_REAL_FAT_TEST: "1"
   binary:
     # The file a release ships (AGENTS.md, Releasing). A binary needs at least the glibc it was
     # built with, so this builds in Ubuntu 22.04: glibc 2.35, the oldest distro run.sh supports.

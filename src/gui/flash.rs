@@ -314,7 +314,8 @@ mod tests {
             "flash",
             r#"case "$*" in
             "doctor --json") echo '{"name":"Mint","id":"mint","family":"debian","missing":[]}' ;;
-            "flash list --json") echo '[{"path":"fake-stick","safe":true,"id":"disk:1"}]' ;;
+            "flash list --json") echo '[{"path":"fake-stick","safe":true,"id":"disk:1"},
+                {"path":"data","safe":true,"model":"Disk","size_bytes":2048,"mounted":["/a","/b"]}]' ;;
         esac"#,
         );
         let image = format!("{}.iso", stub.cli()[0]);
@@ -325,6 +326,15 @@ mod tests {
         h.get_by_label("Flash USB").click();
         settle(&mut h);
         let button = "Flash USB Drive";
+        h.get_by_label("Disk — data (2 KB) — mounted at /a, /b")
+            .click();
+        h.run_steps(3);
+        h.get_by_label("WARNING: data is mounted at /a, /b. Everything on it will be erased.");
+        h.get_by_label(
+            "To proceed, type the device path exactly (data) to confirm flashing Disk (2 KB):",
+        );
+        h.get_by_label("Drive — fake-stick (0 B)").click();
+        h.run_steps(3);
         assert!(h.get_by_label(button).accesskit_node().is_disabled());
         for attempt in 0..2 {
             h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Confirm device path")

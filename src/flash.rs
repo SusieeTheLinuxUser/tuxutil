@@ -1095,30 +1095,23 @@ fn prepare_with(
 /// passed: the root process must not enter it.
 /// ponytail: this assumes pkexec preserves argv. A polkit rule that only
 /// allows a packaged console helper would need that helper instead.
-pub fn root_argv(
-    iso: &str,
-    device: &str,
-    confirm: &str,
-    no_verify: bool,
-    cancel_on_eof: bool,
-    expect_id: Option<&str>,
-) -> Result<Vec<String>, CliErr> {
+pub fn root_argv(args: &WriteArgs) -> Result<Vec<String>, CliErr> {
     let mut argv = system::self_cmd().map_err(refuse)?;
     argv.push("flash".into());
     argv.push("_write".into());
-    argv.push(resolve_like(iso));
-    argv.push(device.to_string());
+    argv.push(resolve_like(&args.iso));
+    argv.push(args.device.clone());
     argv.push("--confirm".into());
-    argv.push(confirm.to_string());
-    if no_verify {
+    argv.push(args.confirm.clone());
+    if args.no_verify {
         argv.push("--no-verify".into());
     }
-    if cancel_on_eof {
+    if args.cancel_on_eof {
         argv.push("--cancel-on-eof".into());
     }
-    if let Some(id) = expect_id {
+    if let Some(id) = &args.expect_id {
         argv.push("--expect-id".into());
-        argv.push(id.to_string());
+        argv.push(id.clone());
     }
     Ok(argv)
 }
@@ -1144,15 +1137,7 @@ pub fn cmd_write(args: &WriteArgs) -> Result<i32, CliErr> {
         None,
         args.expect_id.as_deref(),
     )?;
-    let argv = root_argv(
-        &args.iso,
-        &args.device,
-        &args.confirm,
-        args.no_verify,
-        args.cancel_on_eof,
-        args.expect_id.as_deref(),
-    )?;
-    let root = system::as_root(argv).map_err(CliErr::Msg)?;
+    let root = system::as_root(root_argv(args)?).map_err(CliErr::Msg)?;
     system::run(&root, true, false)?;
     Ok(0)
 }
@@ -2945,10 +2930,13 @@ mod tests {
         std::fs::write(dir.join("zram0/backing_dev"), "/dev/sda\n").unwrap();
         std::fs::create_dir_all(dir.join("zram1")).unwrap();
         std::fs::write(dir.join("zram1/backing_dev"), "none\n").unwrap();
+        // a kernel without zram writeback has no backing_dev file at all
+        std::fs::create_dir_all(dir.join("zram2")).unwrap();
         let mut got = zram_backing_devs(dir.to_str().unwrap());
         got.sort();
         assert_eq!(got, vec!["/dev/sda"]);
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(zram_backing_devs(dir.to_str().unwrap()).is_empty());
     }
 }
 
@@ -3034,14 +3022,14 @@ mod write_tests {
 
     #[test]
     fn root_argv_targets_the_hidden_write_command() {
-        let argv = match root_argv(
-            "/tmp/x.iso",
-            "/dev/sdb",
-            "/dev/sdb",
-            true,
-            false,
-            Some("32017047552:Stick:S2"),
-        ) {
+        let argv = match root_argv(&WriteArgs {
+            iso: "/tmp/x.iso".into(),
+            device: "/dev/sdb".into(),
+            confirm: "/dev/sdb".into(),
+            no_verify: true,
+            cancel_on_eof: false,
+            expect_id: Some("32017047552:Stick:S2".into()),
+        }) {
             Ok(argv) => argv,
             Err(CliErr::Msg(m)) => panic!("root_argv: {m}"),
             Err(CliErr::Run(e)) => panic!("root_argv: {e:?}"),
@@ -3146,6 +3134,29 @@ mod write_tests {
         ));
         assert!(
             err.contains(&format!("refusing: {TEST_DISK}: holds swap")),
+            "{err}"
+        );
+        let _ = std::fs::remove_file(&iso);
+    }
+
+    #[test]
+    fn prepare_refuses_a_disk_that_stores_zram_pages() {
+        std::env::remove_var(TEST_ENV);
+        let iso = temp_iso();
+        // No mount and no swap entry names the disk; only zram's backing_dev does.
+        let mut snap = block_snap(r#"{"filesystems":[]}"#, "");
+        snap.4 = vec!["/dev/tuxutiltest0p1".into()];
+        let err = err_msg(prepare_with(
+            iso.to_str().unwrap(),
+            TEST_DISK,
+            TEST_DISK,
+            Some(snap),
+            None,
+            false,
+            &fake_block_meta,
+        ));
+        assert!(
+            err.contains(&format!("refusing: {TEST_DISK}: holds zram writeback")),
             "{err}"
         );
         let _ = std::fs::remove_file(&iso);
@@ -3846,6 +3857,11 @@ mod writer_tests {
         let rows = list_disks(&normal, &inverse, &mounts, "", &[]);
         let sdb = rows.iter().find(|r| r["path"] == "/dev/sdb").unwrap();
         assert_eq!(sdb["safe"], true, "{}", sdb["reason"]);
+        // zram storing its pages in that loop device is different: the file behind it
+        // can be on any disk, and nothing says which.
+        let rows = list_disks(&normal, &inverse, &mounts, "", &["/dev/loop0".into()]);
+        let sdb = rows.iter().find(|r| r["path"] == "/dev/sdb").unwrap();
+        assert_eq!(sdb["safe"], false);
     }
 
     #[test]

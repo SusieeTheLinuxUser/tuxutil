@@ -311,3 +311,14 @@ fn selection_filters_and_deduplicates() {
     c.select(false);
     assert_eq!(c.selected(), ["a"]);
 }
+
+#[test]
+fn a_bad_list_shows_an_error_and_keeps_the_rows() {
+    let mut c = Catalog::new("apps");
+    c.answer((0, r#"[{"id":"a"}]"#.into(), String::new()));
+    for (code, bad) in [(0, "{}"), (0, "null"), (0, "[1]"), (1, "[]")] {
+        c.answer((code, bad.into(), String::new()));
+        assert!(c.error.take().is_some(), "{bad}");
+        assert_eq!(c.rows.len(), 1);
+    }
+}

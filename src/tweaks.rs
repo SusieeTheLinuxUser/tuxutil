@@ -384,6 +384,13 @@ mod tests {
             unavailability_reason(&runner, &t, "fedora", Some(&units)),
             "needs ufw"
         );
+        // Debian keeps /usr/sbin out of a normal user's PATH, and ufw lives there.
+        let mut runner = FakeRunner::desktop_user();
+        runner.in_sbin = vec!["ufw"];
+        assert_eq!(
+            unavailability_reason(&runner, &t, "fedora", Some(&units)),
+            ""
+        );
     }
 
     #[test]

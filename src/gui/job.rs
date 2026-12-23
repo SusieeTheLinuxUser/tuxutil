@@ -492,6 +492,8 @@ mod tests {
                 wait) exec /bin/sleep 10 ;;
                 orphan) /bin/sleep 30 & exit 0 ;;
                 flash) read -r line; exit 1 ;;
+                fail) exit 3 ;;
+                killed) kill -9 $$ ;;
             esac
             printf last >&2"#,
         );
@@ -500,6 +502,8 @@ mod tests {
             ("orphan", JobKind::Normal),
             ("wait", JobKind::Normal),
             ("flash", JobKind::Flash),
+            ("fail", JobKind::Normal),
+            ("killed", JobKind::Normal),
         ] {
             let mut panel = Panel::default();
             let mut job = Job::start(
@@ -536,10 +540,33 @@ mod tests {
             } else if arg == "orphan" {
                 // The background sleep still holds stdout; the job must finish anyway.
                 assert!(matches!(result, Success::Saved));
+            } else if matches!(arg, "fail" | "killed") {
+                let code = if arg == "fail" { 3 } else { -1 };
+                assert_eq!(panel.status, format!("Test failed with exit code {code}"));
+                assert!(matches!(result, Success::None)); // the saved file isn't used
             } else {
                 assert_eq!(panel.status, "Test cancelled");
             }
         }
-        assert_eq!(stub.log(), "done\norphan\nwait\nflash\n");
+        assert_eq!(stub.log(), "done\norphan\nwait\nflash\nfail\nkilled\n");
+    }
+    #[test]
+    fn a_program_that_cannot_start_is_a_failure() {
+        let gone = args(&["/nonexistent/stub"]);
+        let (code, _, err) = query(&gone, &[]);
+        assert_eq!(code, -1);
+        assert!(!err.is_empty());
+        let mut panel = Panel::default();
+        let spec = JobSpec {
+            args: args(&["update"]),
+            title: "Test".into(),
+            kind: JobKind::Normal,
+            env: vec![],
+            on_success: Success::None,
+        };
+        // No job, so the buttons that start the next one stay on.
+        assert!(Job::start(&gone, spec, &mut panel).is_none());
+        assert_eq!(panel.status, "Test failed with exit code -1");
+        assert!(panel.visible);
     }
 }

@@ -232,7 +232,8 @@ fn schema_order_and_values() {
         {"type":"str","flag":"--password","default":" pass "},
         {"type":"list","flag":"--list","default":["one","-two"]},
         {"type":"future","flag":"--other","default":" hi "},
-        {"type":"choice","flag":"--choice","choices":["-q"],"default":"-q"}
+        {"type":"choice","flag":"--choice","choices":["-q"],"default":"-q"},
+        {"type":"list","flag":"--untouched"}
     ]);
     let mut form = Form::new(schema.as_array().unwrap());
     assert_eq!(
@@ -269,6 +270,19 @@ fn schema_order_and_values() {
             "--choice=-q"
         ]
     );
+}
+
+#[test]
+fn a_password_is_not_shown() {
+    let schema = serde_json::json!([
+        {"type":"str","flag":"--password","label":"Password"}
+    ]);
+    let h = egui_kittest::Harness::new_ui_state(
+        |ui, form: &mut Form| form.ui(ui),
+        Form::new(schema.as_array().unwrap()),
+    );
+    use egui_kittest::kittest::Queryable;
+    h.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Password");
 }
 
 #[test]

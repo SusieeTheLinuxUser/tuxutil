@@ -221,4 +221,9 @@ fn zram_check_only_counts_its_own_config() {
         "[zram0]\nzram-size = min(ram / 2, 4096)\ncompression-algorithm = zstd\nswap-priority = 100\n",
     );
     assert!(etc.succeeds(check));
+    // It looks for exactly the text that apply writes.
+    let script = check[2].as_str().unwrap();
+    let written = script.split(" | ").next().unwrap();
+    let apply = tweak("zram")["apply"][0][2].as_str().unwrap().to_owned();
+    assert!(apply.contains(written), "{written}");
 }

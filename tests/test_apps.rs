@@ -218,6 +218,29 @@ fn unavailable_app_on_family_is_an_error() {
 }
 
 #[test]
+fn a_distro_based_on_ubuntu_gets_ubuntus_packages() {
+    // Ubuntu's own firefox package only installs a snap, so there it comes from Flathub.
+    let fx = Fixture::new("id-like");
+    for (like, command) in [
+        ("\"ubuntu debian\"", " org.mozilla.firefox"),
+        ("debian", " firefox-esr"),
+    ] {
+        fx.os_release(&format!("ID=myubuntu\nID_LIKE={like}\n"));
+        let out = fx.run(&["--dry-run", "apps", "install", "firefox"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        for package in [" org.mozilla.firefox", " firefox-esr"] {
+            let planned = stdout(&out).contains(package);
+            assert_eq!(planned, package == command, "{like}: {}", stdout(&out));
+        }
+    }
+    fx.os_release("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n");
+    let out = fx.run(&["--dry-run", "apps", "install", "fastfetch"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("Not available"), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("$ "), "{}", stdout(&out));
+}
+
+#[test]
 fn remove_of_not_installed_app_is_nothing_to_do() {
     let fx = Fixture::new("nothing");
     fx.os_release("ID=arch\nPRETTY_NAME=\"Test Arch\"\n");

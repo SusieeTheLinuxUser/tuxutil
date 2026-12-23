@@ -116,6 +116,8 @@ mod fake {
         pub desktop: bool,
         /// Tools that count as missing.
         pub missing: Vec<&'static str>,
+        /// Tools in /usr/sbin, which is not on this user's PATH.
+        pub in_sbin: Vec<&'static str>,
         /// (start of the joined argv, exit code, stdout); the first match answers.
         pub answers: Vec<(&'static str, i32, &'static str)>,
         /// Exit code of a query no answer matches.
@@ -134,6 +136,7 @@ mod fake {
                 euid: 1000,
                 desktop: true,
                 missing: Vec::new(),
+                in_sbin: Vec::new(),
                 answers: Vec::new(),
                 other_queries: 1,
                 fails: None,
@@ -178,8 +181,9 @@ mod fake {
             }
         }
 
-        fn has_in(&self, binary: &str, _extra_dirs: &str) -> bool {
-            !self.missing.contains(&binary)
+        fn has_in(&self, binary: &str, extra_dirs: &str) -> bool {
+            let seen = extra_dirs.split(':').any(|dir| dir == "/usr/sbin");
+            !self.missing.contains(&binary) && (seen || !self.in_sbin.contains(&binary))
         }
 
         fn euid(&self) -> u32 {
@@ -227,6 +231,16 @@ mod tests {
             root(|r| r.missing = vec!["pkexec", "sudo", "doas"]),
             (false, vec![])
         );
+    }
+
+    #[test]
+    fn has_in_also_looks_in_the_extra_folders() {
+        // This test program can be started, and its folder is not on PATH.
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let dir = exe.parent().unwrap().to_str().unwrap();
+        assert!(!RealRunner.has(name));
+        assert!(RealRunner.has_in(name, &format!("/nonexistent:{dir}")));
     }
 
     #[test]

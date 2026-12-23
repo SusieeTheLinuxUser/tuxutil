@@ -240,6 +240,19 @@ fn info_reads_the_iso_even_when_dry_run() {
 }
 
 #[test]
+fn an_unreadable_iso_names_the_7z_error() {
+    let fx = Fixture::new("unreadable");
+    tool_stubs(&fx);
+    fx.stub("7z", "echo 'E_FAIL boom' >&2; exit 2");
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"x").unwrap();
+    let out = fx.run(&["winiso", "info", iso.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let want = format!("Cannot read ISO: {}\nE_FAIL boom", iso.display());
+    assert!(stderr(&out).contains(&want), "{}", stderr(&out));
+}
+
+#[test]
 fn dry_run_build_prints_the_plan_and_rejects_a_bad_username() {
     let fx = Fixture::new("dry");
     let iso = fx.dir.join("in.iso");
@@ -358,15 +371,19 @@ fn build_with_a_spaced_work_dir_still_captures_the_setup_script() {
     let work = fx.dir.join("work dir");
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(&iso, b"windows").unwrap();
-    let out = fx.run_tools(&[
-        "winiso",
-        "build",
-        iso.to_str().unwrap(),
-        "-o",
-        out_iso.to_str().unwrap(),
-        "--work-dir",
-        work.to_str().unwrap(),
-    ]);
+    let out = fx.run_with(
+        &[
+            "winiso",
+            "build",
+            iso.to_str().unwrap(),
+            "-o",
+            out_iso.to_str().unwrap(),
+            "--work-dir",
+            work.to_str().unwrap(),
+        ],
+        &[("TUXUTIL_PASSWORD", "from-env")],
+        true,
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -381,6 +398,9 @@ fn build_with_a_spaced_work_dir_still_captures_the_setup_script() {
     let script = std::fs::read(fx.dir.join("setup.ps1")).unwrap();
     let script = String::from_utf8_lossy(&script);
     assert!(script.contains("Remove-AppxProvisionedPackage"), "{script}");
+    // Without --password, the account gets the one from the environment.
+    let xml = std::fs::read_to_string(fx.dir.join("autounattend.xml")).unwrap();
+    assert!(xml.contains("<Value>from-env</Value>"), "{xml}");
 }
 
 #[test]

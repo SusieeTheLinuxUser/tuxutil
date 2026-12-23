@@ -441,28 +441,34 @@ mod tests {
 
     #[test]
     fn packages_for_ubuntu_override_wins_over_debian() {
-        // firefox: debian list is firefox-esr, ubuntu override is empty (Flathub instead).
-        let firefox = load()
-            .unwrap()
-            .into_iter()
-            .find(|a| a["id"] == "firefox")
-            .unwrap();
-        assert_eq!(
-            packages_for(&firefox, &distro("debian", "debian")),
-            vec!["firefox-esr"]
-        );
-        assert_eq!(
-            packages_for(&firefox, &distro("ubuntu", "debian")),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            packages_for(&firefox, &distro("linuxmint", "debian")),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            packages_for(&firefox, &distro("arch", "arch")),
-            vec!["firefox"]
-        );
+        let catalog = load().unwrap();
+        let packages = |id: &str, distro_id: &str, family: &str| {
+            let app = catalog.iter().find(|a| a["id"] == id).unwrap();
+            packages_for(app, &distro(distro_id, family))
+        };
+        // Ubuntu and Mint have no such package, or one that only installs a snap: Flathub instead.
+        for id in [
+            "firefox",
+            "chromium",
+            "thunderbird",
+            "prism-launcher",
+            "telegram",
+            "fastfetch",
+            "gamescope",
+        ] {
+            for distro_id in ["ubuntu", "linuxmint"] {
+                assert!(packages(id, distro_id, "debian").is_empty(), "{id}");
+            }
+        }
+        for (id, package) in [
+            ("firefox", "firefox-esr"),
+            ("chromium", "chromium"),
+            ("thunderbird", "thunderbird"),
+        ] {
+            assert_eq!(packages(id, "debian", "debian"), [package]);
+        }
+        assert_eq!(packages("git", "ubuntu", "debian"), ["git"]);
+        assert_eq!(packages("firefox", "arch", "arch"), ["firefox"]);
     }
 
     #[test]
@@ -514,6 +520,8 @@ mod tests {
         let (native, flatpaks, unavail) = plan(&[&git], &d, None);
         assert!(native.is_empty() && flatpaks.is_empty());
         assert_eq!(unavail, vec!["git"]);
+        let v = view(&git, &d, &HashSet::new(), &HashSet::new());
+        assert_eq!(v["available"], false);
     }
 
     #[test]

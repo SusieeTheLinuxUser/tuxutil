@@ -1203,16 +1203,21 @@ mod tests {
     }
 
     #[test]
-    fn sha256_must_be_64_lowercase_hex() {
-        let ok = "a".repeat(64);
-        assert!(ok
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-        assert!(!"A"
-            .repeat(64)
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-        assert!(!"z".repeat(64).chars().all(|c| c.is_ascii_hexdigit()));
+    fn every_direct_entry_names_a_source_the_app_knows() {
+        for entry in load().unwrap() {
+            let has = |key: &str| entry[key].as_str().is_some_and(|v| !v.is_empty());
+            // The same order and fields as in latest().
+            let source = has("releases_url") && has("variant")
+                || has("build_url")
+                || has("page_regex")
+                || has("index_url") && has("sums") && has("pattern")
+                || has("checksum_url") && has("pattern");
+            assert_eq!(entry["direct"], source, "{entry}");
+            for key in ["pattern", "page_regex"] {
+                assert!(regex(entry[key].as_str().unwrap_or("")).is_ok(), "{entry}");
+            }
+            assert!(entry["page"].as_str().unwrap().starts_with("https://"));
+        }
     }
 
     #[test]

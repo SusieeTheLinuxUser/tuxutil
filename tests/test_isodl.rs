@@ -165,16 +165,19 @@ fn bad_target_and_bad_sha256_are_refused() {
         stderr(&out)
     );
 
-    let out = run(
-        &["--dry-run", "iso", "download", "arch", "--sha256", "xyz"],
-        &[],
-    );
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stderr(&out).contains("--sha256 must contain exactly 64 hexadecimal characters."),
-        "{}",
-        stderr(&out)
-    );
+    // A blank one must not count as "no checksum": the file would be saved unchecked.
+    for sha256 in ["xyz", "  "] {
+        let out = run(
+            &["--dry-run", "iso", "download", "arch", "--sha256", sha256],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            stderr(&out).contains("--sha256 must contain exactly 64 hexadecimal characters."),
+            "{}",
+            stderr(&out)
+        );
+    }
 
     // 64 hex chars passes validation and reaches the dry-run line
     let ok = "0123456789abcdef".repeat(4);
@@ -464,13 +467,15 @@ fn handle(mut stream: TcpStream, base: &str) {
         }
         // a listing whose hash does not match the file it names
         "/lying/SUMS" => return text(&mut stream, format!("{}  liar-1.iso\n", "3".repeat(64))),
-        // index_url entry: 11 is newest but its sums file is not up yet (404), 10 wins over 9
+        // index_url entry: 12 has no matching ISO, the sums file of 11 is not up yet (404),
+        // 10 wins over 9
         "/index/" => {
             return text(
                 &mut stream,
-                r#"<a href="../"></a><a href="9/"></a><a href="11/"></a><a href="10/"></a><a href="SUMS"></a>"#.into(),
+                r#"<a href="../"></a><a href="9/"></a><a href="11/"></a><a href="10/"></a><a href="12/"></a><a href="SUMS"></a>"#.into(),
             )
         }
+        "/index/12/SUMS" => return text(&mut stream, format!("{hash}  d-12-beta.img\n")),
         "/index/10/SUMS" => return text(&mut stream, format!("{hash}  d-10.iso\n")),
         "/index/9/SUMS" => return text(&mut stream, format!("{}  d-9.iso\n", "9".repeat(64))),
         "/releases.json" => {
@@ -505,6 +510,15 @@ fn handle(mut stream: TcpStream, base: &str) {
         }
         "/files/distro-2.iso.sha256" => return text(&mut stream, format!("{hash}  distro-2.iso\n")),
         _ => {}
+    }
+    // While these two download, something happens to the files on this side. The rest of
+    // the link is the path of the file.
+    if let Some(iso) = path.strip_prefix("/appears") {
+        std::fs::write(iso, "mine").unwrap();
+    }
+    if let Some(part) = path.strip_prefix("/swapped") {
+        std::fs::remove_file(part).unwrap();
+        std::os::unix::fs::symlink(Path::new(part).with_file_name("keep.txt"), part).unwrap();
     }
     if path.ends_with("/SUMS") {
         return respond(
@@ -715,6 +729,44 @@ fn resume_works_and_a_server_ignoring_range_starts_over() {
         assert_eq!(listing(&dir), ["resume.iso"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn a_file_that_appears_during_the_download_is_not_replaced() {
+    let dir = scratch("appears");
+    let iso = dir.join("a.iso");
+    let url = format!("{}/appears{}", server(), iso.display());
+    let out = run(&["iso", "download", &url, "-o", iso.to_str().unwrap()], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains(&format!(
+            "Refusing to overwrite existing file: {}; partial file kept.",
+            iso.display()
+        )),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(std::fs::read(&iso).unwrap(), b"mine");
+    assert_eq!(std::fs::read(dir.join("a.iso.part")).unwrap(), data());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_part_swapped_during_the_download_is_never_saved() {
+    let dir = scratch("swapped");
+    std::fs::write(dir.join("keep.txt"), "keep this").unwrap();
+    let (iso, part) = (dir.join("a.iso"), dir.join("a.iso.part"));
+    let url = format!("{}/swapped{}", server(), part.display());
+    let out = run(&["iso", "download", &url, "-o", iso.to_str().unwrap()], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("was replaced while downloading; nothing was saved"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(listing(&dir), ["a.iso.part", "keep.txt"]);
+    assert_eq!(std::fs::read(dir.join("keep.txt")).unwrap(), b"keep this");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -998,8 +1050,9 @@ fn catalog_downloads_take_the_newest_listed_iso_and_its_checksum() {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
-    // the index walk skipped 11 (sums file 404) and never needed 9
+    // the index walk skipped 12 (no matching ISO) and 11 (sums file 404), and never needed 9
     let log = requests().lock().unwrap().clone();
+    assert!(log.contains(&"/index/12/SUMS -".to_string()), "{log:?}");
     assert!(log.contains(&"/index/11/SUMS -".to_string()), "{log:?}");
     assert!(!log.contains(&"/index/9/SUMS -".to_string()), "{log:?}");
 }

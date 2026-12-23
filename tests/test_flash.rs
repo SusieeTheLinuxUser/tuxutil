@@ -165,6 +165,22 @@ fn flash_list_marks_swap_on_the_stick_unsafe() {
 }
 
 #[test]
+fn flash_list_marks_a_zram_store_on_the_stick_unsafe() {
+    // Nothing else shows this one: the stick is not mounted and holds no swap.
+    let fx = Fixture::new("zram");
+    let zram = fx.dir.join("sysblock/zram0");
+    std::fs::create_dir_all(&zram).unwrap();
+    std::fs::write(zram.join("backing_dev"), "/dev/sdb\n").unwrap();
+    let out = fx.run(&["flash", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let rows = rows.as_array().unwrap();
+    let sdb = rows.iter().find(|r| r["path"] == "/dev/sdb").unwrap();
+    assert_eq!(sdb["safe"], false);
+    assert_eq!(sdb["reason"], "holds zram writeback");
+}
+
+#[test]
 fn flash_list_text_output() {
     let fx = Fixture::new("text");
     let out = fx.run(&["flash", "list"]);

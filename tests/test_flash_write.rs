@@ -471,20 +471,24 @@ fn spawn_writer_env(
     cmd.spawn().expect("spawn tuxutil")
 }
 
-#[test]
-fn closing_stdin_stops_the_writer_when_asked() {
-    let fx = big_writer_fixture("cancel");
-    // Block the writer inside a stubbed inspection stage: the xorriso stub
-    // announces it started (marker file), then blocks until SIGTERM kills it.
-    // Closing stdin only after that marker makes the cancel deterministic —
-    // the writer can no longer finish the write before the cancel lands.
+/// Close the writer's stdin, the GUI's cancel, while a stubbed xorriso runs. `on_term` is
+/// what that tool does with SIGTERM, as in `trap`: `-` to die of it, `''` to ignore it.
+fn cancel_during_the_inspection(tag: &str, on_term: &str) {
+    let fx = big_writer_fixture(tag);
+    // The xorriso stub says it started (marker file) and then blocks. Closing stdin
+    // only after that marker makes the cancel deterministic: the writer can no
+    // longer finish the write before the cancel lands.
     let marker = fx.dir.join("xorriso-started");
     write_stub(
         &fx.dir,
         "xorriso",
         // exec: the tracked PID must BE the blocking process, not a shell
         // whose child (sleep) would survive the reaper's SIGTERM.
-        r#"touch "$TUXUTIL_STUB_MARKER"; exec sleep 60"#,
+        &format!(
+            r#"trap {on_term} TERM
+             echo $$ > "$TUXUTIL_STUB_MARKER.new"; mv "$TUXUTIL_STUB_MARKER.new" "$TUXUTIL_STUB_MARKER"
+             exec sleep 60"#
+        ),
     );
     let mut child = spawn_writer_env(
         &fx,
@@ -500,19 +504,35 @@ fn closing_stdin_stops_the_writer_when_asked() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    // Closing stdin is the GUI's cancel.
+    let cancelled = std::time::Instant::now();
     drop(child.stdin.take());
     let out = child.wait_with_output().expect("wait");
     let text =
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(143), "{text}");
     assert!(text.contains("cancelled"), "{text}");
+    assert!(cancelled.elapsed().as_secs() < 30, "the cancel hung");
+    let pid = std::fs::read_to_string(&marker).unwrap();
+    // Gone, or dead and not cleaned up yet: then its command line is empty.
+    let running = std::fs::read(format!("/proc/{}/cmdline", pid.trim())).unwrap_or_default();
+    assert!(running.is_empty(), "the tool still runs");
     let target = std::fs::read(&fx.stick).unwrap();
     assert_eq!(
         target,
         vec![0u8; target.len()],
         "the cancel landed before any byte was written"
     );
+}
+
+#[test]
+fn closing_stdin_stops_the_writer_when_asked() {
+    cancel_during_the_inspection("cancel", "-");
+}
+
+/// Takes 10 s: the writer waits that long (STOP_WAIT) before it kills the tool.
+#[test]
+fn a_tool_that_ignores_the_cancel_is_killed() {
+    cancel_during_the_inspection("stubborn", "''");
 }
 
 #[test]
@@ -542,7 +562,7 @@ fn losing_the_gui_stops_the_tool_and_removes_the_scratch_folder() {
              l) printf '%s\n' '----------' 'Path = sources/install.wim' 'Size = 4096' 'Folder = -' '';;
              x) for a in "$@"; do case "$a" in -o*) mkdir -p "${a#-o}/sources";; esac; done
                 echo $$ > "$here/pid.new"; mv "$here/pid.new" "$here/pid"
-                while [ ! -e "$here/go" ]; do sleep 0.02; done;;
+                while [ -e "$0" ] && [ ! -e "$here/go" ]; do sleep 0.02; done;;
            esac"#,
         );
         write_stub(&fx.dir, "xorriso", "echo 'No System Area was loaded'");
@@ -649,7 +669,7 @@ fn have_tools(tools: &[&str]) -> bool {
 
 /// Real sfdisk/mkfs.vfat/mcopy against a regular image file. The default test
 /// suite uses fixtures and stub executables only (AGENTS.md), so this runs
-/// only when explicitly opted in: TUXUTIL_FLASH_REAL_FAT_TEST=1 cargo test.
+/// only when explicitly opted in: TUXUTIL_FLASH_REAL_FAT_TEST=1 cargo test. CI does.
 #[test]
 fn fat_partition_copy_and_verify_on_an_image_file() {
     let opted_in = std::env::var("TUXUTIL_FLASH_REAL_FAT_TEST").as_deref() == Ok("1");

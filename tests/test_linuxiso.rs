@@ -93,6 +93,18 @@ fn build_stubs(fx: &Fixture) {
     }
 }
 
+/// Runs the build itself, without a namespace of its own.
+const UNSHARE: &str = r#"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --propagation) shift 2 ;;
+    --map-auto|--map-root-user|--mount|--fork|--pid|--mount-proc) shift ;;
+    *) exec "$@" ;;
+  esac
+done
+exit 1
+"#;
+
 #[test]
 fn options_json_lists_build_flags() {
     let fx = Fixture::new("options");
@@ -174,12 +186,11 @@ exit 0
         .contains("not recognized"));
 }
 
-#[test]
-fn info_json_accepts_squashfs_magic_at_the_reported_offset() {
-    let fx = Fixture::new("info-ok");
+/// `linuxiso info` on an ISO whose live system is the squashfs `image`, in sector 1.
+fn info_of(fx: &Fixture, image: &str) -> serde_json::Value {
     fx.stub(
         "xorriso",
-        r#"
+        &r#"
 args="$*"
 case "$args" in
   *report_lba*)
@@ -187,16 +198,17 @@ case "$args" in
     exit 0
     ;;
   *-find*)
-    printf '%s\n' '/casper/filesystem.squashfs' '/EFI/BOOT/BOOTX64.EFI'
+    printf '%s\n' 'IMAGE' '/EFI/BOOT/BOOTX64.EFI'
     exit 0
     ;;
   *pvd_info*)
-    printf '%s\n' "Volume id: 'UBUNTU'"
+    printf '%s\n' "Volume id: 'LIVE'"
     exit 0
     ;;
 esac
 exit 0
-"#,
+"#
+        .replace("IMAGE", image),
     );
     let iso = fx.dir.join("in.iso");
     let mut bytes = vec![0u8; 2048];
@@ -209,9 +221,32 @@ exit 0
         false,
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let info: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    serde_json::from_str(stdout(&out).trim()).unwrap()
+}
+
+#[test]
+fn info_json_accepts_squashfs_magic_at_the_reported_offset() {
+    let fx = Fixture::new("info-ok");
+    let info = info_of(&fx, "/casper/filesystem.squashfs");
     assert_eq!(info["family"], "ubuntu");
     assert_eq!(info["supported"], true, "{info}");
+}
+
+#[test]
+fn info_json_refuses_a_fedora_root_inside_another_image() {
+    let fx = Fixture::new("info-fedora");
+    for (answer, supported) in [
+        ("", true),
+        ("echo LiveOS/rootfs.img", false),
+        ("exit 1", false),
+    ] {
+        // It has to look where the image starts, which is sector 1.
+        let body = format!("case \"$*\" in *'-o 2048 '*) {answer} ;; *) exit 1 ;; esac");
+        fx.stub("unsquashfs", &body);
+        let info = info_of(&fx, "/LiveOS/squashfs.img");
+        assert_eq!(info["family"], "fedora");
+        assert_eq!(info["supported"], supported, "{answer}: {info}");
+    }
 }
 
 #[test]
@@ -313,19 +348,7 @@ fn erofs_extract_failure_does_not_repack() {
     ] {
         fx.stub(name, record);
     }
-    fx.stub(
-        "unshare",
-        r#"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --propagation) shift 2 ;;
-    --map-auto|--map-root-user|--mount|--fork|--pid|--mount-proc) shift ;;
-    *) exec "$@" ;;
-  esac
-done
-exit 1
-"#,
-    );
+    fx.stub("unshare", UNSHARE);
     fx.stub(
         "xorriso",
         r#"
@@ -442,4 +465,109 @@ fn build_rejects_control_characters_and_a_missing_iso() {
         "{}",
         stderr(&missing)
     );
+}
+
+/// Manjaro stacks images: livefs hides mhwdfs, which hides desktopfs, which hides rootfs.
+/// Here an image is a text file with its own path in it, and its content a real folder.
+#[test]
+fn a_stacked_image_gets_the_overlay_and_the_hostname_where_they_show() {
+    for (tag, named, changed) in [
+        ("stacked", "mhwdfs", &["rootfs", "mhwdfs"][..]),
+        ("stacked-none", "none", &["rootfs"][..]),
+    ] {
+        let fx = Fixture::new(tag);
+        build_stubs(&fx);
+        fx.stub("unshare", UNSHARE);
+        fx.stub(
+            "xorriso",
+            r#"
+for last; do before=$now now=$last; done
+case "$*" in
+  *report_lba*) echo 'File data lba: 0 , 0 ,' ;;
+  *-find*) printf '/manjaro/x86_64/%s.sfs\n' rootfs desktopfs mhwdfs livefs ;;
+  *pvd_info*) echo "Volume id: 'MANJARO'" ;;
+  *osirrox*) echo "hsqs$before" > "$last" ;;
+  *-outdev*)
+    echo "$*" > "$TUXUTIL_STUB_DIR/rebuild.txt"
+    while [ "$1" != -outdev ]; do shift; done
+    echo iso > "$2"
+    ;;
+esac
+"#,
+        );
+        fx.stub(
+            "unsquashfs",
+            r#"
+for last; do :; done
+name=$(basename "$(cat "$last")" .sfs)
+case "$1" in
+  -s) printf 'Compression zstd\nBlock size 131072\n' ;;
+  -lln)
+    file=hosts
+    [ "$name" = "$HOSTNAME_IN" ] && file=hostname
+    echo "-rw-r--r-- 0/0 8 2026-01-01 00:00 squashfs-root/etc/$file"
+    ;;
+  *)
+    while [ "$1" != -d ]; do shift; done
+    mkdir -p "$2/etc"
+    echo "$name" > "$2/name"
+    ln -s "$TUXUTIL_STUB_DIR/precious" "$2/motd"
+    ;;
+esac
+"#,
+        );
+        fx.stub(
+            "mksquashfs",
+            r#"cp -a "$1" "$TUXUTIL_STUB_DIR/packed-$(cat "$1/name")"; echo hsqs > "$2""#,
+        );
+        let iso = fx.dir.join("in.iso");
+        std::fs::write(&iso, b"hsqs").unwrap();
+        let precious = fx.dir.join("precious");
+        std::fs::write(&precious, "precious").unwrap();
+        let overlay = fx.dir.join("overlay");
+        std::fs::create_dir(&overlay).unwrap();
+        std::fs::write(overlay.join("motd"), "new").unwrap();
+        let out_iso = fx.dir.join("out.iso");
+        let out = fx.run_env(
+            &[
+                "linuxiso",
+                "build",
+                iso.to_str().unwrap(),
+                "-o",
+                out_iso.to_str().unwrap(),
+                "--hostname=tux",
+                "--overlay",
+                overlay.to_str().unwrap(),
+            ],
+            true,
+            &[
+                ("TUXUTIL_LINUXISO_FREE_BYTES", "9999999999999"),
+                ("HOSTNAME_IN", named),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(std::fs::read(&out_iso).unwrap(), b"iso\n");
+        // Only the lowest image, and the topmost one with a hostname, are packed again.
+        let rebuild = std::fs::read_to_string(fx.dir.join("rebuild.txt")).unwrap();
+        for name in ["rootfs", "desktopfs", "mhwdfs", "livefs"] {
+            let packed = fx.dir.join(format!("packed-{name}"));
+            let new = rebuild.contains(&format!(" /manjaro/x86_64/{name}.sfs"));
+            assert_eq!(new, changed.contains(&name), "{name}: {rebuild}");
+            assert_eq!(packed.exists(), new, "{name}");
+            if new {
+                let hostname = std::fs::read_to_string(packed.join("etc/hostname"));
+                assert_eq!(hostname.unwrap(), "tux\n", "{name}");
+                // The overlay replaces a link in the image and never writes where it points.
+                let motd = std::fs::read_to_string(packed.join("motd")).unwrap();
+                assert_eq!(motd, if name == "rootfs" { "new" } else { "precious" });
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&precious).unwrap(), "precious");
+    }
 }

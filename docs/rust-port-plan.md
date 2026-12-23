@@ -310,15 +310,9 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
        the Windows 11 note in `isodl.json`: the Rust window opens Microsoft's page in
        the browser, so it doesn't take the file from there.
      - Port `tests/test_run_sh.py` (offline copy, broken download), the only Python test
-       file without a Rust twin. In the other files 48 checks have none, or only half
-       of one; PR #93 lists them. First the ones that guard people's data:
-       `test_gui_passes_dry_run_to_the_cli`,
-       `test_cmd_write_hands_the_picked_disk_to_the_root_side`,
-       `test_backing_partition_refused_at_the_write_recheck`,
-       `test_loop_backing_blocks_every_disk`,
-       `test_file_created_during_the_download_is_not_replaced` and `test_valid_xml`.
-       `test_copy_and_verify_on_image_file` has a twin that only runs with
-       `TUXUTIL_FLASH_REAL_FAT_TEST=1`: let CI set that.
+       file without a Rust twin. In the other files every check that still matters after
+       the switch has one. Left out on purpose: `test_window_properties_and_tabs` (the
+       window's title and smallest size) and `test_dark_unless_asked_for_light`.
      - Remove the Python package, `tests/*.py`, `pyproject.toml` and the CI job `test`
        (also in `ci-ok`). `Cargo.toml` is then the only place with the version.
      - Text: README ("Start it", the Windows 11 download, the screenshots, "What has

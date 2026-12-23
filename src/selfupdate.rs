@@ -144,6 +144,28 @@ mod tests {
     }
 
     #[test]
+    fn latest_version_reads_the_redirect_and_stops_there() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let home = format!("http://{}", server.local_addr().unwrap());
+        let answer = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {home}/releases/tag/v9.8.7\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        // It answers once and is gone, so a second request would fail.
+        let served = std::thread::spawn(move || {
+            let (mut client, _) = server.accept().unwrap();
+            let lines = BufReader::new(&client).lines().map(Result::unwrap);
+            let request: Vec<String> = lines.take_while(|line| !line.is_empty()).collect();
+            client.write_all(answer.as_bytes()).unwrap();
+            request[0].clone()
+        });
+        let latest = latest_version_from(&format!("{home}/latest"));
+        assert_eq!(served.join().unwrap(), "HEAD /latest HTTP/1.1");
+        assert_eq!(latest, Some(vec![9, 8, 7]));
+    }
+
+    #[test]
     fn status_pads_shorter_tuple() {
         let st = status_with("1.0", Some(vec![1, 0, 0]));
         assert!(!st.update_available); // 1.0 == 1.0.0

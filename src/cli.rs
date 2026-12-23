@@ -871,6 +871,94 @@ mod tests {
     }
 
     #[test]
+    fn winiso_takes_the_values_the_window_sends() {
+        // Paths and names may start with a dash or hold spaces and equals signs.
+        let sent = [
+            "tuxutil",
+            "winiso",
+            "build",
+            "./-a.iso",
+            "-o=-out.iso",
+            "--work-dir=-weird dir",
+            "--username=ad=min",
+            "--drivers=-x",
+        ];
+        match Cli::try_parse_from(sent).unwrap().command {
+            Some(Commands::Winiso {
+                command:
+                    Some(WinisoCommands::Build {
+                        iso,
+                        output,
+                        work_dir,
+                        username,
+                        drivers,
+                        ..
+                    }),
+            }) => {
+                assert_eq!((iso.as_str(), output.as_str()), ("./-a.iso", "-out.iso"));
+                assert_eq!(work_dir.as_deref(), Some("-weird dir"));
+                assert_eq!(username, "ad=min");
+                assert_eq!(drivers, Some(vec!["-x".into()]));
+            }
+            _ => panic!("expected winiso build"),
+        }
+    }
+
+    #[test]
+    fn the_root_side_of_a_flash_gets_all_the_user_picked() {
+        // Above all the id: without it, the root side can't tell that the stick was swapped.
+        let parse = |args: &[String]| match Cli::try_parse_from(args).unwrap().command {
+            Some(Commands::Flash {
+                command:
+                    FlashCommands::Write {
+                        iso,
+                        device,
+                        confirm,
+                        no_verify,
+                        cancel_on_eof,
+                        expect_id,
+                    }
+                    | FlashCommands::WriteRoot {
+                        iso,
+                        device,
+                        confirm,
+                        no_verify,
+                        cancel_on_eof,
+                        expect_id,
+                    },
+            }) => write_args(iso, device, confirm, no_verify, cancel_on_eof, expect_id),
+            _ => panic!("expected flash write"),
+        };
+        for (flag, no_verify, cancel) in [
+            ("--no-verify", true, false),
+            ("--cancel-on-eof", false, true),
+        ] {
+            let sent = crate::flash::root_argv(&parse(&argv(&[
+                "tuxutil",
+                "flash",
+                "write",
+                "./-x.iso",
+                "/dev/sdb",
+                "--confirm",
+                "/dev/sdb",
+                flag,
+                "--expect-id",
+                "32017047552:My Stick:S2:7",
+            ])))
+            .unwrap();
+            assert_eq!(sent[1..3], ["flash", "_write"]);
+            let got = parse(&sent);
+            assert!(got.iso.starts_with('/') && got.iso.ends_with("/-x.iso"));
+            assert_eq!(
+                (got.device.as_str(), got.confirm.as_str()),
+                ("/dev/sdb", "/dev/sdb")
+            );
+            assert_eq!((got.no_verify, got.cancel_on_eof), (no_verify, cancel));
+            assert_eq!(got.expect_id.as_deref(), Some("32017047552:My Stick:S2:7"));
+        }
+    }
+
+    #[test]
     fn linuxiso_default_timeout_accepts_negative_number_tokens() {
         let parse = |value: &str| {
             let argv = [

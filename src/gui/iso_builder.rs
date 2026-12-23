@@ -566,7 +566,8 @@ impl IsoBuilderTab {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::tests::{settle, window, Stub};
+    use crate::gui::tests::{settle, step_until, window, Stub};
+    use egui::accesskit::Role;
     use egui_kittest::kittest::{NodeT, Queryable};
 
     fn test_cx() -> Cx {
@@ -737,6 +738,65 @@ mod tests {
             t.form.as_ref().unwrap().collect_args(),
             vec!["--edition", "2"]
         );
+        // The number belongs to this ISO. In another one it can be another edition.
+        t.set_source("/y.iso".into(), &mut test_cx());
+        assert!(t.form.as_ref().unwrap().collect_args().is_empty());
+        assert!(t.info.is_none() && t.selected_edition.is_none());
+    }
+
+    #[test]
+    fn bad_info_shows_an_error_and_no_old_editions() {
+        let mut t = IsoBuilderTab::new("winiso");
+        t.iso_path = "/x.iso".into();
+        t.info_for = "/x.iso".into();
+        for (code, bad, error) in [
+            (0, "[]", "info --json should return a JSON object."),
+            (0, r#"{"editions":5}"#, "'editions' should be a JSON list."),
+            (1, "no ISO", "Command exited with code 1. no ISO"),
+        ] {
+            let good = r#"{"editions":[{"index":1}]}"#;
+            t.answer("info", (0, good.into(), String::new()));
+            assert!(t.info.is_some() && t.info_error.is_none());
+            t.answer("info", (code, bad.into(), String::new()));
+            assert!(t.info.is_none());
+            assert_eq!(t.info_error.as_deref(), Some(error));
+        }
+    }
+
+    #[test]
+    fn retry_loads_what_is_missing() {
+        let mut t = IsoBuilderTab::new("winiso");
+        let mut cx = test_cx();
+        t.iso_path = "/x.iso".into();
+        for (options, form, queries) in [
+            (None, false, vec!["info", "options"]),
+            (Some("[]"), true, vec!["info"]),
+            // A failed reload keeps the form it had.
+            (Some("{}"), true, vec!["info", "options"]),
+        ] {
+            if let Some(options) = options {
+                t.answer("options", (0, options.into(), String::new()));
+            }
+            assert_eq!(t.form.is_some(), form);
+            t.retry(&mut cx);
+            let mut asked: Vec<_> = cx.pending.drain().map(|((_, key), _)| key).collect();
+            asked.sort();
+            assert_eq!(asked, queries, "{options:?}");
+        }
+    }
+
+    #[test]
+    fn each_tab_offers_only_its_own_isos() {
+        for (flavour, own) in [("winiso", "w"), ("linuxiso", "l")] {
+            let mut t = IsoBuilderTab::new(flavour);
+            let list = r#"[{"id":"w","kind":"windows"},{"id":"l","kind":"linux"}]"#;
+            t.answer("list", (0, list.into(), String::new()));
+            assert_eq!(t.catalog.len(), 1);
+            assert_eq!(t.catalog[0].id, own);
+            t.catalog_sel = Some(0);
+            t.answer("list", (0, "{}".into(), String::new()));
+            assert!(t.catalog.is_empty() && t.catalog_sel.is_none());
+        }
     }
 
     #[test]
@@ -779,6 +839,16 @@ mod tests {
         settle(&mut h);
         h.get_by_label("Windows ISO").click();
         settle(&mut h);
+        // Microsoft has no fixed link, so this entry opens the page in the browser.
+        h.get_by_role_and_label(Role::ComboBox, "Download").click();
+        h.run_steps(3);
+        h.get_by_label("Windows 11").click();
+        h.run_steps(3);
+        h.get_by_label("paste the link below");
+        h.get_by_label("Open Download Page").click();
+        let page = "https://www.microsoft.com/software-download/windows11\n";
+        step_until(&mut h, |_| stub.log().contains(page));
+        assert!(!stub.log().contains("iso download"));
         let sha = "0123456789ABCDEF".repeat(4);
         assert!(h
             .get_by_label("Download link")
@@ -804,5 +874,42 @@ mod tests {
         assert!(!lines
             .iter()
             .any(|l| l.starts_with("iso download ") && l.contains("example.org")));
+    }
+
+    #[test]
+    fn a_picked_iso_is_downloaded_built_and_ready_to_flash() {
+        let stub = Stub::new(
+            "picked",
+            r#"case "$1 $2" in
+            "doctor --json") echo '{}' ;;
+            "linuxiso options") echo '[{"flag":"--hostname","type":"str","default":"tux"}]' ;;
+            "linuxiso info") echo '{"family":"arch","supported":true}' ;;
+            "iso list") echo '[{"id":"arch","name":"Arch Linux","kind":"linux","direct":true}]' ;;
+            "iso download") : > "$0.iso"; echo "@saved $0.iso" ;;
+        esac"#,
+        );
+        let mut h = window(&stub);
+        settle(&mut h);
+        h.get_by_label("Linux ISO").click();
+        settle(&mut h);
+        assert!(h.get_by_label("Build ISO").accesskit_node().is_disabled());
+        h.get_by_role_and_label(Role::ComboBox, "Download").click();
+        h.run_steps(3);
+        h.get_by_label("Arch Linux").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Download").click();
+        settle(&mut h);
+        h.state_mut().linux.out_path = "/out.iso".into();
+        h.step();
+        h.get_by_label("Build ISO").click();
+        settle(&mut h);
+        let iso = format!("{}.iso", stub.cli()[0]);
+        assert!(stub.log().ends_with(&format!(
+            "iso download arch\nlinuxiso info {iso} --json\nlinuxiso build {iso} -o /out.iso --hostname tux\n"
+        )));
+        h.get_by_label("Flash USB").click();
+        settle(&mut h);
+        let image = h.get_by_role_and_label(Role::TextInput, "Image to Flash");
+        assert_eq!(image.accesskit_node().value().as_deref(), Some("/out.iso"));
     }
 }

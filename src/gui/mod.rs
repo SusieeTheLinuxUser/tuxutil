@@ -12,17 +12,23 @@ use std::{collections::HashMap, sync::mpsc, thread, time::Duration};
 const ROOT_JOB_BUSY: &str = "This job runs as root through your package manager. Stopping it halfway can leave your system half-updated, so it can't be cancelled. Wait for it to finish.";
 const FLASH_BUSY: &str = "Wait for the USB flash to finish, or press Cancel and wait for it to stop. Then close this window.";
 
+/// This program, as the window starts it for every list and job.
+fn own_cli(dry_run: bool) -> Result<Vec<String>, String> {
+    let mut cli = crate::system::self_cmd()?;
+    if dry_run {
+        cli.push("--dry-run".into())
+    }
+    Ok(cli)
+}
+
 pub fn run(dry_run: bool) -> i32 {
-    let mut cli = match crate::system::self_cmd() {
+    let cli = match own_cli(dry_run) {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!("{e}");
             return 1;
         }
     };
-    if dry_run {
-        cli.push("--dry-run".into())
-    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("tuxutil") // install.sh's tuxutil.desktop, for the taskbar icon
@@ -449,7 +455,7 @@ mod tests {
         h.run_steps(3);
     }
 
-    fn step_until(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
+    pub(super) fn step_until(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
         let start = Instant::now();
         while !done(h.state()) {
             // Only here to stop a hang. A very busy PC once needed more than 5 seconds.
@@ -539,6 +545,7 @@ mod tests {
                 "cancel",
                 &format!(
                     r#"
+                test "$1" = flash && echo '[{{"path":"stick","safe":true}}]'
                 test "$1" = work || exit 0
                 : > "$0.busy"
                 read -r line
@@ -549,11 +556,142 @@ mod tests {
             );
             let mut h = window(&stub);
             settle(&mut h);
+            h.get_by_label("Show Log");
+            assert!(h.query_by_label("Cancel").is_none());
+            h.state_mut().cx.tab = Tab::Flash;
             start_work(&mut h, &stub, JobKind::Flash);
+            h.get_by_label("Hide Log");
+            h.get_by_role(Role::ProgressIndicator);
+            // The list of drives stays as it is until the flash has ended.
+            step_until(&mut h, |app| app.cx.pending.is_empty());
+            h.run_steps(3);
+            let stick = "Drive — stick (0 B)";
+            assert!(h.query_by_label(stick).is_none());
             h.get_by_label("Cancel").click();
             settle(&mut h);
-            assert!(stub.log().contains("work\nended\n"));
+            assert!(stub.log().contains("\nended\n"));
             assert_eq!(h.state().cx.panel.status, status);
+            h.get_by_label(stick);
+            assert!(h.query_by_label("Cancel").is_none());
+            assert!(h.query_by_role(Role::ProgressIndicator).is_none());
+        }
+    }
+
+    #[test]
+    fn a_dry_run_window_starts_only_dry_runs() {
+        let own = own_cli(false).unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own_cli(true).unwrap(), [&own[0], "--dry-run"]);
+        let stub = Stub::new("dry", "");
+        let mut h = window(&stub);
+        settle(&mut h);
+        h.state_mut().cx.cli.push("--dry-run".into());
+        for label in ["Apps", "Updates", "Run Update"] {
+            h.get_by_label(label).click();
+            settle(&mut h);
+        }
+        assert_eq!(
+            stub.log(),
+            "doctor --json\n--dry-run apps list --json\n--dry-run update\n"
+        );
+    }
+
+    #[test]
+    fn only_the_newest_answer_counts() {
+        for old in [r#"echo '[{"name":"Old","id":"a"}]'"#, "exit 1"] {
+            // The first list only answers after the second one did.
+            let stub = Stub::new(
+                "newest",
+                &format!(
+                    r#"
+                test "$1" = apps || exit 0
+                if ! test -e "$0.first"; then
+                    : > "$0.first"
+                    while test -e "$0" && ! test -e "$0.go"; do /bin/sleep 0.01; done
+                    : > "$0.late"
+                    {old}
+                else
+                    echo '[{{"name":"New","id":"b"}}]'
+                fi"#
+                ),
+            );
+            let file = |name: &str| stub.0.join(format!("stub.{name}"));
+            let mut h = window(&stub);
+            settle(&mut h);
+            h.get_by_label("Apps").click();
+            step_until(&mut h, |_| file("first").exists());
+            h.run_steps(3);
+            h.get_by_label("Refresh").click();
+            settle(&mut h);
+            h.get_by_label("New (b)");
+            fs::write(file("go"), "").unwrap();
+            step_until(&mut h, |_| file("late").exists());
+            thread::sleep(Duration::from_millis(100));
+            h.run_steps(3);
+            h.get_by_label("New (b)");
+            assert!(h.query_by_label("Old (a)").is_none() && h.query_by_label("Retry").is_none());
+        }
+    }
+
+    #[test]
+    fn doctor_offers_the_missing_tools_and_a_new_version() {
+        let stub = Stub::new(
+            "doctor",
+            r#"test "$*" = "doctor --json" && echo '{"name":"Mint","id":"mint","family":"debian",
+                "missing":["xorriso","wimlib-imagex"],
+                "tuxutil":{"update_available":true,"latest":"9.9.9","update_url":"https://example.test/new"}}'"#,
+        );
+        let mut h = window(&stub);
+        settle(&mut h);
+        for label in [
+            "Family: debian    ID: mint",
+            "2 tools are missing:",
+            "xorriso",
+            "wimlib-imagex",
+            "TuxUtil 9.9.9 is out",
+        ] {
+            h.get_by_label(label);
+        }
+        h.get_by_label("Release page").click();
+        step_until(&mut h, |_| {
+            stub.log().contains("https://example.test/new\n")
+        });
+        h.get_by_label("Install Missing Tools").click();
+        h.step();
+        let (_, job) = h.state().cx.active.as_ref().unwrap();
+        assert!(job.kind == JobKind::Root);
+        settle(&mut h);
+        assert!(stub.log().ends_with("doctor --install\ndoctor --json\n"));
+    }
+
+    #[test]
+    fn tweaks_show_their_risk_and_run_as_root() {
+        let stub = Stub::new(
+            "tweaks",
+            r#"case "$1 $2" in
+            "doctor --json") echo '{}' ;;
+            "tweaks list") echo '[{"name":"One","id":"a","risk":"low","available":true},
+                {"name":"Two","id":"b","risk":"medium","available":true},
+                {"name":"Three","id":"c","risk":"high","available":true}]' ;;
+        esac"#,
+        );
+        let mut h = window(&stub);
+        settle(&mut h);
+        h.get_by_label("Tweaks").click();
+        settle(&mut h);
+        for risk in ["LOW", "MEDIUM", "HIGH"] {
+            h.get_by_label(risk);
+        }
+        for (button, command) in [("Apply Selected", "apply"), ("Undo Selected", "undo")] {
+            h.get_by_label("Two (b)").click();
+            h.step();
+            h.get_by_label(button).click();
+            h.step();
+            let (_, job) = h.state().cx.active.as_ref().unwrap();
+            assert!(job.kind == JobKind::Root);
+            settle(&mut h);
+            let end = format!("tweaks {command} b\ntweaks list --json\n");
+            assert!(stub.log().ends_with(&end), "{}", stub.log());
         }
     }
 

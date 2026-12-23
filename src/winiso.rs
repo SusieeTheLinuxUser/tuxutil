@@ -2821,6 +2821,80 @@ Default Language:       en-US
         .contains("AllowTelemetry"));
     }
 
+    /// One root, every tag closed in order, no loose `<` or `&`.
+    /// ponytail: knows only what the generator writes. Use a real XML parser once it
+    /// writes comments, CDATA or self-closing tags.
+    fn assert_well_formed(xml: &str) {
+        let mut parts = xml.split('<');
+        assert_eq!(parts.next(), Some(""));
+        assert_eq!(
+            parts.next(),
+            Some("?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+        );
+        let (mut open, mut roots) = (Vec::new(), Vec::new());
+        for part in parts {
+            let (tag, text) = part.split_once('>').expect(part);
+            if let Some(name) = tag.strip_prefix('/') {
+                assert_eq!(open.pop(), Some(name), "<{part}");
+            } else {
+                if open.is_empty() {
+                    roots.push(tag);
+                }
+                open.push(tag.split(' ').next().unwrap());
+            }
+            assert!(!open.is_empty() || text.trim().is_empty(), "<{part}");
+            for entity in text.split('&').skip(1) {
+                assert!(
+                    ["amp;", "lt;", "gt;", "quot;", "#x27;"]
+                        .iter()
+                        .any(|known| entity.starts_with(known)),
+                    "<{part}"
+                );
+            }
+        }
+        assert!(open.is_empty(), "never closed: {open:?}");
+        assert_eq!(
+            roots,
+            [format!(
+                "unattend xmlns=\"{UNATTEND_NS}\" xmlns:wcm=\"{WCM_NS}\""
+            )]
+        );
+    }
+
+    #[test]
+    fn the_answer_file_is_well_formed_xml() {
+        // Windows Setup can't use one that isn't.
+        for opts in [
+            BuildOptions::default(),
+            BuildOptions {
+                wipe_disk: true,
+                compact_os: true,
+                ..BuildOptions::default()
+            },
+            BuildOptions {
+                bypass_requirements: false,
+                apply_tweaks: false,
+                disable_hibernation: false,
+                ..BuildOptions::default()
+            },
+            BuildOptions {
+                local_username: "User<>&\"'Name".into(),
+                local_password: "</Value>&\"'".into(),
+                locale: "<&".into(),
+                keyboard: "<&".into(),
+                timezone: "<&".into(),
+                ..BuildOptions::default()
+            },
+        ] {
+            assert_well_formed(&generate_autounattend(&pro(), &opts));
+        }
+        let edition = Edition {
+            name: "Pro <R&D>".into(),
+            ..pro()
+        };
+        assert_well_formed(&generate_autounattend(&edition, &BuildOptions::default()));
+    }
+
     #[test]
     fn en_gb_locale_and_product_key() {
         let edition = Edition {

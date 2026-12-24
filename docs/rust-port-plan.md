@@ -37,8 +37,9 @@ Entry: `python -m tuxutil`
   - `flash list --json | write ISO DEVICE --confirm DEVICE [--no-verify] [--expect-id ID]` (plus hidden `_write` root re-exec)
   - `iso list --json | download [TARGET] [-o FILE | --dir DIR] [--sha256 HEX]`
   - `gui` (also the default when no subcommand is given)
-- Listing commands print fixed JSON shapes (documented in AGENTS.md); `options --json`
-  describes every `build` flag so the GUI generates its forms from data.
+- Listing commands print fixed JSON shapes (documented in
+  [cli-contract.md](cli-contract.md)); `options --json` describes every `build` flag so
+  the GUI generates its forms from data.
 
 ### Modules and what they do
 
@@ -50,10 +51,10 @@ Entry: `python -m tuxutil`
 | `tuxutil/tweaks.py` + `tweaks.json` | 180 + 1083 | 32 tweaks in 10 categories, risk low/medium. Entries: `{id,name,category,description,risk,families,apply:[[cmd]...],undo:[[cmd]...],check:[cmd]}`. `apply`/`undo` run as root via `as_root_all`; `applied` comes from the `check` command; `available` from `families`. |
 | `tuxutil/winiso.py` | 1229 | Custom Windows 11 ISO (MicroWin equivalent), rootless: `7z x` the ISO (UDF), `wimlib-imagex info/export/update` on `sources/install.{wim,esd}`, inject a generated `tuxutil-setup.ps1` + `autounattend.xml`, remove bloat apps/OneDrive/Edge, bypass TPM/SecureBoot/RAM/CPU, local account (username, password via `TUXUTIL_PASSWORD` env), locale/keyboard/timezone, driver dirs, compact-os, `--wipe-disk` danger flag, compression; write with `xorriso` (El Torito, 4 GiB file limit, split WIM at 3800 MiB). |
 | `tuxutil/linuxiso.py` | 1474 | Remaster a Linux live ISO, rootless: detect layout (squashfs/erofs/ext4, casper layers, arch), unpack with `unsquashfs`/erofs reader, edit rootfs inside `unshare --map-auto --map-root-user` + `chroot` (package add/remove per family, hostname, first-boot script, resolv.conf), repack with `mksquashfs` or `mkfs.erofs`, patch grub/syslinux boot config, md5sums, appended partitions, FAT boot image (mtools), rebuild with `xorriso -boot_image any replay` to keep hybrid MBR/GPT/El Torito. |
-| `tuxutil/flash.py` | 1072 | Write an ISO to a USB stick, safely. Whole disks only; target must be removable/USB and hold no system mount, swap, or zram writeback (via `lsblk -J`, `findmnt -J`, `swapon --show`, `/sys/block` zram scan). `--confirm` must equal DEVICE exactly; `--expect-id` ("size:model:serial") refuses a swapped stick; checks re-run immediately before writing and again in the root re-exec (`flash _write` under pkexec), so they can't be skipped. Unmount, raw write in 1 MiB blocks with sha256 read-back verify, `blockdev --rereadpt`; FAT hybrid path via `mkfs.vfat`/`mcopy` for Windows ISOs. Test mode: `TUXUTIL_FLASH_TEST_FILE` targets a regular file. |
+| `tuxutil/flash.py` | 1072 | Write an ISO to a USB stick, safely. Whole disks only; target must be removable/USB and hold no system mount, swap, or zram writeback (via `lsblk -J`, `findmnt -J`, `swapon --show`, `/sys/block` zram scan). `--confirm` must equal DEVICE exactly; `--expect-id` ("size:model:serial:diskseq") refuses a swapped stick; checks re-run immediately before writing and again in the root re-exec (`flash _write` under pkexec), so they can't be skipped. Unmount, raw write in 1 MiB blocks with sha256 read-back verify, `blockdev --rereadpt`; FAT hybrid path via `mkfs.vfat`/`mcopy` for Windows ISOs. Test mode: `TUXUTIL_FLASH_TEST_FILE` targets a regular file. |
 | `tuxutil/isodl.py` | 386 | Download supported ISOs: catalog of Linux ISOs (Arch, CachyOS, ...) with sha256 verification from official checksum pages, scraped Windows download pages, resumable downloads with lock files, `--sha256`, default target from `$TUXUTIL_DOWNLOAD_URL`. stdlib `urllib` only. |
 | `tuxutil/selfupdate.py` | 86 | Version check: GitHub `releases/latest` redirect -> tag, compared with `pyproject.toml` version. No API, nothing downloaded. |
-| `tuxutil/gui.py` | 1972 | PySide6 GUI, a thin frontend over the CLI: runs `python -m tuxutil ...` via QProcess and parses stdout/`@progress`. Tabs: Doctor, Apps, Tweaks, Updates, Windows ISO, Linux ISO, Flash USB. ISO builder forms are generated from `options --json`. |
+| `tuxutil/gui.py` | 1972 | PySide6 GUI, a thin frontend over the CLI: runs the CLI (`system.self_cmd()`, not `python -m`) via QProcess and parses stdout/`@progress`. Tabs: Doctor, Apps, Tweaks, Updates, Windows ISO, Linux ISO, Flash USB. ISO builder forms are generated from `options --json`. |
 
 ### External commands the app runs (contract stays external in Rust)
 
@@ -208,7 +209,7 @@ The safety architecture is ported as-is, not redesigned:
   so calling the writer directly skips nothing.
 - **Flashing.** Whole disks only; must be removable/USB; refuse if the disk holds a
   system mount, swap, or zram writeback (lsblk/findmnt/swapon + `/sys/block` scan);
-  `--confirm` must equal the device path exactly; `--expect-id` ("size:model:serial")
+  `--confirm` must equal the device path exactly; `--expect-id` ("size:model:serial:diskseq")
   refuses a stick swapped onto the same path; checks run again immediately before the
   write; target opened `O_RDWR|O_EXCL` where applicable; unmount first; raw write in
   1 MiB blocks; sha256 read-back verify unless `--no-verify`; `blockdev --rereadpt`
@@ -278,7 +279,7 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
    - **(a) Prepare: done (2026-12-22).** Both apps were compared command by command
      (options, `--json`, exit codes, error text, `--dry-run` plans, progress lines, GUI
      tabs). The differences that mattered are fixed in the Rust code, and the full list
-     is in that PR. AGENTS.md "Releasing" now describes shipping the binary with its
+     is in that PR. [releasing.md](releasing.md) describes shipping the binary with its
      checksum, and the CI job `binary` builds that file without publishing it.
    - **(b) First release with the binary. Needs the owner's OK.**
      1. Someone opens the binary on a real desktop first: click through the tabs, pick a
@@ -286,9 +287,10 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
         during that job and close it from the taskbar: it must stay open. Agents only ever
         ran the window headless. The file is the `tuxutil-x86_64-linux` artifact of the
         newest CI run on `dev`.
-     2. Sync `dev` to `main` with the version bump, then follow "Releasing". That brings
-        the Rust code to `main`, if an earlier release didn't. On its own it changes
-        nothing for users: `run.sh` and `install.sh` still start the Python app.
+     2. Sync `dev` to `main` with the version bump, then follow
+        [releasing.md](releasing.md). That brings the Rust code to `main`, if an earlier
+        release didn't. On its own it changes nothing for users: `run.sh` and
+        `install.sh` still start the Python app.
      3. The release notes are drafted in [next-release-notes.md](next-release-notes.md).
    - **(c) The switch, in one PR, only after (b) is out. Needs the owner's OK.**
      - `run.sh`: download `releases/latest/download/tuxutil-x86_64-linux` and its
@@ -316,8 +318,9 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
      - Remove the Python package, `tests/*.py`, `pyproject.toml` and the CI job `test`
        (also in `ci-ok`). `Cargo.toml` is then the only place with the version.
      - Text: README ("Start it", the Windows 11 download, the screenshots, "What has
-       been tested"), CONTRIBUTING "Build and test", and AGENTS.md (Architecture, Rust
-       port, Code style, Releasing: a merge into `main` then no longer ships by itself).
+       been tested"), CONTRIBUTING "Build and test", and AGENTS.md with the files
+       it points to in `docs/`: they describe two versions, and a merge into `main` then
+       no longer ships by itself.
 
      Done when `cargo test` is the only test suite and `ci-ok` is green.
 
@@ -365,6 +368,6 @@ ISO, custom Linux ISO, USB flash, then apps/tweaks/updates.
   existing unit tests; don't "simplify".
 - **Install/run model change** — `run.sh` currently downloads a source tarball and
   needs `python3`; after cutover it must fetch a prebuilt binary (release assets) or
-  build with cargo. The release steps in AGENTS.md already cover the binary and its
-  checksum; the scripts change in phase 7 (c).
+  build with cargo. The release steps in [releasing.md](releasing.md) already cover the
+  binary and its checksum; the scripts change in phase 7 (c).
 - **Scope** — Linux-only, same as today; no Windows/macOS targets for the Rust port.

@@ -25,7 +25,7 @@ CI runs all of this (the Python part on 3.10 and 3.13) and builds the Rust relea
 
 ## Branches
 
-`dev` is the default branch. Branch from `dev` (use `feat/<name>` or `fix/<name>`) and open your PR into `dev`. `main` is prod. `dev` and `main` share no history, so a release cherry-picks the dev-only commits into `main` and syncs the bump back to `dev` (see "Releasing" in [AGENTS.md](AGENTS.md)). Don't open other PRs into `main`.
+`dev` is the default branch. Branch from `dev` (use `feat/<name>` or `fix/<name>`) and open your PR into `dev`. `main` is prod. `dev` and `main` share no history, so a release cherry-picks the dev-only commits into `main` and syncs the bump back to `dev` (see [docs/releasing.md](docs/releasing.md)). Don't open other PRs into `main`.
 
 ## Commits
 

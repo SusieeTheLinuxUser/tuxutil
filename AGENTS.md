@@ -53,8 +53,9 @@ cargo fmt --check
 cargo check --no-default-features   # the version without a window
 ```
 - Non-trivial logic gets a small test: `tests/test_<module>.py`, and in Rust a unit test in the module or `tests/test_<module>.rs`.
-- Tests must pass in CI with no root, no ISOs and no network: fixtures and stub executables only.
+- Tests must pass in CI with no root, no ISOs and no network: fixtures and stub executables only. Exception: the FAT test, which CI turns on with `TUXUTIL_FLASH_REAL_FAT_TEST=1`, runs the real `sfdisk`, `mkfs.vfat` and `mcopy` on an image file.
 - CI runs all of this and builds the release file. A PR can only merge when `ci-ok` is green, and that needs every job.
+- Green CI says little about `gui.py`: CI has no PySide6, so it skips nearly all tests of the Python window. They run only where PySide6 is installed.
 
 ## Git workflow
 - `dev` is the default branch, `main` is what users get. Never push to either directly: a local pre-push hook and a GitHub ruleset block it.

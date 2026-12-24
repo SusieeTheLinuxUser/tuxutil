@@ -23,7 +23,7 @@ The Rust version is the crate at the repo root: `Cargo.toml`, `src/`, `tests/*.r
 ## Tests
 
 - `tests/test_*.rs` drive the compiled binary (`env!("CARGO_BIN_EXE_tuxutil")`). Pure logic gets unit tests in the module.
-- Same limits as in Python: no root, no ISOs, no network, and only stub executables on `PATH`.
+- Same limits as in Python: no root, no ISOs, no network, and only stub executables on `PATH`. The FAT test, last in the table below, is an exception.
 - Write stubs with `write_stub` from `tests/common/mod.rs`. A script the test process writes itself sometimes can't start ("Text file busy").
 - A test that cancels a program starts it with `allow_cancel` from the same file. Without it the test fails when a script runs the tests in the background (`cargo test &`).
 - `tests/test_isodl.rs` downloads from a fake HTTP server on 127.0.0.1 inside the test, never from the internet.
@@ -38,4 +38,4 @@ These variables point the app at test data:
 | `TUXUTIL_RELEASES_URL` | Where the update check looks. |
 | `TUXUTIL_PROC_SWAPS`, `TUXUTIL_SYS_BLOCK` | Stand in for `/proc/swaps` and `/sys/block` in the flash checks. |
 | `TUXUTIL_FLASH_TEST_FILE=1` | `flash write` takes a regular file under a `.work` folder as its target, and refuses `/dev`. |
-| `TUXUTIL_FLASH_REAL_FAT_TEST=1` | CI sets it. One test then partitions, formats and fills a disk image file with the real `sfdisk`, `mkfs.vfat` and `mcopy`. Without it that test passes without doing anything. |
+| `TUXUTIL_FLASH_REAL_FAT_TEST=1` | CI sets it. One test then partitions, formats and fills a disk image file with the real `sfdisk`, `mkfs.vfat` and `mcopy`. Without it that test passes without doing anything. The Python twin needs no variable: it runs wherever the three tools are installed, so not in CI. |

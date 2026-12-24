@@ -38,7 +38,7 @@ Agents run on the owner's daily PC, often unattended.
 ## Rules for the code
 - The CLI is a contract: commands, options, JSON and `@` lines. Change it only with the owner's OK.
 - Python 3.10+, standard library only outside `gui.py` (PySide6, lazily imported).
-- Never start a command through a shell. One exception: `as_root_all()` (Rust: `sh_all()`) joins the root commands of a job into one `sh -c`, so the password is asked once. Only commands from the repo's own lists go in there, never user input.
+- Never start a command through a shell. The exception: `as_root_all()` (Rust: `sh_all()`) joins the root commands of a job into one `sh -c`, so the password is asked once. Only commands from the repo's own lists go in there, never user input. Fixed `sh -c` commands in `tweaks.json` are fine too.
 - TuxUtil starts itself through `system.self_cmd()`, never `python -m tuxutil`: `python -m` looks in the current folder first, so a stray `json.py` there would run, even as root.
 - `--dry-run` stops `run()`. `query()` always runs, also in a dry run.
 - Rust: app, tweak, `update` and `doctor --install` commands go only through the `Runner` trait (`src/runner.rs`), never `system::run` or `system::query`. Unit tests pass a `FakeRunner`: a "dry-run" test once started a real `pkexec pacman -Syu`.

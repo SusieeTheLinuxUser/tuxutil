@@ -621,7 +621,8 @@ def _md5_key(rel):
     rel = rel.strip()
     if rel.startswith("*"):
         rel = rel[1:]
-    rel = rel.lstrip("./")
+    # Only the "./" prefix goes: ./.grub.cfg and ./grub.cfg are different files.
+    rel = rel.removeprefix("./").removeprefix("/")
     return "/" + rel
 
 

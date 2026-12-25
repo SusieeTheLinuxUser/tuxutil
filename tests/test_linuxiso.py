@@ -326,6 +326,10 @@ class IsoMetadataTest(unittest.TestCase):
             self.assertEqual(mapped["/md5sum.txt"].read_text(),
                              "22af645d1859cb5ca6da0c484f1f37ea  ./casper/filesystem.squashfs\nccc  ./README\n")
 
+    def test_dropping_a_row_keeps_a_similar_dotfile(self):
+        text = "aaa  ./grub.cfg.sig\nbbb  ./.grub.cfg.sig\n"
+        self.assertEqual(linuxiso.drop_md5_rows(text, ["/grub.cfg.sig"]), "bbb  ./.grub.cfg.sig\n")
+
     def test_the_timeout_goes_only_into_fat_boot_configs(self):
         written = {}
 

@@ -310,6 +310,42 @@ class IsoMetadataTest(unittest.TestCase):
         new = linuxiso.update_md5sum(old, {"/casper/filesystem.squashfs": "ccc"})
         self.assertEqual(new, "ccc  ./casper/filesystem.squashfs\n")
 
+    def test_a_deleted_signature_leaves_md5sum_too(self):
+        squash = "/casper/filesystem.squashfs"
+        old = f"aaa  .{squash}\nbbb  .{squash}.gpg\nccc  ./README\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            packed = Path(tmp) / "new.squashfs"
+            packed.write_bytes(b"new")
+            args = SimpleNamespace(kernel_arg=[], label="", default_timeout=None, hostname="")
+            with patch.object(linuxiso, "extract_file", side_effect=SystemExit), \
+                    patch.object(linuxiso, "_read_small", return_value=old):
+                deletes, mapped = linuxiso._metadata_and_boot(
+                    "x.iso", ["/md5sum.txt", squash, squash + ".gpg"], Path(tmp),
+                    {"squashfs": squash}, "", args, Path(tmp), {squash: packed})
+            self.assertEqual(deletes, [squash + ".gpg"])
+            self.assertEqual(mapped["/md5sum.txt"].read_text(),
+                             "22af645d1859cb5ca6da0c484f1f37ea  ./casper/filesystem.squashfs\nccc  ./README\n")
+
+    def test_dropping_a_row_keeps_a_similar_dotfile(self):
+        text = "aaa  ./grub.cfg.sig\nbbb  ./.grub.cfg.sig\n"
+        self.assertEqual(linuxiso.drop_md5_rows(text, ["/grub.cfg.sig"]), "bbb  ./.grub.cfg.sig\n")
+
+    def test_the_timeout_goes_only_into_fat_boot_configs(self):
+        written = {}
+
+        def fake_run(argv, **_kwargs):
+            if argv[0] == "mdir":
+                return SimpleNamespace(returncode=0, stdout="::/README.txt\n::/EFI/BOOT/grub.cfg\n", stderr="")
+            if "-n" in argv:
+                Path(argv[-1]).write_text("hello\n")
+            else:
+                written[argv[-1]] = Path(argv[-2]).read_text()
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch.object(linuxiso.subprocess, "run", fake_run):
+            linuxiso._patch_fat("efi.img", old_label="", new_label="", kernel_args=[], timeout=5)
+        self.assertEqual(written, {"::/EFI/BOOT/grub.cfg": "set timeout=5\nhello\n"})
+
     def test_signatures_of_changed_files_are_dropped(self):
         stale = linuxiso.stale_signature_paths(
             ["/arch/x86_64/airootfs.sfs.cms.sig", "/arch/x86_64/airootfs.sfs", "/other.sig"],

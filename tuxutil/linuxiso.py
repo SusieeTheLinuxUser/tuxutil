@@ -559,6 +559,18 @@ def render_md5sum(text, updates):
     return ("\n".join(lines) + "\n") if lines else ""
 
 
+def drop_md5_rows(text, deleted):
+    """md5sum.txt body without the rows of files that leave the ISO."""
+    deleted = set(deleted)
+    lines = []
+    for line in text.splitlines():
+        fields = line.split(None, 1)
+        if len(fields) == 2 and _md5_key(fields[1]) in deleted:
+            continue
+        lines.append(line)
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
 def update_md5sum(text, updates):
     """Replace or add md5 lines. ``updates`` maps ISO paths ('/casper/x') to hex digests."""
     lines = []
@@ -609,7 +621,8 @@ def _md5_key(rel):
     rel = rel.strip()
     if rel.startswith("*"):
         rel = rel[1:]
-    rel = rel.lstrip("./")
+    # Only the "./" prefix goes: ./.grub.cfg and ./grub.cfg are different files.
+    rel = rel.removeprefix("./").removeprefix("/")
     return "/" + rel
 
 
@@ -1349,6 +1362,8 @@ def _metadata_and_boot(iso, paths, scratch, info, label, args, root, changed):
         host = work / Path(size_path).name
         host.write_text(run(["du", "-sx", "-B1", str(root)], capture=True).stdout.split()[0] + "\n")
         iso_to_host[size_path] = host
+    # Before md5sum.txt: a deleted signature must not keep its row there, or `md5sum -c` fails.
+    deletes = stale_signature_paths(paths, set(iso_to_host) | {primary, "/md5sum.txt"})
     if "/md5sum.txt" in paths:
         old = _read_small(iso, "/md5sum.txt")
         updates = {}
@@ -1356,10 +1371,9 @@ def _metadata_and_boot(iso, paths, scratch, info, label, args, root, changed):
             if Path(host).is_file():
                 updates[iso_path] = _hash_file(host, "md5")
         md5_host = work / "md5sum.txt"
-        md5_host.write_text(render_md5sum(old, updates))
+        md5_host.write_text(drop_md5_rows(render_md5sum(old, updates), deletes))
         iso_to_host["/md5sum.txt"] = md5_host
 
-    deletes = stale_signature_paths(paths, set(iso_to_host) | {primary})
     # Don't delete a file we are also mapping.
     deletes = [path for path in deletes if path not in iso_to_host]
     return deletes, iso_to_host
@@ -1401,7 +1415,9 @@ def _patch_fat(image, *, old_label, new_label, kernel_args, timeout, hostname=""
                 continue
             text = raw.decode("utf-8", "replace")
             updated = patch_boot_text(text, old_label=old_label, new_label=new_label,
-                                      kernel_args=kernel_args, timeout=timeout,
+                                      kernel_args=kernel_args,
+                                      # A README.txt must not get a "set timeout=" line.
+                                      timeout=timeout if is_boot_config(inner) else None,
                                       kind=boot_kind(inner, text), hostname=hostname)
             if updated == text:
                 continue

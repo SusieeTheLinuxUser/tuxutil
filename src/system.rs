@@ -474,10 +474,13 @@ pub fn as_root(cmd: Vec<String>) -> Result<Vec<String>, String> {
 /// In a terminal somebody can answer, and must: GRUB asks for its disk after that was
 /// replaced, and the update fails without an answer.
 pub fn let_apt_ask(cmd: Vec<String>) -> Vec<String> {
-    let joined = format!("env {NO_QUESTIONS} "); // inside sh_all()'s script
     if cmd.get(1).is_some_and(|c| c == NO_QUESTIONS) {
         return cmd[2..].to_vec();
     }
+    if cmd.first().is_none_or(|c| c != "sh") {
+        return cmd; // not apt: a file name could hold the same text
+    }
+    let joined = format!("env {NO_QUESTIONS} "); // inside sh_all()'s script
     cmd.iter().map(|c| c.replace(&joined, "")).collect()
 }
 

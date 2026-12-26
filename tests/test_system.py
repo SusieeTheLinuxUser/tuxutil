@@ -91,6 +91,8 @@ class RootAndErrorsTest(unittest.TestCase):
                 self.assertEqual(" ".join(system.as_root(install)), f"{env}apt-get install -y {keep}")
                 self.assertEqual(system.as_root_all(update)[2],
                                  f"apt-get update && {env}apt-get dist-upgrade -y {keep}")
+                flash = ["tuxutil", "flash", "/env DEBIAN_FRONTEND=noninteractive x.iso"]
+                self.assertEqual(system.as_root(flash), flash)
 
     def test_nixos_update_does_not_pretend_it_ran(self):
         # Family is recognized, but there is no native update command. Exit 0

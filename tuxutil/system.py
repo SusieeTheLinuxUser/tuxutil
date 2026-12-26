@@ -147,6 +147,8 @@ def _let_apt_ask(cmd):
     replaced, and the update fails without an answer."""
     if NO_QUESTIONS in cmd[1:2]:
         return cmd[2:]
+    if cmd[:1] != ["sh"]:
+        return cmd  # not apt: a file name could hold the same text
     return [str(c).replace(f"env {NO_QUESTIONS} ", "") for c in cmd]  # as_root_all()'s script
 
 

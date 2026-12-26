@@ -250,6 +250,12 @@ class LinuxDriveTest(unittest.TestCase):
         # Like exFAT and FAT, /proc cannot hold a new link.
         with self.assertRaisesRegex(SystemExit, "exFAT"):
             linuxiso.require_linux_drive(Path("/proc"))
+        # NTFS mounted with fmask=0177: chmod works, but every file stays 0600.
+        real = Path.chmod
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(Path, "chmod", lambda path, mode: real(path, 0o600)), \
+                self.assertRaisesRegex(SystemExit, "NTFS"):
+            linuxiso.require_linux_drive(Path(tmp))
 
 
 class SiblingTest(unittest.TestCase):

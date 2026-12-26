@@ -781,9 +781,13 @@ fn require_linux_drive(dir: &Path) -> Result<(), CliErr> {
     let file = dir.join("mode-test");
     let kept = std::os::unix::fs::symlink("x", dir.join("link-test"))
         .and_then(|()| std::fs::write(&file, ""))
-        .and_then(|()| std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600)))
-        .and_then(|()| std::fs::metadata(&file))
-        .is_ok_and(|md| md.permissions().mode() & 0o777 == 0o600);
+        .is_ok()
+        // Two modes: a mount option can give every file one of them.
+        && [0o600, 0o755].into_iter().all(|mode| {
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(mode))
+                .and_then(|()| std::fs::metadata(&file))
+                .is_ok_and(|md| md.permissions().mode() & 0o777 == mode)
+        });
     if kept {
         return Ok(());
     }

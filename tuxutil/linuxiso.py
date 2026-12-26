@@ -195,8 +195,10 @@ def require_linux_drive(folder):
     try:
         os.symlink("x", folder / "link-test")
         test.touch()
-        test.chmod(0o600)
-        kept = test.stat().st_mode & 0o777 == 0o600
+        kept = True
+        for mode in (0o600, 0o755):  # two: a mount option can give every file one of them
+            test.chmod(mode)
+            kept = kept and test.stat().st_mode & 0o777 == mode
     except OSError:
         kept = False
     if not kept:

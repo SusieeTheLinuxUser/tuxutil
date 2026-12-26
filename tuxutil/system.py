@@ -14,11 +14,14 @@ DRY_RUN = False
 # Makes dpkg keep a config file the user changed instead of asking. The window has nobody
 # to answer that, and the update would wait forever.
 KEEP_CONFIG = "Dpkg::Options::=--force-confdef,confold"
+# The same for questions packages ask through debconf. pkexec drops the environment, so
+# it has to be part of the command.
+NO_QUESTIONS = "DEBIAN_FRONTEND=noninteractive"
 
 # family -> command prefix that installs packages non-interactively.
 INSTALL_CMD = {
     "arch": ["pacman", "-S", "--needed", "--noconfirm"],
-    "debian": ["apt-get", "install", "-y", "-o", KEEP_CONFIG],
+    "debian": ["env", NO_QUESTIONS, "apt-get", "install", "-y", "-o", KEEP_CONFIG],
     "fedora": ["dnf", "install", "-y"],
     "suse": ["zypper", "-n", "install"],
     "void": ["xbps-install", "-y"],
@@ -28,7 +31,7 @@ INSTALL_CMD = {
 }
 REMOVE_CMD = {
     "arch": ["pacman", "-Rns", "--noconfirm"],
-    "debian": ["apt-get", "remove", "-y"],
+    "debian": ["env", NO_QUESTIONS, "apt-get", "remove", "-y", "-o", KEEP_CONFIG],
     "fedora": ["dnf", "remove", "-y"],
     "suse": ["zypper", "-n", "remove"],
     "void": ["xbps-remove", "-y"],
@@ -38,7 +41,7 @@ REMOVE_CMD = {
 }
 UPDATE_CMDS = {
     "arch": [["pacman", "-Syu", "--noconfirm"]],
-    "debian": [["apt-get", "update"], ["apt-get", "dist-upgrade", "-y", "-o", KEEP_CONFIG]],
+    "debian": [["apt-get", "update"], ["env", NO_QUESTIONS, "apt-get", "dist-upgrade", "-y", "-o", KEEP_CONFIG]],
     "fedora": [["dnf", "upgrade", "-y"]],
     "suse": [["zypper", "-n", "dup"]],
     "void": [["xbps-install", "-Syu"]],

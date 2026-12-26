@@ -140,7 +140,7 @@ fn dry_run_debian_install_batches_apt_update_and_install_in_one_escalation() {
     assert!(line.contains("sh -c"), "{line}");
     assert!(line.contains("apt-get update || true"), "{line}");
     assert!(
-        line.contains("apt-get install -y -o Dpkg::Options::=--force-confdef,confold vlc"),
+        line.contains("env DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef,confold vlc"),
         "{line}"
     );
 }

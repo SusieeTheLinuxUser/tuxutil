@@ -1017,7 +1017,7 @@ mod tests {
                     "pkexec",
                     "sh",
                     "-c",
-                    "apt-get update && apt-get dist-upgrade -y -o Dpkg::Options::=--force-confdef,confold"
+                    "apt-get update && env DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y -o Dpkg::Options::=--force-confdef,confold"
                 ]),
                 argv(&["flatpak", "update", "-y"]),
             ]
@@ -1035,7 +1035,10 @@ mod tests {
         install_tools(&runner, "debian", &argv(&["7z"])).unwrap();
         for cmd in runner.executed() {
             let cmd = cmd.join(" ");
-            assert_eq!(cmd.contains("apt-get"), cmd.contains("confold"), "{cmd}");
+            // dpkg's own question, and the ones packages ask through debconf (GRUB does).
+            for want in ["confold", "DEBIAN_FRONTEND=noninteractive"] {
+                assert_eq!(cmd.contains("apt-get"), cmd.contains(want), "{cmd}");
+            }
         }
     }
 

@@ -222,9 +222,9 @@ def change(args, verb):
     distro = system.detect()
     apps = select(load(), args.ids)
     for app in apps:
-        # The package manager would take the desktop along, because that needs these.
+        # The package manager would take along what needs these: the desktop, or zypper itself.
         if verb == "remove" and app.get("removable") is False:
-            raise SystemExit(f"{app['name']} was not removed: the desktop needs it and would be removed too.")
+            raise SystemExit(f"{app['name']} can't be removed here: important parts of the system would go with it. Nothing was removed.")
     installed = installed_names(distro.family, strict=True) if verb == "remove" else None
     native, flatpaks, unavailable = plan(apps, distro, installed)
     if unavailable:

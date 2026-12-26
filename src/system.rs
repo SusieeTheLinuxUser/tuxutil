@@ -24,12 +24,23 @@ pub fn dry_run() -> bool {
 /// Makes dpkg keep a config file the user changed instead of asking. The window has nobody
 /// to answer that, and the update would fail every time.
 const KEEP_CONFIG: &str = "Dpkg::Options::=--force-confdef,confold";
+/// The same for questions packages ask through debconf. pkexec drops the environment, so
+/// it has to be part of the command.
+const NO_QUESTIONS: &str = "DEBIAN_FRONTEND=noninteractive";
 
 /// family -> command prefix that installs packages non-interactively.
 pub fn install_cmd(family: &str) -> Option<&'static [&'static str]> {
     Some(match family {
         "arch" => &["pacman", "-S", "--needed", "--noconfirm"],
-        "debian" => &["apt-get", "install", "-y", "-o", KEEP_CONFIG],
+        "debian" => &[
+            "env",
+            NO_QUESTIONS,
+            "apt-get",
+            "install",
+            "-y",
+            "-o",
+            KEEP_CONFIG,
+        ],
         "fedora" => &["dnf", "install", "-y"],
         "suse" => &["zypper", "-n", "install"],
         "void" => &["xbps-install", "-y"],
@@ -43,7 +54,15 @@ pub fn install_cmd(family: &str) -> Option<&'static [&'static str]> {
 pub fn remove_cmd(family: &str) -> Option<&'static [&'static str]> {
     Some(match family {
         "arch" => &["pacman", "-Rns", "--noconfirm"],
-        "debian" => &["apt-get", "remove", "-y"],
+        "debian" => &[
+            "env",
+            NO_QUESTIONS,
+            "apt-get",
+            "remove",
+            "-y",
+            "-o",
+            KEEP_CONFIG,
+        ],
         "fedora" => &["dnf", "remove", "-y"],
         "suse" => &["zypper", "-n", "remove"],
         "void" => &["xbps-remove", "-y"],
@@ -60,7 +79,15 @@ pub fn update_cmds(family: &str) -> Option<&'static [&'static [&'static str]]> {
         "arch" => &[&["pacman", "-Syu", "--noconfirm"]],
         "debian" => &[
             &["apt-get", "update"],
-            &["apt-get", "dist-upgrade", "-y", "-o", KEEP_CONFIG],
+            &[
+                "env",
+                NO_QUESTIONS,
+                "apt-get",
+                "dist-upgrade",
+                "-y",
+                "-o",
+                KEEP_CONFIG,
+            ],
         ],
         "fedora" => &[&["dnf", "upgrade", "-y"]],
         "suse" => &[&["zypper", "-n", "dup"]],

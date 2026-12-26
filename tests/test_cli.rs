@@ -78,7 +78,7 @@ fn dry_run_update_prints_one_joined_root_command() {
     // No escalation binary is on PATH and dry-run needs none, so the line is the bare argv.
     assert_eq!(
         lines[0],
-        "$ sh -c 'apt-get update && apt-get dist-upgrade -y -o Dpkg::Options::=--force-confdef,confold'"
+        "$ sh -c 'apt-get update && env DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y -o Dpkg::Options::=--force-confdef,confold'"
     );
 }
 
@@ -191,7 +191,9 @@ fn failed_escalated_command_is_one_line_with_its_exit_code() {
     assert_eq!(out.status.code(), Some(2));
     let err = stderr(&out);
     assert!(
-        err.contains("Command failed (exit 2): pkexec apt-get install -y"),
+        err.contains(
+            "Command failed (exit 2): pkexec env DEBIAN_FRONTEND=noninteractive apt-get install -y"
+        ),
         "{err}"
     );
     assert!(

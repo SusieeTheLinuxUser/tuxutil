@@ -64,7 +64,6 @@
       "arch": [
         "torbrowser-launcher"
       ],
-      "debian": [],
       "fedora": [
         "torbrowser-launcher"
       ],
@@ -466,7 +465,6 @@
       "arch": [
         "steam"
       ],
-      "debian": [],
       "ubuntu": [
         "steam-installer"
       ]
@@ -482,7 +480,6 @@
       "arch": [
         "lutris"
       ],
-      "debian": [],
       "fedora": [
         "lutris"
       ],
@@ -593,7 +590,6 @@
       "arch": [
         "prismlauncher"
       ],
-      "debian": [],
       "suse": [
         "prismlauncher"
       ],
@@ -622,7 +618,6 @@
       "arch": [
         "gamescope"
       ],
-      "debian": [],
       "fedora": [
         "gamescope"
       ],
@@ -1073,7 +1068,6 @@
       "arch": [
         "telegram-desktop"
       ],
-      "debian": [],
       "suse": [
         "telegram-desktop"
       ],

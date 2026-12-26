@@ -84,6 +84,8 @@ class CatalogTest(unittest.TestCase):
             flatpak = app.get("flatpak") or ""
             self.assertIsInstance(flatpak, str)
             for family in FAMILIES:
+                if (app["id"], family) == ("gamescope", "debian"):
+                    continue  # not in Debian stable, and Flathub has no app for it
                 self.assertTrue(packages.get(family) or flatpak, app["id"])
         for category in ("browsers", "dev", "gaming", "media", "office", "chat", "utilities", "security", "system"):
             self.assertIn(category, categories)

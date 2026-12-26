@@ -81,9 +81,14 @@ class CatalogTest(unittest.TestCase):
                     continue
                 self.assertIn(family, system.INSTALL_CMD)
                 self.assertTrue(names)
+            for family, names in app.get("also_installed", {}).items():
+                self.assertIn(family, system.INSTALL_CMD)
+                self.assertTrue(names and all(isinstance(name, str) and name for name in names))
             flatpak = app.get("flatpak") or ""
             self.assertIsInstance(flatpak, str)
             for family in FAMILIES:
+                if (app["id"], family) == ("gamescope", "debian"):
+                    continue  # not in Debian stable, and Flathub has no app for it
                 self.assertTrue(packages.get(family) or flatpak, app["id"])
         for category in ("browsers", "dev", "gaming", "media", "office", "chat", "utilities", "security", "system"):
             self.assertIn(category, categories)
@@ -306,6 +311,20 @@ class RemovePlanTest(unittest.TestCase):
         ):
             native, flatpaks, _ = apps.plan([self.APP], self.DISTRO, installed)
             self.assertEqual((native, flatpaks), want, installed)
+
+    def test_debian_steam_from_contrib_is_listed_and_removed_but_never_installed(self):
+        steam = next(app for app in apps.load() if app["id"] == "steam")
+        native = {"steam-installer"}
+        self.assertTrue(apps.view(steam, "debian", native, set())["installed"])
+        self.assertEqual(apps.plan([steam], "debian", (native, set())), (["steam-installer"], [], []))
+        self.assertEqual(apps.plan([steam], "debian"), ([], ["com.valvesoftware.Steam"], []))
+
+    def test_suse_nodejs_removal_takes_the_real_package_too(self):
+        # nodejs-default is empty and only pulls in the numbered package.
+        node = next(app for app in apps.load() if app["id"] == "nodejs")
+        native = {"nodejs-default", "nodejs26"}
+        self.assertEqual(apps.plan([node], "suse", (native, set()))[0], ["nodejs-default", "nodejs26"])
+        self.assertEqual(apps.plan([node], "suse")[0], ["nodejs-default"])
 
     def test_nothing_installed_plans_nothing(self):
         # Removing an app that is not installed must plan no packages, not all of them.

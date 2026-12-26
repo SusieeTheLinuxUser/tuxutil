@@ -64,13 +64,18 @@
       "arch": [
         "torbrowser-launcher"
       ],
-      "debian": [
-        "torbrowser-launcher"
-      ],
       "fedora": [
         "torbrowser-launcher"
       ],
       "suse": [
+        "torbrowser-launcher"
+      ],
+      "ubuntu": [
+        "torbrowser-launcher"
+      ]
+    },
+    "also_installed": {
+      "debian": [
         "torbrowser-launcher"
       ]
     },
@@ -334,7 +339,7 @@
     "id": "nodejs",
     "name": "Node.js",
     "category": "dev",
-    "description": "Node.js runtime. openSUSE Factory currently ships it as nodejs24.",
+    "description": "Node.js runtime. On openSUSE, nodejs-default pulls in the current version.",
     "packages": {
       "arch": [
         "nodejs"
@@ -346,7 +351,15 @@
         "nodejs"
       ],
       "suse": [
-        "nodejs24"
+        "nodejs-default"
+      ]
+    },
+    "also_installed": {
+      "suse": [
+        "nodejs20",
+        "nodejs22",
+        "nodejs24",
+        "nodejs26"
       ]
     }
   },
@@ -460,11 +473,16 @@
     "id": "steam",
     "name": "Steam",
     "category": "gaming",
-    "description": "Steam. The amd64 Debian and Ubuntu package is steam-installer. Fedora and openSUSE use Flathub.",
+    "description": "Steam. Ubuntu's amd64 package is steam-installer. Debian, Fedora and openSUSE use Flathub.",
     "packages": {
       "arch": [
         "steam"
       ],
+      "ubuntu": [
+        "steam-installer"
+      ]
+    },
+    "also_installed": {
       "debian": [
         "steam-installer"
       ]
@@ -480,13 +498,18 @@
       "arch": [
         "lutris"
       ],
-      "debian": [
-        "lutris"
-      ],
       "fedora": [
         "lutris"
       ],
       "suse": [
+        "lutris"
+      ],
+      "ubuntu": [
+        "lutris"
+      ]
+    },
+    "also_installed": {
+      "debian": [
         "lutris"
       ]
     },
@@ -585,18 +608,20 @@
     "id": "prism-launcher",
     "name": "Prism Launcher",
     "category": "gaming",
-    "description": "Prism Launcher for Minecraft. Ubuntu 24.04 does not ship prismlauncher, so Ubuntu and its derivatives use Flathub.",
+    "description": "Prism Launcher for Minecraft. Debian and Ubuntu 24.04 do not ship prismlauncher, so Debian, Ubuntu and its derivatives use Flathub.",
     "packages": {
       "arch": [
-        "prismlauncher"
-      ],
-      "debian": [
         "prismlauncher"
       ],
       "suse": [
         "prismlauncher"
       ],
       "ubuntu": []
+    },
+    "also_installed": {
+      "debian": [
+        "prismlauncher"
+      ]
     },
     "flatpak": "org.prismlauncher.PrismLauncher"
   },
@@ -616,12 +641,9 @@
     "id": "gamescope",
     "name": "Gamescope",
     "category": "gaming",
-    "description": "Gamescope micro-compositor. Ubuntu 24.04 does not ship this package, so the app is not offered there.",
+    "description": "Gamescope micro-compositor. Debian and Ubuntu 24.04 do not ship this package, so the app is not offered there.",
     "packages": {
       "arch": [
-        "gamescope"
-      ],
-      "debian": [
         "gamescope"
       ],
       "fedora": [
@@ -631,6 +653,11 @@
         "gamescope"
       ],
       "ubuntu": []
+    },
+    "also_installed": {
+      "debian": [
+        "gamescope"
+      ]
     }
   },
   {
@@ -1069,18 +1096,20 @@
     "id": "telegram",
     "name": "Telegram",
     "category": "chat",
-    "description": "Telegram Desktop. Ubuntu 24.04 does not ship telegram-desktop, so Ubuntu and its derivatives use Flathub.",
+    "description": "Telegram Desktop. Debian and Ubuntu 24.04 do not ship telegram-desktop, so Debian, Ubuntu and its derivatives use Flathub.",
     "packages": {
       "arch": [
-        "telegram-desktop"
-      ],
-      "debian": [
         "telegram-desktop"
       ],
       "suse": [
         "telegram-desktop"
       ],
       "ubuntu": []
+    },
+    "also_installed": {
+      "debian": [
+        "telegram-desktop"
+      ]
     },
     "flatpak": "org.telegram.desktop"
   },
@@ -1609,11 +1638,13 @@
     "id": "bitwarden",
     "name": "Bitwarden",
     "category": "security",
-    "description": "Bitwarden desktop. Arch and openSUSE package it; Debian and Fedora use Flathub.",
+    "description": "Bitwarden desktop. Arch packages it; Debian, Fedora and openSUSE use Flathub.",
     "packages": {
       "arch": [
         "bitwarden"
-      ],
+      ]
+    },
+    "also_installed": {
       "suse": [
         "bitwarden"
       ]

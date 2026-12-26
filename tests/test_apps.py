@@ -319,6 +319,13 @@ class RemovePlanTest(unittest.TestCase):
         self.assertEqual(apps.plan([steam], "debian", (native, set())), (["steam-installer"], [], []))
         self.assertEqual(apps.plan([steam], "debian"), ([], ["com.valvesoftware.Steam"], []))
 
+    def test_suse_nodejs_removal_takes_the_real_package_too(self):
+        # nodejs-default is empty and only pulls in the numbered package.
+        node = next(app for app in apps.load() if app["id"] == "nodejs")
+        native = {"nodejs-default", "nodejs26"}
+        self.assertEqual(apps.plan([node], "suse", (native, set()))[0], ["nodejs-default", "nodejs26"])
+        self.assertEqual(apps.plan([node], "suse")[0], ["nodejs-default"])
+
     def test_nothing_installed_plans_nothing(self):
         # Removing an app that is not installed must plan no packages, not all of them.
         native, flatpaks, unavailable = apps.plan([self.APP], self.DISTRO, (set(), set()))

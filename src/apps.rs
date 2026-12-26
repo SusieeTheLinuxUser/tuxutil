@@ -701,6 +701,19 @@ mod tests {
     }
 
     #[test]
+    fn suse_nodejs_removal_takes_the_real_package_too() {
+        // nodejs-default is empty and only pulls in the numbered package.
+        let node = load().unwrap().into_iter().find(|a| a["id"] == "nodejs");
+        let node = node.unwrap();
+        let native = HashSet::from(["nodejs-default", "nodejs26"].map(String::from));
+        let none = HashSet::new();
+        let d = distro("suse", "suse");
+        let removed = plan(&[&node], &d, Some((&native, &none))).0;
+        assert_eq!(removed, ["nodejs-default", "nodejs26"]);
+        assert_eq!(plan(&[&node], &d, None).0, ["nodejs-default"]);
+    }
+
+    #[test]
     fn remove_runs_nothing_when_the_installed_list_cannot_be_read() {
         // Either query failing must stop it: "unknown" is not "not installed".
         for answers in [

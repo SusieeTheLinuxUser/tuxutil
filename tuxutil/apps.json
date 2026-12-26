@@ -356,7 +356,10 @@
     },
     "also_installed": {
       "suse": [
-        "nodejs24"
+        "nodejs20",
+        "nodejs22",
+        "nodejs24",
+        "nodejs26"
       ]
     }
   },
@@ -1638,6 +1641,11 @@
     "description": "Bitwarden desktop. Arch packages it; Debian, Fedora and openSUSE use Flathub.",
     "packages": {
       "arch": [
+        "bitwarden"
+      ]
+    },
+    "also_installed": {
+      "suse": [
         "bitwarden"
       ]
     },

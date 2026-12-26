@@ -4,6 +4,7 @@
 //! uses [`RealRunner`]; unit tests use [`FakeRunner`], which records each argv
 //! and starts nothing, so the real (not dry-run) path can be tested safely.
 
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -20,6 +21,8 @@ pub trait Runner {
     fn has_in(&self, binary: &str, extra_dirs: &str) -> bool;
     fn euid(&self) -> u32;
     fn desktop(&self) -> bool;
+    /// Can the user answer a question a command asks? Not when the window started us.
+    fn terminal(&self) -> bool;
 
     fn has(&self, binary: &str) -> bool {
         self.has_in(binary, "")
@@ -35,7 +38,10 @@ pub trait Runner {
     }
 
     /// [`Runner::run`] as root, behind pkexec/sudo/doas when needed.
-    fn run_as_root(&self, cmd: Vec<String>) -> Result<(), CliErr> {
+    fn run_as_root(&self, mut cmd: Vec<String>) -> Result<(), CliErr> {
+        if self.terminal() {
+            cmd = system::let_apt_ask(cmd);
+        }
         let cmd = system::as_root_impl(cmd, self.euid(), self.desktop(), self.dry_run(), |b| {
             self.has(b)
         })
@@ -94,6 +100,10 @@ impl Runner for RealRunner {
     fn desktop(&self) -> bool {
         system::desktop_session()
     }
+
+    fn terminal(&self) -> bool {
+        std::io::stdin().is_terminal()
+    }
 }
 
 #[cfg(test)]
@@ -114,6 +124,7 @@ mod fake {
         pub dry_run: bool,
         pub euid: u32,
         pub desktop: bool,
+        pub terminal: bool,
         /// Tools that count as missing.
         pub missing: Vec<&'static str>,
         /// Tools in /usr/sbin, which is not on this user's PATH.
@@ -135,6 +146,7 @@ mod fake {
                 dry_run: false,
                 euid: 1000,
                 desktop: true,
+                terminal: false,
                 missing: Vec::new(),
                 in_sbin: Vec::new(),
                 answers: Vec::new(),
@@ -192,6 +204,10 @@ mod fake {
 
         fn desktop(&self) -> bool {
             self.desktop
+        }
+
+        fn terminal(&self) -> bool {
+            self.terminal
         }
     }
 }

@@ -36,6 +36,7 @@ linuxiso info: {"family","squashfs","label","arch","supported":bool,"notes"}
 flash list:    [{"path","id","model","size_bytes":int,"transport","removable":bool,"safe":bool,"reason","mounted":[...]}]
                id = "size:model:serial:diskseq" (":diskseq" left out on kernels without /sys/block/X/diskseq). Pass it as
                --expect-id (the GUI does) so a stick or card swapped onto the same /dev path is refused.
+               Don't save it: the kernel's diskseq starts again after a reboot.
                Without it, `flash write` holds on to the disk that was there when it started.
                mounted = every mount point on the disk; a safe disk may still have data mounts, which the GUI warns about and never pre-selects.
 iso list:      [{"id","name","kind":"linux|windows","direct":bool,"page","notes"}]

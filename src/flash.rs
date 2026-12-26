@@ -772,15 +772,16 @@ pub fn disk_id(node: &Value) -> String {
     id
 }
 
-/// Is this disk the one the id was made for? The kernel never gives a diskseq out twice,
-/// so with one, model and serial don't count: an lsblk without udev (Homebrew's, often
-/// first in the user's PATH) can't read them. Without one, a missing serial is no match.
+/// Is this disk the one the id was made for? The kernel never gives a diskseq out twice
+/// until a reboot, so with one, a missing serial is fine: an lsblk without udev
+/// (Homebrew's, often first in the user's PATH) can't read it. Without one, it is no match.
 fn same_disk(id: &str, expect: &str) -> bool {
-    let kernel = |id: &str| {
-        let parts: Vec<&str> = id.split(':').collect();
-        (parts.len() == 4).then(|| (parts[0].to_string(), parts[3].to_string()))
-    };
-    id == expect || (kernel(id).is_some() && kernel(id) == kernel(expect))
+    let (a, b): (Vec<&str>, Vec<&str>) = (id.split(':').collect(), expect.split(':').collect());
+    id == expect
+        || (a.len() == 4
+            && b.len() == 4
+            && (a[0], a[3]) == (b[0], b[3])
+            && (a[2] == b[2] || a[2].is_empty() || b[2].is_empty()))
 }
 
 pub fn list_disks(
@@ -3208,6 +3209,8 @@ mod write_tests {
         // Homebrew's lsblk, first in the user's PATH, can't read serials. Root's can.
         assert!(same_disk("8:Ultra Fit:S1:7", "8:Ultra::7"));
         assert!(!same_disk("8:Ultra:S1:8", "8:Ultra:S1:7"));
+        // An id saved before a reboot: the kernel's numbers start again.
+        assert!(!same_disk("8:Ultra:S2:7", "8:Ultra:S1:7"));
         assert!(!same_disk("9:Ultra:S1:7", "8:Ultra:S1:7"));
         // Without the kernel's number, everything has to match.
         assert!(same_disk("8:Ultra:S1", "8:Ultra:S1"));

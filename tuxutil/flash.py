@@ -367,11 +367,12 @@ def disk_id(node):
 
 
 def same_disk(disk, expect):
-    """Is this disk the one the id was made for? The kernel never gives a diskseq out twice,
-    so with one, model and serial don't count: an lsblk without udev (Homebrew's, often
-    first in the user's PATH) can't read them. Without one, a missing serial is no match."""
+    """Is this disk the one the id was made for? The kernel never gives a diskseq out twice
+    until a reboot, so with one, a missing serial is fine: an lsblk without udev
+    (Homebrew's, often first in the user's PATH) can't read it. Without one, it is no match."""
     a, b = disk.split(":"), expect.split(":")
-    return disk == expect or (len(a) == len(b) == 4 and (a[0], a[3]) == (b[0], b[3]))
+    return disk == expect or (len(a) == len(b) == 4 and (a[0], a[3]) == (b[0], b[3])
+                              and (a[2] == b[2] or not a[2] or not b[2]))
 
 
 def list_disks(normal, inverse, findmnt_doc, swaps_text, zram_backing=()):

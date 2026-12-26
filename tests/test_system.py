@@ -60,6 +60,7 @@ class RootAndErrorsTest(unittest.TestCase):
         out = io.StringIO()
         try:
             with mock.patch("tuxutil.system.detect", return_value=distro), \
+                    mock.patch("tuxutil.system.in_terminal", return_value=False), \
                     mock.patch("tuxutil.cli.shutil.which", return_value=None), \
                     redirect_stdout(out):
                 rc = cli.main(["--dry-run", "update"])
@@ -80,6 +81,16 @@ class RootAndErrorsTest(unittest.TestCase):
             # dpkg's own question, and the ones packages ask through debconf (GRUB does).
             self.assertIn("Dpkg::Options::=--force-confdef,confold", cmd)
             self.assertIn("DEBIAN_FRONTEND=noninteractive", cmd)
+
+    def test_packages_can_ask_in_a_terminal(self):
+        install, update = system.INSTALL_CMD["debian"], system.UPDATE_CMDS["debian"]
+        keep = "-o Dpkg::Options::=--force-confdef,confold"
+        for terminal, env in ((True, ""), (False, "env DEBIAN_FRONTEND=noninteractive ")):
+            with mock.patch("tuxutil.system.in_terminal", return_value=terminal), \
+                    mock.patch("tuxutil.system.os.geteuid", return_value=0):
+                self.assertEqual(" ".join(system.as_root(install)), f"{env}apt-get install -y {keep}")
+                self.assertEqual(system.as_root_all(update)[2],
+                                 f"apt-get update && {env}apt-get dist-upgrade -y {keep}")
 
     def test_nixos_update_does_not_pretend_it_ran(self):
         # Family is recognized, but there is no native update command. Exit 0

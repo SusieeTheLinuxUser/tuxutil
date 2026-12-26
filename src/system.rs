@@ -25,7 +25,7 @@ pub fn dry_run() -> bool {
 /// to answer that, and the update would fail every time.
 const KEEP_CONFIG: &str = "Dpkg::Options::=--force-confdef,confold";
 /// The same for questions packages ask through debconf. pkexec drops the environment, so
-/// it has to be part of the command.
+/// it has to be part of the command. Left out in a terminal, see [`let_apt_ask`].
 const NO_QUESTIONS: &str = "DEBIAN_FRONTEND=noninteractive";
 
 /// family -> command prefix that installs packages non-interactively.
@@ -469,6 +469,16 @@ pub fn as_root(cmd: Vec<String>) -> Result<Vec<String>, String> {
     as_root_impl(cmd, euid(), desktop_session(), dry_run(), |b| {
         which(b).is_some()
     })
+}
+
+/// In a terminal somebody can answer, and must: GRUB asks for its disk after that was
+/// replaced, and the update fails without an answer.
+pub fn let_apt_ask(cmd: Vec<String>) -> Vec<String> {
+    let joined = format!("env {NO_QUESTIONS} "); // inside sh_all()'s script
+    if cmd.get(1).is_some_and(|c| c == NO_QUESTIONS) {
+        return cmd[2..].to_vec();
+    }
+    cmd.iter().map(|c| c.replace(&joined, "")).collect()
 }
 
 pub(crate) fn as_root_impl(

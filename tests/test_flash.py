@@ -413,6 +413,8 @@ class WriteGuardTest(unittest.TestCase):
         # Homebrew's lsblk, first in the user's PATH, can't read serials. Root's can.
         self.assertTrue(flash.same_disk("8:Ultra Fit:S1:7", "8:Ultra::7"))
         self.assertFalse(flash.same_disk("8:Ultra:S1:8", "8:Ultra:S1:7"))
+        # An id saved before a reboot: the kernel's numbers start again.
+        self.assertFalse(flash.same_disk("8:Ultra:S2:7", "8:Ultra:S1:7"))
         self.assertFalse(flash.same_disk("9:Ultra:S1:7", "8:Ultra:S1:7"))
         # Without the kernel's number, everything has to match.
         self.assertTrue(flash.same_disk("8:Ultra:S1", "8:Ultra:S1"))

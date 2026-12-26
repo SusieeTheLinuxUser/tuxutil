@@ -1043,6 +1043,27 @@ mod tests {
     }
 
     #[test]
+    fn packages_can_ask_in_a_terminal() {
+        let mut runner = FakeRunner::desktop_user();
+        runner.terminal = true;
+        cmd_update(&runner, &distro("debian")).unwrap();
+        install_tools(&runner, "debian", &argv(&["7z"])).unwrap();
+        let keep = "-o Dpkg::Options::=--force-confdef,confold";
+        assert_eq!(
+            runner
+                .executed()
+                .iter()
+                .map(|c| c.join(" "))
+                .collect::<Vec<_>>(),
+            [
+                format!("pkexec sh -c apt-get update && apt-get dist-upgrade -y {keep}"),
+                "flatpak update -y".into(),
+                format!("pkexec apt-get install -y {keep} p7zip-full"),
+            ]
+        );
+    }
+
+    #[test]
     fn install_tools_maps_tools_to_packages_once_each() {
         let runner = FakeRunner::desktop_user();
         let missing = argv(&["mksquashfs", "unsquashfs", "7z"]);

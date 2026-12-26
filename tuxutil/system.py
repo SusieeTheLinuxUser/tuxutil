@@ -15,7 +15,7 @@ DRY_RUN = False
 # to answer that, and the update would wait forever.
 KEEP_CONFIG = "Dpkg::Options::=--force-confdef,confold"
 # The same for questions packages ask through debconf. pkexec drops the environment, so
-# it has to be part of the command.
+# it has to be part of the command. Left out in a terminal, see _let_apt_ask().
 NO_QUESTIONS = "DEBIAN_FRONTEND=noninteractive"
 
 # family -> command prefix that installs packages non-interactively.
@@ -137,8 +137,23 @@ def require_tools(tools):
                          f"(or run: tuxutil doctor --install)")
 
 
+def in_terminal():
+    """Can the user answer a question a command asks? Not when the window started us."""
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def _let_apt_ask(cmd):
+    """In a terminal somebody can answer, and must: GRUB asks for its disk after that was
+    replaced, and the update fails without an answer."""
+    if NO_QUESTIONS in cmd[1:2]:
+        return cmd[2:]
+    return [str(c).replace(f"env {NO_QUESTIONS} ", "") for c in cmd]  # as_root_all()'s script
+
+
 def as_root(cmd):
     """Prefix cmd so it runs as root: nothing if root, pkexec on a desktop, else sudo."""
+    if in_terminal():
+        cmd = _let_apt_ask(list(cmd))
     if os.geteuid() == 0:
         return list(cmd)
     desktop = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")

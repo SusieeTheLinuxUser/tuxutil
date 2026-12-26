@@ -18,7 +18,8 @@ ID_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 def invoke(argv):
     out, err = io.StringIO(), io.StringIO()
     try:
-        with redirect_stdout(out), redirect_stderr(err):
+        with redirect_stdout(out), redirect_stderr(err), \
+                mock.patch("tuxutil.system.in_terminal", return_value=False):
             try:
                 rc = cli.main(argv)
             except SystemExit as exc:

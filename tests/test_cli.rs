@@ -78,7 +78,7 @@ fn dry_run_update_prints_one_joined_root_command() {
     // No escalation binary is on PATH and dry-run needs none, so the line is the bare argv.
     assert_eq!(
         lines[0],
-        "$ sh -c 'apt-get update && apt-get dist-upgrade -y'"
+        "$ sh -c 'apt-get update && apt-get dist-upgrade -y -o Dpkg::Options::=--force-confdef,confold'"
     );
 }
 

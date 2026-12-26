@@ -387,6 +387,14 @@ pub fn change(
 ) -> Result<i32, CliErr> {
     let catalog = load().map_err(CliErr::Msg)?;
     let apps = select(&catalog, ids).map_err(CliErr::Msg)?;
+    // The package manager would take the desktop along, because that needs these.
+    let needed = |app: &&&Value| verb == "remove" && app["removable"] == false;
+    if let Some(app) = apps.iter().find(needed) {
+        return Err(CliErr::Msg(format!(
+            "{} was not removed: the desktop needs it and would be removed too.",
+            app["name"].as_str().unwrap_or_default()
+        )));
+    }
     let installed = if verb == "remove" {
         Some(installed_names(runner, &distro.family, true).map_err(CliErr::Msg)?)
     } else {
@@ -601,7 +609,7 @@ mod tests {
                     "pkexec",
                     "sh",
                     "-c",
-                    "sh -c 'apt-get update || true' && apt-get install -y firefox-esr",
+                    "sh -c 'apt-get update || true' && apt-get install -y -o Dpkg::Options::=--force-confdef,confold firefox-esr",
                 ])],
                 "fedora" => vec![argv(&["pkexec", "dnf", "install", "-y", "firefox"])],
                 "suse" => vec![argv(&[
@@ -667,6 +675,25 @@ mod tests {
             executed(&runner, "debian", "remove", &["vlc", "git"]),
             [argv(&["pkexec", "apt-get", "remove", "-y", "vlc"])]
         );
+    }
+
+    #[test]
+    fn what_the_desktop_needs_is_not_removed() {
+        // On Ubuntu each of these takes gnome-shell and the login screen along.
+        for id in ["python", "pipewire"] {
+            let mut runner = FakeRunner::desktop_user();
+            runner.answers = vec![
+                ("dpkg-query", 0, "installed python3\ninstalled pipewire\n"),
+                NO_FLATPAKS,
+            ];
+            let ids = argv(&["vlc", id]);
+            let err = change(&runner, &distro("ubuntu", "debian"), &ids, "remove").unwrap_err();
+            assert!(
+                matches!(&err, CliErr::Msg(m) if m.contains("desktop")),
+                "{err:?}"
+            );
+            assert!(runner.executed().is_empty());
+        }
     }
 
     #[test]

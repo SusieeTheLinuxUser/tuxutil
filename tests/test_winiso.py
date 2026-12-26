@@ -736,6 +736,37 @@ class TestValidation(unittest.TestCase):
         with self.assertRaises(SystemExit):
             winiso.build_iso("/tmp/test.iso", "/tmp/test.iso", winiso.BuildOptions())
 
+    def test_the_source_iso_is_not_replaced_through_a_linked_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            iso = os.path.join(d, "data", "win11.iso")
+            os.mkdir(os.path.dirname(iso))
+            open(iso, "wb").close()
+            os.symlink(os.path.dirname(iso), os.path.join(d, "ISOs"))
+            with self.assertRaisesRegex(SystemExit, "different from input"):
+                winiso.build_iso(os.path.join(d, "ISOs", "win11.iso"), iso, winiso.BuildOptions())
+
+    def test_a_driver_folder_that_holds_the_work_dir_is_refused(self):
+        """Copying it into the work dir would copy the copy too, until the disk is full."""
+        from tuxutil import system
+        with tempfile.TemporaryDirectory() as d:
+            iso = os.path.join(d, "in.iso")
+            open(iso, "wb").close()
+            with patch.object(system, "require_tools"), patch.object(winiso, "_validate_iso"), \
+                    patch.object(winiso, "_do_build") as build:
+                with self.assertRaisesRegex(SystemExit, "--work-dir"):
+                    winiso.build_iso(iso, os.path.join(d, "out.iso"), winiso.BuildOptions(driver_dirs=[d]))
+            build.assert_not_called()
+            self.assertEqual(os.listdir(d), ["in.iso"])
+
+    def test_only_our_answer_file_is_left(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "Autounattend.xml"), "w") as handle:
+                handle.write("<WillWipeDisk>")
+            winiso._write_answer_file(d, "ours\n")
+            self.assertEqual(os.listdir(d), ["autounattend.xml"])
+            with open(os.path.join(d, "autounattend.xml"), "rb") as handle:
+                self.assertEqual(handle.read(), b"ours\r\n")
+
     def test_disk_space_check(self):
         """Disk space check should not raise on the current filesystem."""
         import tempfile

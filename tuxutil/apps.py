@@ -221,6 +221,10 @@ def cmd_list(args):
 def change(args, verb):
     distro = system.detect()
     apps = select(load(), args.ids)
+    for app in apps:
+        # The package manager would take the desktop along, because that needs these.
+        if verb == "remove" and app.get("removable") is False:
+            raise SystemExit(f"{app['name']} was not removed: the desktop needs it and would be removed too.")
     installed = installed_names(distro.family, strict=True) if verb == "remove" else None
     native, flatpaks, unavailable = plan(apps, distro, installed)
     if unavailable:

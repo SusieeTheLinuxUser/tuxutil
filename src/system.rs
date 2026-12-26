@@ -21,11 +21,15 @@ pub fn dry_run() -> bool {
     DRY_RUN.load(Ordering::SeqCst)
 }
 
+/// Makes dpkg keep a config file the user changed instead of asking. The window has nobody
+/// to answer that, and the update would fail every time.
+const KEEP_CONFIG: &str = "Dpkg::Options::=--force-confdef,confold";
+
 /// family -> command prefix that installs packages non-interactively.
 pub fn install_cmd(family: &str) -> Option<&'static [&'static str]> {
     Some(match family {
         "arch" => &["pacman", "-S", "--needed", "--noconfirm"],
-        "debian" => &["apt-get", "install", "-y"],
+        "debian" => &["apt-get", "install", "-y", "-o", KEEP_CONFIG],
         "fedora" => &["dnf", "install", "-y"],
         "suse" => &["zypper", "-n", "install"],
         "void" => &["xbps-install", "-y"],
@@ -54,7 +58,10 @@ pub fn remove_cmd(family: &str) -> Option<&'static [&'static str]> {
 pub fn update_cmds(family: &str) -> Option<&'static [&'static [&'static str]]> {
     Some(match family {
         "arch" => &[&["pacman", "-Syu", "--noconfirm"]],
-        "debian" => &[&["apt-get", "update"], &["apt-get", "dist-upgrade", "-y"]],
+        "debian" => &[
+            &["apt-get", "update"],
+            &["apt-get", "dist-upgrade", "-y", "-o", KEEP_CONFIG],
+        ],
         "fedora" => &[&["dnf", "upgrade", "-y"]],
         "suse" => &[&["zypper", "-n", "dup"]],
         "void" => &[&["xbps-install", "-Syu"]],

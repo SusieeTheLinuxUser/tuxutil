@@ -933,7 +933,7 @@ mod tests {
             ("--no-verify", true, false),
             ("--cancel-on-eof", false, true),
         ] {
-            let sent = crate::flash::root_argv(&parse(&argv(&[
+            let args = parse(&argv(&[
                 "tuxutil",
                 "flash",
                 "write",
@@ -944,8 +944,8 @@ mod tests {
                 flag,
                 "--expect-id",
                 "32017047552:My Stick:S2:7",
-            ])))
-            .unwrap();
+            ]));
+            let sent = crate::flash::root_argv(&args, args.expect_id.clone()).unwrap();
             assert_eq!(sent[1..3], ["flash", "_write"]);
             let got = parse(&sent);
             assert!(got.iso.starts_with('/') && got.iso.ends_with("/-x.iso"));
@@ -1017,7 +1017,7 @@ mod tests {
                     "pkexec",
                     "sh",
                     "-c",
-                    "apt-get update && apt-get dist-upgrade -y"
+                    "apt-get update && apt-get dist-upgrade -y -o Dpkg::Options::=--force-confdef,confold"
                 ]),
                 argv(&["flatpak", "update", "-y"]),
             ]
@@ -1026,6 +1026,17 @@ mod tests {
         runner.dry_run = true;
         assert_eq!(cmd_update(&runner, &distro("arch")).unwrap(), 0);
         assert!(runner.executed().is_empty());
+    }
+
+    #[test]
+    fn apt_never_stops_at_a_config_file_question() {
+        let runner = FakeRunner::desktop_user();
+        cmd_update(&runner, &distro("debian")).unwrap();
+        install_tools(&runner, "debian", &argv(&["7z"])).unwrap();
+        for cmd in runner.executed() {
+            let cmd = cmd.join(" ");
+            assert_eq!(cmd.contains("apt-get"), cmd.contains("confold"), "{cmd}");
+        }
     }
 
     #[test]

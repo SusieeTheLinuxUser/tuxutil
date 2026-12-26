@@ -431,20 +431,31 @@ class WriteGuardTest(unittest.TestCase):
             iso = Path(tmp, "x.iso")
             iso.write_bytes(b"x" * 1024)
             fake = lambda p, *a, **k: os.stat_result((stat.S_IFBLK,) + (0,) * 9) if p == "/dev/sdb" else real_stat(p, *a, **k)
-            with mock.patch.object(flash, "canon", side_effect=lambda p: p), \
-                    mock.patch.object(flash.os, "stat", side_effect=fake), \
-                    mock.patch.object(flash, "load_snapshot", side_effect=[stick("A", "1"), stick("B", "2")]), \
-                    mock.patch.object(flash, "unmount_target") as unmount:
-                with self.assertRaises(SystemExit) as caught:
-                    flash.prepare_for_write(str(iso), "/dev/sdb", "/dev/sdb", picked)
-            unmount.assert_called_once()  # the first check passed; the one after unmount refused
-            self.assertIn("no longer the disk you picked", str(caught.exception))
+            # Without --expect-id, the disk that passed the first check counts.
+            for expect in (picked, None):
+                with mock.patch.object(flash, "canon", side_effect=lambda p: p), \
+                        mock.patch.object(flash.os, "stat", side_effect=fake), \
+                        mock.patch.object(flash, "load_snapshot", side_effect=[stick("A", "1"), stick("B", "2")]), \
+                        mock.patch.object(flash, "unmount_target") as unmount:
+                    with self.assertRaises(SystemExit) as caught:
+                        flash.prepare_for_write(str(iso), "/dev/sdb", "/dev/sdb", expect)
+                unmount.assert_called_once()  # the first check passed; the one after unmount refused
+                self.assertIn("no longer the disk you picked", str(caught.exception))
 
-    def test_cmd_write_hands_the_picked_disk_to_the_root_side(self):
+    def test_the_root_side_holds_on_to_the_disk_it_checked(self):
+        # Unpacking a Windows ISO takes minutes, enough to swap the stick.
+        plan = {"iso": "x.iso", "device": "/dev/sdb", "id": "8:A:1"}
+        with mock.patch.object(flash, "prepare", return_value=plan), \
+                mock.patch.object(flash.signal, "signal"), \
+                mock.patch.object(flash, "detect_mode", return_value=("windows", [])), \
+                mock.patch.object(flash, "write_windows") as write:
+            flash.cmd_write_root(argparse_ns("x.iso", "/dev/sdb", "/dev/sdb"))
+        self.assertEqual(write.call_args.kwargs["expect_id"], "8:A:1")
+
+    def test_cmd_write_hands_the_checked_disk_to_the_root_side(self):
         args = argparse_ns("x.iso", "/dev/sdb", "/dev/sdb")
-        args.expect_id = "8:A:1"
         with mock.patch.object(flash, "test_mode", return_value=False), \
-                mock.patch.object(flash, "prepare"), \
+                mock.patch.object(flash, "prepare", return_value={"id": "8:A:1"}), \
                 mock.patch.object(system, "as_root", side_effect=lambda argv: argv), \
                 mock.patch.object(system, "run") as run:
             flash.cmd_write(args)
@@ -723,6 +734,7 @@ class FatCopyTest(unittest.TestCase):
                 (src / "efi" / "boot" / "bootx64.efi").write_bytes(b"signed-bootloader")
                 (src / "sources" / "boot.wim").write_bytes(b"boot-wim-bytes")
                 (src / "setup.exe").write_bytes(b"setup")
+                (src / "sources" / "net [RTL8111].inf").write_bytes(b"driver")
                 target = work / "disk.img"
                 target.write_bytes(b"\0" * (64 * 1024 * 1024))
                 with mock.patch.object(system, "run", wraps=system.run) as run:

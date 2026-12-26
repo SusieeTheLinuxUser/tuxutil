@@ -176,6 +176,7 @@ def cmd_build(args):
             cmd.append("--dry-run")
         cmd += _build_argv(args)
         try:
+            require_linux_drive(scratch)
             system.run(cmd, env=env)
             return 0
         finally:
@@ -185,6 +186,22 @@ def cmd_build(args):
         return 0
     inner_build(args, Path(os.environ["TUXUTIL_LINUXISO_SCRATCH"]))
     return 0
+
+
+def require_linux_drive(folder):
+    """unsquashfs goes on when the drive drops links (exFAT, FAT) or permissions (NTFS with
+    ntfs-3g), and the finished ISO would not boot or have a broken sudo."""
+    test = folder / "mode-test"
+    try:
+        os.symlink("x", folder / "link-test")
+        test.touch()
+        test.chmod(0o600)
+        kept = test.stat().st_mode & 0o777 == 0o600
+    except OSError:
+        kept = False
+    if not kept:
+        raise SystemExit("Cannot build on this drive: it does not keep Linux links and permissions, so the ISO "
+                         "would not work. Save it on a Linux drive, not on exFAT, FAT or NTFS.")
 
 
 def _build_argv(args):

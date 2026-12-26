@@ -194,10 +194,11 @@ impl App {
         }
         let current = cx.tab;
         cx.tab = owner;
-        if flashing {
+        let worked = matches!(cx.panel.outcome, Some(Outcome::Ok));
+        // Not after a failure: a new list picks its first drive, which may be another one.
+        if flashing && worked {
             self.flash.refresh(cx);
         }
-        let worked = matches!(cx.panel.outcome, Some(Outcome::Ok));
         match action {
             Success::Reload => match owner {
                 Tab::Doctor => doctor::refresh(cx),
@@ -562,7 +563,7 @@ mod tests {
             start_work(&mut h, &stub, JobKind::Flash);
             h.get_by_label("Hide Log");
             h.get_by_role(Role::ProgressIndicator);
-            // The list of drives stays as it is until the flash has ended.
+            // The list of drives stays as it is until the flash has worked.
             step_until(&mut h, |app| app.cx.pending.is_empty());
             h.run_steps(3);
             let stick = "Drive — stick (0 B)";
@@ -571,7 +572,7 @@ mod tests {
             settle(&mut h);
             assert!(stub.log().contains("\nended\n"));
             assert_eq!(h.state().cx.panel.status, status);
-            h.get_by_label(stick);
+            assert_eq!(h.query_by_label(stick).is_some(), code == 0);
             assert!(h.query_by_label("Cancel").is_none());
             assert!(h.query_by_role(Role::ProgressIndicator).is_none());
         }

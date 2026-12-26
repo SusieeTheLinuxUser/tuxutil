@@ -1787,7 +1787,10 @@ pub fn build_iso(
 ) -> Result<(), CliErr> {
     let iso_abs = abs_path(iso_path);
     let output_abs = abs_path(output_path);
-    if iso_abs == output_abs {
+    use std::os::unix::fs::MetadataExt;
+    // The same file can have two paths, for example through a linked folder.
+    let id = |path: &Path| std::fs::metadata(path).map(|md| (md.dev(), md.ino())).ok();
+    if iso_abs == output_abs || id(&iso_abs).is_some_and(|iso| Some(iso) == id(&output_abs)) {
         return Err(die(
             "Output path must be different from input ISO path.".to_string()
         ));
@@ -1841,9 +1844,31 @@ pub fn build_iso(
                 work.display()
             )));
         }
+        // Copying a folder into itself goes on until the disk is full.
+        let real = std::fs::canonicalize(work).map_err(io_err)?;
+        for dir in opts.driver_dirs.iter().flatten() {
+            if std::fs::canonicalize(dir).is_ok_and(|dir| real.starts_with(dir)) {
+                return Err(die(format!(
+                    "The driver folder {dir} contains the work folder. Save the ISO in another folder or pass --work-dir."
+                )));
+            }
+        }
         check_disk_space(work, &iso_abs)?;
         do_build(&iso_abs, &output_abs, opts, work)
     })
+}
+
+/// Windows ignores case: an Autounattend.xml that came with the source ISO could be
+/// the one Setup reads, and wipe a disk.
+fn write_answer_file(dir: &Path, text: &str) -> Result<(), CliErr> {
+    let name = "autounattend.xml";
+    for entry in std::fs::read_dir(dir).map_err(io_err)? {
+        let entry = entry.map_err(io_err)?;
+        if entry.file_name().eq_ignore_ascii_case(name) {
+            std::fs::remove_file(entry.path()).map_err(io_err)?;
+        }
+    }
+    write_crlf(&dir.join(name), text, false)
 }
 
 fn write_crlf(path: &Path, text: &str, bom: bool) -> Result<(), CliErr> {
@@ -2006,8 +2031,7 @@ fn do_build(
         }
     }
     system::progress(70, "Writing autounattend.xml...");
-    let xml_path = extract_dir.join("autounattend.xml");
-    write_crlf(&xml_path, &generate_autounattend(&edition, opts), false)?;
+    write_answer_file(&extract_dir, &generate_autounattend(&edition, opts))?;
     if !edition.edition_id.is_empty() {
         let ei = sources.join("ei.cfg");
         std::fs::write(
@@ -3151,6 +3175,22 @@ Default Language:       en-US
             let text = format!("{:?}", result.unwrap_err());
             assert!(text.contains(name), "{text}");
         }
+    }
+
+    #[test]
+    fn only_our_answer_file_is_left() {
+        let dir = std::env::temp_dir().join(format!("tuxutil-winiso-answer-{}", uniq()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Autounattend.xml"), "<WillWipeDisk>").unwrap();
+        write_answer_file(&dir, "ours\n").unwrap();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let text = std::fs::read_to_string(dir.join("autounattend.xml"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, ["autounattend.xml"]);
+        assert_eq!(text.unwrap(), "ours\r\n");
     }
 
     #[test]

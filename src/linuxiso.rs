@@ -546,6 +546,7 @@ pub fn cmd_build(args: &BuildCli) -> Result<i32, CliErr> {
             ),
         )?;
         let outcome = (|| {
+            require_linux_drive(&scratch)?;
             let scratch_s = path_str(&scratch)?;
             let mut cmd = unshare_prefix();
             cmd.extend(system::self_cmd().map_err(die)?);
@@ -771,6 +772,24 @@ fn make_scratch(parent: &Path, prefix: &str) -> Result<PathBuf, CliErr> {
         }
     }
     Err(die("could not create a work directory".to_string()))
+}
+
+/// unsquashfs goes on when the drive drops links (exFAT, FAT) or permissions (NTFS with
+/// ntfs-3g), and the finished ISO would not boot or have a broken sudo.
+fn require_linux_drive(dir: &Path) -> Result<(), CliErr> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = dir.join("mode-test");
+    let kept = std::os::unix::fs::symlink("x", dir.join("link-test"))
+        .and_then(|()| std::fs::write(&file, ""))
+        .and_then(|()| std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600)))
+        .and_then(|()| std::fs::metadata(&file))
+        .is_ok_and(|md| md.permissions().mode() & 0o777 == 0o600);
+    if kept {
+        return Ok(());
+    }
+    Err(die(
+        "Cannot build on this drive: it does not keep Linux links and permissions, so the ISO would not work. Save it on a Linux drive, not on exFAT, FAT or NTFS.",
+    ))
 }
 
 /// Remove a work directory. A dry-run scratch is owned by the calling user, so
@@ -4993,6 +5012,16 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
         assert_eq!(got, Some("/manjaro/x86_64/mhwdfs.sfs"));
         let upper = vec!["/manjaro/x86_64/desktopfs.sfs".into()];
         assert!(miso_scan(&upper, |_| false).is_none());
+    }
+
+    #[test]
+    fn a_drive_that_cannot_hold_links_is_refused() {
+        let root = tempdir("links");
+        require_linux_drive(&root).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        // Like exFAT and FAT, /proc cannot hold a new link.
+        let err = format!("{:?}", require_linux_drive(Path::new("/proc")).unwrap_err());
+        assert!(err.contains("exFAT"), "{err}");
     }
 
     #[test]

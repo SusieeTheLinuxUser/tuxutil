@@ -139,7 +139,10 @@ fn dry_run_debian_install_batches_apt_update_and_install_in_one_escalation() {
     let line = lines[0];
     assert!(line.contains("sh -c"), "{line}");
     assert!(line.contains("apt-get update || true"), "{line}");
-    assert!(line.contains("apt-get install -y vlc"), "{line}");
+    assert!(
+        line.contains("apt-get install -y -o Dpkg::Options::=--force-confdef,confold vlc"),
+        "{line}"
+    );
 }
 
 #[test]

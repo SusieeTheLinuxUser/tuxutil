@@ -442,8 +442,9 @@ def test_mode():
 def prepare(iso, device, confirm, snapshot=None, expect_id=None):
     """Every safety check, except the final unmount. Raises SystemExit.
 
-    expect_id: the disk_id the user picked from the list. Without it, a stick swapped
-    for another one on the same path between pick and write would be written to.
+    expect_id: the disk_id the user picked from the list, or the one an earlier check
+    passed (its "id"). Without it, a stick swapped for another one on the same path
+    would be written to.
     """
     require_confirm(device, confirm)
     if test_mode() and (is_under_dev(device) or is_under_dev(canon(device))):
@@ -459,19 +460,20 @@ def prepare(iso, device, confirm, snapshot=None, expect_id=None):
     except OSError as err:
         refuse(f"cannot stat {device}: {err}")
     block = stat.S_ISBLK(st.st_mode)
+    disk = None
     if block:
         if snapshot is None:
             snapshot = load_snapshot()
         reason = reason_for(real, *snapshot, iso=iso_real)
         if reason:
             refuse(f"{real}: {reason}")
-        if expect_id is not None:
-            node = node_for(real, build_topology(snapshot[0], snapshot[1])[0])
-            # Exact match, serial included: a stick with no serial must not stand in for one with.
-            # diskseq (see add_diskseq) tells identical sticks and swapped cards apart.
-            # ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
-            if node is None or disk_id(node) != expect_id:
-                refuse(f"{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again")
+        # Not None: reason_for has just found this disk.
+        disk = disk_id(node_for(real, build_topology(snapshot[0], snapshot[1])[0]))
+        # Exact match, serial included: a stick with no serial must not stand in for one with.
+        # diskseq (see add_diskseq) tells identical sticks and swapped cards apart.
+        # ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
+        if expect_id not in (None, disk):
+            refuse(f"{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again")
         size = _block_size(real, snapshot)
     elif test_mode() and stat.S_ISREG(st.st_mode):
         if is_under_dev(real) or not is_under_work(real):
@@ -491,6 +493,7 @@ def prepare(iso, device, confirm, snapshot=None, expect_id=None):
         "device": real,
         "size": size,
         "block": block,
+        "id": disk,
     }
 
 
@@ -561,7 +564,7 @@ def prepare_for_write(iso, device, confirm, expect_id=None):
     plan = prepare(iso, device, confirm, expect_id=expect_id)
     if plan["block"]:
         unmount_target(plan["device"])
-    return prepare(iso, device, confirm, expect_id=expect_id)
+    return prepare(iso, device, confirm, expect_id=plan["id"])
 
 
 def root_argv(iso, device, confirm, no_verify=False, cancel_on_eof=False, expect_id=None):
@@ -856,8 +859,10 @@ def verify_tree(src, target, offset):
     done = 0
     for path in files:
         rel = path.relative_to(src).as_posix()
+        # mtools reads [..] as a wildcard, and "[[]" as a plain "[".
+        name = rel.replace("[", "[[]")
         proc = subprocess.Popen(
-            ["mcopy", "-n", "-i", spec, f"::/{rel}", "-"],
+            ["mcopy", "-n", "-i", spec, f"::/{name}", "-"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=mtools_env(),
         )
         digest = hashlib.sha256()
@@ -991,8 +996,8 @@ def cmd_write(args):
     if test_mode():
         return cmd_write_root(args)
     # Fail closed before the root prompt when the target is obviously wrong.
-    prepare(args.iso, args.device, args.confirm, expect_id=args.expect_id)
-    system.run(system.as_root(root_argv(args.iso, args.device, args.confirm, args.no_verify, args.cancel_on_eof, args.expect_id)))
+    plan = prepare(args.iso, args.device, args.confirm, expect_id=args.expect_id)
+    system.run(system.as_root(root_argv(args.iso, args.device, args.confirm, args.no_verify, args.cancel_on_eof, plan["id"])))
     return 0
 
 
@@ -1053,9 +1058,9 @@ def cmd_write_root(args):
     try:
         mode, _files = detect_mode(plan["iso"])
         if mode == "windows":
-            write_windows(args.iso, args.device, args.confirm, verify=not args.no_verify, expect_id=args.expect_id)
+            write_windows(args.iso, args.device, args.confirm, verify=not args.no_verify, expect_id=plan["id"])
         else:
-            plan = prepare_for_write(args.iso, args.device, args.confirm, args.expect_id)
+            plan = prepare_for_write(args.iso, args.device, args.confirm, plan["id"])
             write_raw(plan["iso"], plan["device"], plan["block"], verify=not args.no_verify)
     except subprocess.CalledProcessError as err:
         refuse(f"command failed ({err.returncode}): {shlex.join(str(part) for part in err.cmd)}")

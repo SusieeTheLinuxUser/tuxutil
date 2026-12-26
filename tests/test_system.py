@@ -74,6 +74,11 @@ class RootAndErrorsTest(unittest.TestCase):
         self.assertEqual(argv[0], "sh")
         self.assertIn("apt-get update && apt-get dist-upgrade -y", argv[2])
 
+    def test_apt_never_stops_at_a_config_file_question(self):
+        # The window has nobody to answer it: the update would hang, or fail every time.
+        for cmd in (system.INSTALL_CMD["debian"], system.UPDATE_CMDS["debian"][1]):
+            self.assertIn("Dpkg::Options::=--force-confdef,confold", cmd)
+
     def test_nixos_update_does_not_pretend_it_ran(self):
         # Family is recognized, but there is no native update command. Exit 0
         # with no output used to look like a finished update.

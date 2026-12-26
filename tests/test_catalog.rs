@@ -66,6 +66,10 @@ fn every_app_follows_the_data_rules() {
         }
         assert!(app.flatpak.iter().all(|f| filled(&[f])), "{id}: flatpak");
         for family in ["arch", "debian", "fedora", "suse"] {
+            // Debian 13 has no Gamescope package and Flathub has no app for it.
+            if (id.as_str(), family) == ("gamescope", "debian") {
+                continue;
+            }
             let found = native.contains_key(family) || app.flatpak.is_some();
             assert!(found, "{id}: neither a package for {family} nor a flatpak");
         }

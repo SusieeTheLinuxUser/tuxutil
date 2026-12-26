@@ -774,6 +774,7 @@ if HAS_PYSIDE6:
                 f"{len(ids)} {self.catalog_type}",
                 on_finished=self.load_catalog,
                 is_root=True,
+                refresh_on_fail=True,
             )
 
         def confirm_remove(self, ids):
@@ -1222,6 +1223,8 @@ if HAS_PYSIDE6:
         def __init__(self):
             super().__init__()
             self.active_process = None
+            self._job_new_session = False
+            self._refresh_on_fail = False
             self.active_job_is_flash = False
             self.active_job_is_root = False
             self.last_saved_path = ""
@@ -1401,7 +1404,7 @@ if HAS_PYSIDE6:
             self.btn_install_missing = QPushButton("Install Missing Tools")
             self.btn_install_missing.setObjectName("primaryAction")
             self.btn_install_missing.setEnabled(False)
-            self.btn_install_missing.clicked.connect(lambda: self.run_cli_job(["doctor", "--install"], "Installing Tools", on_finished=self.load_doctor_info, is_root=True))
+            self.btn_install_missing.clicked.connect(lambda: self.run_cli_job(["doctor", "--install"], "Installing Tools", on_finished=self.load_doctor_info, is_root=True, refresh_on_fail=True))
             self.btn_refresh_doctor = QPushButton("Refresh Status")
             self.btn_refresh_doctor.clicked.connect(self.load_doctor_info)
             btn_row.addWidget(self.btn_install_missing)
@@ -1859,7 +1862,7 @@ if HAS_PYSIDE6:
             proc.errorOccurred.connect(on_error)
             proc.start(full_cmd[0], full_cmd[1:])
 
-        def run_cli_job(self, args, job_title="Job", is_flash=False, on_finished=None, env=None, is_root=False):
+        def run_cli_job(self, args, job_title="Job", is_flash=False, on_finished=None, env=None, is_root=False, refresh_on_fail=False):
             """Run a long job via QProcess, streaming log output and parsing @progress lines."""
             if self.active_process is not None:
                 QMessageBox.warning(self, "Job In Progress", "A job is already running. Please wait or cancel it first.")
@@ -1892,12 +1895,18 @@ if HAS_PYSIDE6:
             self.set_actions_enabled(False)
 
             proc = QProcess(self)
+            self._job_new_session = False
             if not is_root and not is_flash:
                 # Own session, so Cancel can stop the job and its helpers (7z, xorriso).
-                params = QProcess.UnixProcessParameters()
-                params.flags = QProcess.UnixProcessFlag.CreateNewSession
-                proc.setUnixProcessParameters(params)
+                # CreateNewSession arrived in Qt 6.7; older PySide6 still starts the job.
+                flag = getattr(getattr(QProcess, "UnixProcessFlag", None), "CreateNewSession", None)
+                if flag is not None and hasattr(proc, "setUnixProcessParameters"):
+                    params = QProcess.UnixProcessParameters()
+                    params.flags = flag
+                    proc.setUnixProcessParameters(params)
+                    self._job_new_session = True
             self.active_process = proc
+            self._refresh_on_fail = refresh_on_fail
             env = dict(env or {})
             if password:
                 env["TUXUTIL_PASSWORD"] = password
@@ -1947,7 +1956,7 @@ if HAS_PYSIDE6:
                 # A flash can finish before its cancel arrives, and then the stick is good.
                 if self.job_cancelled and (exit_code != 0 or not self.active_job_is_flash):
                     self._set_job_status(f"{job_title} cancelled", "warn")
-                    if on_finished and not self.active_job_is_flash:
+                    if on_finished and self._refresh_on_fail:
                         on_finished()
                 elif exit_code == 0:
                     self._set_job_status(f"{job_title} completed successfully", "ok")
@@ -1958,7 +1967,7 @@ if HAS_PYSIDE6:
                     if not self.log_visible:
                         self._set_log_visible(True)
                     # A failed install or tweak can still have changed the machine.
-                    if on_finished and not self.active_job_is_flash:
+                    if on_finished and self._refresh_on_fail:
                         on_finished()
 
                 proc.deleteLater()
@@ -1993,6 +2002,8 @@ if HAS_PYSIDE6:
                 return
             pid = proc.processId()
             try:
+                if not self._job_new_session:
+                    raise OSError("job is not in its own session")
                 # SIGINT to the group, like Ctrl+C: linuxiso and winiso then clean up.
                 os.killpg(pid, signal.SIGINT)
             except OSError:
@@ -2006,6 +2017,8 @@ if HAS_PYSIDE6:
             if self.active_process is not proc:
                 return
             try:
+                if not self._job_new_session:
+                    raise OSError("job is not in its own session")
                 os.killpg(proc.processId(), signal.SIGKILL)
             except OSError:
                 proc.kill()

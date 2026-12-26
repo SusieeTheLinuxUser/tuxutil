@@ -5,6 +5,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from contextlib import redirect_stdout
 
 from . import __version__, apps, flash, gui, isodl, linuxiso, selfupdate, system, tweaks, winiso
 
@@ -26,7 +27,13 @@ def cmd_doctor(args):
         if distro.family not in system.INSTALL_CMD:
             raise SystemExit(f"Don't know how to install packages on family '{distro.family}'.")
         pkgs = sorted({system.tool_package(t, distro.family) for t in missing})
-        system.run(system.as_root([*system.INSTALL_CMD[distro.family], *pkgs]))
+        cmd = system.as_root([*system.INSTALL_CMD[distro.family], *pkgs])
+        if args.json:
+            # JSON is already on stdout; the installer must not follow it there.
+            with redirect_stdout(sys.stderr):
+                system.run(cmd)
+        else:
+            system.run(cmd)
     return 0
 
 

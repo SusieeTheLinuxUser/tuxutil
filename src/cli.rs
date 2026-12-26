@@ -374,13 +374,18 @@ fn cmd_doctor(distro: &system::Distro, json: bool, install: bool) -> Result<i32,
         crate::outln!("{}", selfupdate::describe(&tux));
     }
     if install && !missing.is_empty() {
-        install_tools(&RealRunner, &distro.family, &missing)?;
+        install_tools(&RealRunner, &distro.family, &missing, json)?;
     }
     Ok(0)
 }
 
 /// Install the packages that provide the missing external tools.
-fn install_tools(runner: &dyn Runner, family: &str, missing: &[String]) -> Result<(), CliErr> {
+fn install_tools(
+    runner: &dyn Runner,
+    family: &str,
+    missing: &[String],
+    json: bool,
+) -> Result<(), CliErr> {
     let install_cmd = system::install_cmd(family).ok_or_else(|| {
         CliErr::Msg(format!(
             "Don't know how to install packages on family '{family}'."
@@ -394,7 +399,34 @@ fn install_tools(runner: &dyn Runner, family: &str, missing: &[String]) -> Resul
     pkgs.dedup();
     let mut cmd: Vec<String> = install_cmd.iter().map(|s| s.to_string()).collect();
     cmd.extend(pkgs);
+    if json {
+        // JSON is already on stdout; the installer must not follow it there.
+        return install_tools_json(runner, cmd);
+    }
     runner.run_as_root(cmd)
+}
+
+fn install_tools_json(runner: &dyn Runner, mut cmd: Vec<String>) -> Result<(), CliErr> {
+    if runner.terminal() {
+        cmd = system::let_apt_ask(cmd);
+    }
+    let cmd = system::as_root_impl(
+        cmd,
+        runner.euid(),
+        runner.desktop(),
+        runner.dry_run(),
+        |b| runner.has(b),
+    )
+    .map_err(CliErr::Msg)?;
+    system::echo(&cmd, true);
+    if runner.dry_run() {
+        return Ok(());
+    }
+    let output = system::exec(&cmd, true, true, system::Stdin::Inherit, &[])?;
+    if !output.stdout.is_empty() {
+        eprint!("{}", output.stdout);
+    }
+    Ok(())
 }
 
 fn cmd_update(runner: &dyn Runner, distro: &system::Distro) -> Result<i32, CliErr> {
@@ -1032,7 +1064,7 @@ mod tests {
     fn apt_never_stops_at_a_config_file_question() {
         let runner = FakeRunner::desktop_user();
         cmd_update(&runner, &distro("debian")).unwrap();
-        install_tools(&runner, "debian", &argv(&["7z"])).unwrap();
+        install_tools(&runner, "debian", &argv(&["7z"]), false).unwrap();
         for cmd in runner.executed() {
             let cmd = cmd.join(" ");
             // dpkg's own question, and the ones packages ask through debconf (GRUB does).
@@ -1047,7 +1079,7 @@ mod tests {
         let mut runner = FakeRunner::desktop_user();
         runner.terminal = true;
         cmd_update(&runner, &distro("debian")).unwrap();
-        install_tools(&runner, "debian", &argv(&["7z"])).unwrap();
+        install_tools(&runner, "debian", &argv(&["7z"]), false).unwrap();
         let keep = "-o Dpkg::Options::=--force-confdef,confold";
         assert_eq!(
             runner
@@ -1067,7 +1099,7 @@ mod tests {
     fn install_tools_maps_tools_to_packages_once_each() {
         let runner = FakeRunner::desktop_user();
         let missing = argv(&["mksquashfs", "unsquashfs", "7z"]);
-        install_tools(&runner, "arch", &missing).unwrap();
+        install_tools(&runner, "arch", &missing, false).unwrap();
         assert_eq!(
             runner.executed(),
             [argv(&[
@@ -1080,7 +1112,7 @@ mod tests {
                 "squashfs-tools"
             ])]
         );
-        assert!(install_tools(&runner, "nixos", &missing).is_err());
+        assert!(install_tools(&runner, "nixos", &missing, false).is_err());
         assert_eq!(runner.executed().len(), 1);
     }
 }

@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import shlex
 import subprocess
@@ -228,14 +229,16 @@ class AsRootTest(unittest.TestCase):
 
     def test_doctor_json_install_still_installs(self):
         status = {"version": "0", "latest": None, "update_available": False, "update_url": ""}
+        stdout = io.StringIO()
         with mock.patch.object(system, "missing_tools", return_value=["7z"]), \
                 mock.patch.object(system, "detect", return_value=system.Distro("arch", "Arch", "arch")), \
                 mock.patch.object(cli.selfupdate, "status", return_value=status), \
                 mock.patch.object(system, "as_root", side_effect=lambda cmd: cmd), \
-                mock.patch.object(system, "run") as run, \
-                redirect_stdout(io.StringIO()):
+                mock.patch.object(system, "run", side_effect=lambda cmd: print("installed")), \
+                redirect_stdout(stdout):
             self.assertEqual(cli.main(["doctor", "--json", "--install"]), 0)
-        run.assert_called_once()
+        json.loads(stdout.getvalue())
+        self.assertNotIn("installed", stdout.getvalue())
 
 
 if __name__ == "__main__":

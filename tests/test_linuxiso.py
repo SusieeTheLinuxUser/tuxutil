@@ -630,6 +630,16 @@ class CmdBuildValidationTest(unittest.TestCase):
             linuxiso._restore_policy(root, backup)
             self.assertEqual(policy.read_text(), "guest policy\n")
 
+            escaped = Path(tmp) / "escaped"
+            (escaped / "usr").mkdir(parents=True)
+            host = Path(tmp) / "host-sbin"
+            host.mkdir()
+            (host / "policy-rc.d").write_text("host policy\n")
+            (escaped / "usr/sbin").symlink_to(host)
+            with self.assertRaises(SystemExit):
+                linuxiso._require_policy_parent(escaped)
+            self.assertEqual((host / "policy-rc.d").read_text(), "host policy\n")
+
             outside = Path(tmp) / "outside"
             outside.mkdir()
             (root / "dev").symlink_to(outside)

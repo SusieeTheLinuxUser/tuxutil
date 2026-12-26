@@ -1306,6 +1306,7 @@ def _run_packages(root, family, add, remove, mounts):
     try:
         env = _chroot_env()
         if family == "debian":
+            _require_policy_parent(root)
             policy = _backup_policy(root)
             blocker = _inside(root, "usr/sbin/policy-rc.d")
             blocker.write_text("#!/bin/sh\nexit 101\n")
@@ -1364,6 +1365,13 @@ def _require_inside(root, path):
         raise SystemExit(f"Refusing to use {path}: a symlink in the image points outside it.")
 
 
+def _require_policy_parent(root):
+    """Refuse a guest usr/sbin that resolves outside the image. The policy file itself may be a symlink."""
+    parent = Path(root) / "usr/sbin"
+    if (parent.exists() or parent.is_symlink()) and not parent.resolve().is_relative_to(Path(root).resolve()):
+        raise SystemExit("Refusing to write usr/sbin/policy-rc.d: a symlink in the image points outside it.")
+
+
 def _backup_policy(root):
     path = root / "usr/sbin/policy-rc.d"
     if path.is_symlink():
@@ -1374,6 +1382,7 @@ def _backup_policy(root):
 
 
 def _restore_policy(root, backup):
+    _require_policy_parent(root)
     path = root / "usr/sbin/policy-rc.d"
     if path.exists() or path.is_symlink():
         path.unlink()

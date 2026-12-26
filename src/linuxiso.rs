@@ -166,8 +166,10 @@ fn reexec_status(code: i32, cmd: Vec<String>) -> Result<i32, CliErr> {
 /// The namespace job's pid, so a Ctrl+C handler can stop that process group.
 static NAMESPACE_PID: AtomicI32 = AtomicI32::new(0);
 static NAMESPACE_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static NAMESPACE_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-extern "C" fn on_namespace_interrupt(_sig: i32) {
+extern "C" fn on_namespace_interrupt(sig: i32) {
+    NAMESPACE_SIGNAL.store(sig, Ordering::Relaxed);
     NAMESPACE_INTERRUPTED.store(true, Ordering::Relaxed);
     // Negative pid: the job was started in its own process group.
     if let Some(group) = interrupt_target(NAMESPACE_PID.load(Ordering::Relaxed)) {
@@ -191,11 +193,12 @@ struct JobStatus {
     interrupted: bool,
 }
 
-/// Ctrl+C exits 130 after the job has been reaped. Any other status is the child's.
+/// An interrupt exits 128 plus the signal after the job has been reaped.
 fn job_status(interrupted: bool, child_code: i32) -> JobStatus {
     if interrupted {
+        let sig = NAMESPACE_SIGNAL.load(Ordering::Relaxed);
         JobStatus {
-            code: 130,
+            code: if sig > 0 { 128 + sig } else { 130 },
             interrupted: true,
         }
     } else {
@@ -208,6 +211,7 @@ fn job_status(interrupted: bool, child_code: i32) -> JobStatus {
 
 fn arm_namespace_interrupt(pid: i32) -> Option<[libc::sigaction; 3]> {
     NAMESPACE_INTERRUPTED.store(false, Ordering::Relaxed);
+    NAMESPACE_SIGNAL.store(0, Ordering::Relaxed);
     NAMESPACE_PID.store(pid, Ordering::Relaxed);
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
@@ -582,7 +586,7 @@ pub fn cmd_build(args: &BuildCli) -> Result<i32, CliErr> {
         return match outcome {
             Ok((status, _)) if status.interrupted => {
                 eprintln!("Interrupted.");
-                Ok(130)
+                Ok(status.code)
             }
             Ok((status, cmd)) => reexec_status(status.code, cmd),
             Err(err) => Err(err),
@@ -4376,8 +4380,12 @@ mod tests {
         assert_eq!(set_timeout("set timeout=5\n", 0, "grub"), "set timeout=0\n");
         assert_eq!(fat_timeout("::/EFI/BOOT/grub.cfg", Some(5)), Some(5));
         assert_eq!(fat_timeout("::/README.txt", Some(5)), None);
+        NAMESPACE_SIGNAL.store(libc::SIGINT, Ordering::Relaxed);
         let stopped = job_status(true, 0);
         assert!(stopped.interrupted && stopped.code == 130);
+        NAMESPACE_SIGNAL.store(libc::SIGTERM, Ordering::Relaxed);
+        let terminated = job_status(true, 0);
+        assert!(terminated.interrupted && terminated.code == 143);
         let finished = job_status(false, 7);
         assert!(!finished.interrupted && finished.code == 7);
         assert_eq!(interrupt_target(0), None);

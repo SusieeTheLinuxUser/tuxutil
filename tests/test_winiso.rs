@@ -756,3 +756,49 @@ fn cancelling_a_driver_copy_removes_the_work_dir() {
     assert!(copying, "never copied drivers: {}", stderr(&out));
     assert_cancelled_cleanly(&out, &fx.dir);
 }
+
+#[test]
+fn the_source_iso_is_not_replaced_through_a_linked_folder() {
+    let fx = Fixture::new("same");
+    tool_stubs(&fx);
+    let data = fx.dir.join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::os::unix::fs::symlink(&data, fx.dir.join("ISOs")).unwrap();
+    let iso = data.join("win11.iso");
+    std::fs::write(&iso, b"the original").unwrap();
+    let linked = fx.dir.join("ISOs/win11.iso");
+    let out = fx.run_tools(&[
+        "winiso",
+        "build",
+        linked.to_str().unwrap(),
+        "-o",
+        iso.to_str().unwrap(),
+    ]);
+    assert_eq!(std::fs::read(&iso).unwrap(), b"the original");
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(stderr(&out).contains("different from input"));
+}
+
+#[test]
+fn a_driver_folder_that_holds_the_work_dir_is_refused() {
+    // Copying it into the work dir would copy the copy too, until the disk is full.
+    let fx = Fixture::new("nested");
+    tool_stubs(&fx);
+    let downloads = fx.dir.join("Downloads");
+    std::fs::create_dir(&downloads).unwrap();
+    let iso = downloads.join("in.iso");
+    std::fs::write(&iso, b"windows").unwrap();
+    let out = fx.run_tools(&[
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        downloads.join("out.iso").to_str().unwrap(),
+        "--drivers",
+        downloads.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(stderr(&out).contains("--work-dir"), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("Extracting"));
+    assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 1);
+}

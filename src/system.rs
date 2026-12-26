@@ -21,11 +21,26 @@ pub fn dry_run() -> bool {
     DRY_RUN.load(Ordering::SeqCst)
 }
 
+/// Makes dpkg keep a config file the user changed instead of asking. The window has nobody
+/// to answer that, and the update would fail every time.
+const KEEP_CONFIG: &str = "Dpkg::Options::=--force-confdef,confold";
+/// The same for questions packages ask through debconf. pkexec drops the environment, so
+/// it has to be part of the command. Left out in a terminal, see [`let_apt_ask`].
+const NO_QUESTIONS: &str = "DEBIAN_FRONTEND=noninteractive";
+
 /// family -> command prefix that installs packages non-interactively.
 pub fn install_cmd(family: &str) -> Option<&'static [&'static str]> {
     Some(match family {
         "arch" => &["pacman", "-S", "--needed", "--noconfirm"],
-        "debian" => &["apt-get", "install", "-y"],
+        "debian" => &[
+            "env",
+            NO_QUESTIONS,
+            "apt-get",
+            "install",
+            "-y",
+            "-o",
+            KEEP_CONFIG,
+        ],
         "fedora" => &["dnf", "install", "-y"],
         "suse" => &["zypper", "-n", "install"],
         "void" => &["xbps-install", "-y"],
@@ -39,7 +54,15 @@ pub fn install_cmd(family: &str) -> Option<&'static [&'static str]> {
 pub fn remove_cmd(family: &str) -> Option<&'static [&'static str]> {
     Some(match family {
         "arch" => &["pacman", "-Rns", "--noconfirm"],
-        "debian" => &["apt-get", "remove", "-y"],
+        "debian" => &[
+            "env",
+            NO_QUESTIONS,
+            "apt-get",
+            "remove",
+            "-y",
+            "-o",
+            KEEP_CONFIG,
+        ],
         "fedora" => &["dnf", "remove", "-y"],
         "suse" => &["zypper", "-n", "remove"],
         "void" => &["xbps-remove", "-y"],
@@ -54,7 +77,18 @@ pub fn remove_cmd(family: &str) -> Option<&'static [&'static str]> {
 pub fn update_cmds(family: &str) -> Option<&'static [&'static [&'static str]]> {
     Some(match family {
         "arch" => &[&["pacman", "-Syu", "--noconfirm"]],
-        "debian" => &[&["apt-get", "update"], &["apt-get", "dist-upgrade", "-y"]],
+        "debian" => &[
+            &["apt-get", "update"],
+            &[
+                "env",
+                NO_QUESTIONS,
+                "apt-get",
+                "dist-upgrade",
+                "-y",
+                "-o",
+                KEEP_CONFIG,
+            ],
+        ],
         "fedora" => &[&["dnf", "upgrade", "-y"]],
         "suse" => &[&["zypper", "-n", "dup"]],
         "void" => &[&["xbps-install", "-Syu"]],
@@ -435,6 +469,19 @@ pub fn as_root(cmd: Vec<String>) -> Result<Vec<String>, String> {
     as_root_impl(cmd, euid(), desktop_session(), dry_run(), |b| {
         which(b).is_some()
     })
+}
+
+/// In a terminal somebody can answer, and must: GRUB asks for its disk after that was
+/// replaced, and the update fails without an answer.
+pub fn let_apt_ask(cmd: Vec<String>) -> Vec<String> {
+    if cmd.get(1).is_some_and(|c| c == NO_QUESTIONS) {
+        return cmd[2..].to_vec();
+    }
+    if cmd.first().is_none_or(|c| c != "sh") {
+        return cmd; // not apt: a file name could hold the same text
+    }
+    let joined = format!("env {NO_QUESTIONS} "); // inside sh_all()'s script
+    cmd.iter().map(|c| c.replace(&joined, "")).collect()
 }
 
 pub(crate) fn as_root_impl(

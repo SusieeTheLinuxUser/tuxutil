@@ -401,6 +401,14 @@ pub fn change(
 ) -> Result<i32, CliErr> {
     let catalog = load().map_err(CliErr::Msg)?;
     let apps = select(&catalog, ids).map_err(CliErr::Msg)?;
+    // The package manager would take along what needs these: the desktop, or zypper itself.
+    let needed = |app: &&&Value| verb == "remove" && app["removable"] == false;
+    if let Some(app) = apps.iter().find(needed) {
+        return Err(CliErr::Msg(format!(
+            "{} can't be removed here: important parts of the system would go with it. Nothing was removed.",
+            app["name"].as_str().unwrap_or_default()
+        )));
+    }
     let installed = if verb == "remove" {
         Some(installed_names(runner, &distro.family, true).map_err(CliErr::Msg)?)
     } else {
@@ -615,7 +623,7 @@ mod tests {
                     "pkexec",
                     "sh",
                     "-c",
-                    "sh -c 'apt-get update || true' && apt-get install -y firefox-esr",
+                    "sh -c 'apt-get update || true' && env DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef,confold firefox-esr",
                 ])],
                 "fedora" => vec![argv(&["pkexec", "dnf", "install", "-y", "firefox"])],
                 "suse" => vec![argv(&[
@@ -679,8 +687,38 @@ mod tests {
         ];
         assert_eq!(
             executed(&runner, "debian", "remove", &["vlc", "git"]),
-            [argv(&["pkexec", "apt-get", "remove", "-y", "vlc"])]
+            [argv(&[
+                "pkexec",
+                "env",
+                "DEBIAN_FRONTEND=noninteractive",
+                "apt-get",
+                "remove",
+                "-y",
+                "-o",
+                "Dpkg::Options::=--force-confdef,confold",
+                "vlc"
+            ])]
         );
+    }
+
+    #[test]
+    fn what_the_system_needs_is_not_removed() {
+        // On Ubuntu the first two take gnome-shell and the login screen along. On openSUSE
+        // GnuPG takes zypper itself.
+        for id in ["python", "pipewire", "gnupg"] {
+            let mut runner = FakeRunner::desktop_user();
+            runner.answers = vec![
+                ("dpkg-query", 0, "installed python3\ninstalled pipewire\n"),
+                NO_FLATPAKS,
+            ];
+            let ids = argv(&["vlc", id]);
+            let err = change(&runner, &distro("ubuntu", "debian"), &ids, "remove").unwrap_err();
+            assert!(
+                matches!(&err, CliErr::Msg(m) if m.contains("Nothing was removed")),
+                "{err:?}"
+            );
+            assert!(runner.executed().is_empty());
+        }
     }
 
     #[test]

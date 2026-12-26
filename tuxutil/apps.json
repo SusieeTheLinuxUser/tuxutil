@@ -365,6 +365,7 @@
   },
   {
     "id": "python",
+    "removable": false,
     "name": "Python",
     "category": "dev",
     "description": "The distro Python 3 interpreter. openSUSE Factory ships python313.",
@@ -1576,6 +1577,7 @@
   },
   {
     "id": "gnupg",
+    "removable": false,
     "name": "GnuPG",
     "category": "security",
     "description": "GnuPG. Fedora's package is gnupg2; openSUSE's is gpg2.",
@@ -1793,6 +1795,7 @@
   },
   {
     "id": "pipewire",
+    "removable": false,
     "name": "PipeWire",
     "category": "system",
     "description": "PipeWire audio and video server.",

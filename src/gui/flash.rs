@@ -356,4 +356,28 @@ mod tests {
         assert!(h.state().flash.confirm.is_empty());
         assert_eq!(stub.log(),format!("doctor --json\nflash list --json\nflash list --json\nflash write {image} fake-stick --confirm fake-stick --cancel-on-eof --expect-id disk:1\nflash list --json\n"));
     }
+
+    #[test]
+    fn a_failed_flash_keeps_the_picked_drive() {
+        let stub = Stub::new(
+            "failed",
+            r#"case "$1 $2" in
+            "flash list") echo '[{"path":"backup","safe":true},{"path":"stick","safe":true}]' ;;
+            "flash write") exit 126 ;;
+        esac"#,
+        );
+        let image = format!("{}.iso", stub.cli()[0]);
+        std::fs::write(&image, b"test").unwrap();
+        let mut h = window(&stub);
+        h.state_mut().flash.set_image(image);
+        h.get_by_label("Flash USB").click();
+        settle(&mut h);
+        h.state_mut().flash.select(Some(1));
+        h.state_mut().flash.confirm = "stick".into();
+        h.run_steps(3);
+        h.get_by_label("Flash USB Drive").click();
+        settle(&mut h);
+        assert!(h.state().cx.panel.status.contains("failed"));
+        assert_eq!(h.state().flash.target().unwrap().path, "stick");
+    }
 }

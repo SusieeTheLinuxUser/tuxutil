@@ -772,6 +772,18 @@ pub fn disk_id(node: &Value) -> String {
     id
 }
 
+/// Is this disk the one the id was made for? The kernel never gives a diskseq out twice
+/// until a reboot, so with one, a missing serial is fine: an lsblk without udev
+/// (Homebrew's, often first in the user's PATH) can't read it. Without one, it is no match.
+fn same_disk(id: &str, expect: &str) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (id.split(':').collect(), expect.split(':').collect());
+    id == expect
+        || (a.len() == 4
+            && b.len() == 4
+            && (a[0], a[3]) == (b[0], b[3])
+            && (a[2] == b[2] || a[2].is_empty() || b[2].is_empty()))
+}
+
 pub fn list_disks(
     normal: &Value,
     inverse: &Value,
@@ -962,6 +974,8 @@ pub struct Plan {
     /// st_rdev of the target at check time; the writer refuses if the open
     /// device does not match it (a stick swapped onto the same path).
     pub rdev: u64,
+    /// disk_id of the disk that passed, so the next check can insist on it.
+    pub id: Option<String>,
 }
 
 /// What prepare() needs from stat(): split out so unit tests can fake a
@@ -992,8 +1006,8 @@ fn real_meta(path: &str) -> std::io::Result<DeviceMeta> {
 }
 
 /// Every safety check, except the final unmount. expect_id: the disk_id the user
-/// picked from the list; without it, a stick swapped for another one on the same
-/// path between pick and write would be written to.
+/// picked from the list, or the one an earlier check passed (Plan::id). Without it,
+/// a stick swapped for another one on the same path would be written to.
 pub fn prepare(
     iso: &str,
     device: &str,
@@ -1034,6 +1048,7 @@ fn prepare_with(
     }
     let real = canon(device);
     let md = meta(&real).map_err(|e| refuse(format!("cannot stat {device}: {e}")))?;
+    let mut id = None;
     let size = if md.block {
         let snap = match snapshot {
             Some(s) => s,
@@ -1043,19 +1058,13 @@ fn prepare_with(
         if !reason.is_empty() {
             return Err(refuse(format!("{real}: {reason}")));
         }
-        if let Some(expect) = expect_id {
-            let (devices, _p) = build_topology(&snap.0, &snap.1);
-            // Exact match, serial included: a stick with no serial must not stand in for one with.
-            // diskseq (see add_diskseq) tells identical sticks and swapped cards apart.
-            // ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
-            match node_for(&real, &devices) {
-                Some(node) if disk_id(node) == expect => {}
-                _ => {
-                    return Err(refuse(format!(
-                        "{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again"
-                    )))
-                }
-            }
+        let (devices, _p) = build_topology(&snap.0, &snap.1);
+        id = node_for(&real, &devices).map(disk_id);
+        // ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
+        if expect_id.is_some_and(|e| !id.as_deref().is_some_and(|id| same_disk(id, e))) {
+            return Err(refuse(format!(
+                "{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again"
+            )));
         }
         block_size(&real, &snap)?
     } else if test_mode && md.file {
@@ -1088,6 +1097,7 @@ fn prepare_with(
         size,
         block: md.block,
         rdev: md.rdev,
+        id,
     })
 }
 
@@ -1095,7 +1105,7 @@ fn prepare_with(
 /// passed: the root process must not enter it.
 /// ponytail: this assumes pkexec preserves argv. A polkit rule that only
 /// allows a packaged console helper would need that helper instead.
-pub fn root_argv(args: &WriteArgs) -> Result<Vec<String>, CliErr> {
+pub fn root_argv(args: &WriteArgs, id: Option<String>) -> Result<Vec<String>, CliErr> {
     let mut argv = system::self_cmd().map_err(refuse)?;
     argv.push("flash".into());
     argv.push("_write".into());
@@ -1109,9 +1119,9 @@ pub fn root_argv(args: &WriteArgs) -> Result<Vec<String>, CliErr> {
     if args.cancel_on_eof {
         argv.push("--cancel-on-eof".into());
     }
-    if let Some(id) = &args.expect_id {
+    if let Some(id) = id {
         argv.push("--expect-id".into());
-        argv.push(id.clone());
+        argv.push(id);
     }
     Ok(argv)
 }
@@ -1129,17 +1139,29 @@ pub fn cmd_write(args: &WriteArgs) -> Result<i32, CliErr> {
     if test_mode() {
         return cmd_write_root(args);
     }
-    // Fail closed before the root prompt when the target is obviously wrong.
-    prepare(
+    let argv = checked_root_argv(args, None, &real_meta)?;
+    system::run(&system::as_root(argv).map_err(CliErr::Msg)?, true, false)?;
+    Ok(0)
+}
+
+/// Fail closed before the root prompt when the target is obviously wrong. The root side
+/// gets the id of the disk checked here, so it can't take another one.
+fn checked_root_argv(
+    args: &WriteArgs,
+    snapshot: Option<Snapshot>,
+    meta: &dyn Fn(&str) -> std::io::Result<DeviceMeta>,
+) -> Result<Vec<String>, CliErr> {
+    let id = args.expect_id.as_deref();
+    let plan = prepare_with(
         &args.iso,
         &args.device,
         &args.confirm,
-        None,
-        args.expect_id.as_deref(),
+        snapshot,
+        id,
+        false,
+        meta,
     )?;
-    let root = system::as_root(root_argv(args)?).map_err(CliErr::Msg)?;
-    system::run(&root, true, false)?;
-    Ok(0)
+    root_argv(args, plan.id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,7 +1382,8 @@ fn prepare_for_write_with(
     if plan.block {
         unmount(&plan.device)?;
     }
-    prepare_with(iso, device, confirm, second, expect_id, test_mode, meta)
+    let id = plan.id.as_deref();
+    prepare_with(iso, device, confirm, second, id, test_mode, meta)
 }
 
 /// Last check before a byte is written. Test mode never opens /dev or a block device.
@@ -2141,8 +2164,10 @@ pub fn verify_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> 
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
+        // mtools reads [..] as a wildcard, and "[[]" as a plain "[".
+        let name = format!("::/{}", rel.replace('[', "[[]"));
         let mut cmd = Command::new("mcopy");
-        cmd.args(["-n", "-i", &spec, &format!("::/{rel}"), "-"])
+        cmd.args(["-n", "-i", &spec, &name, "-"])
             .env("MTOOLS_SKIP_CHECK", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2540,16 +2565,12 @@ pub fn cmd_write_root(args: &WriteArgs) -> Result<i32, CliErr> {
                 &args.device,
                 &args.confirm,
                 !args.no_verify,
-                args.expect_id.as_deref(),
+                plan.id.as_deref(),
             )
         } else {
             // Check, unmount, then check again immediately before the raw write.
-            let plan = prepare_for_write(
-                &args.iso,
-                &args.device,
-                &args.confirm,
-                args.expect_id.as_deref(),
-            )?;
+            let plan =
+                prepare_for_write(&args.iso, &args.device, &args.confirm, plan.id.as_deref())?;
             write_raw_with(
                 &plan.iso,
                 &plan.device,
@@ -3022,14 +3043,15 @@ mod write_tests {
 
     #[test]
     fn root_argv_targets_the_hidden_write_command() {
-        let argv = match root_argv(&WriteArgs {
+        let args = WriteArgs {
             iso: "/tmp/x.iso".into(),
             device: "/dev/sdb".into(),
             confirm: "/dev/sdb".into(),
             no_verify: true,
             cancel_on_eof: false,
-            expect_id: Some("32017047552:Stick:S2".into()),
-        }) {
+            expect_id: None,
+        };
+        let argv = match root_argv(&args, Some("32017047552:Stick:S2".into())) {
             Ok(argv) => argv,
             Err(CliErr::Msg(m)) => panic!("root_argv: {m}"),
             Err(CliErr::Run(e)) => panic!("root_argv: {e:?}"),
@@ -3160,6 +3182,41 @@ mod write_tests {
             "{err}"
         );
         let _ = std::fs::remove_file(&iso);
+    }
+
+    #[test]
+    fn the_root_side_gets_the_id_of_the_checked_disk() {
+        let iso = temp_iso();
+        let args = WriteArgs {
+            iso: iso.to_str().unwrap().into(),
+            device: TEST_DISK.into(),
+            confirm: TEST_DISK.into(),
+            no_verify: false,
+            cancel_on_eof: false,
+            expect_id: None,
+        };
+        let snap = block_snap(r#"{"filesystems":[]}"#, "");
+        let argv = checked_root_argv(&args, Some(snap), &fake_block_meta).unwrap();
+        assert_eq!(
+            argv[argv.len() - 2..],
+            ["--expect-id", "32017047552:Stick:S2"]
+        );
+        let _ = std::fs::remove_file(&iso);
+    }
+
+    #[test]
+    fn the_same_stick_is_recognised_without_its_serial() {
+        // Homebrew's lsblk, first in the user's PATH, can't read serials. Root's can.
+        assert!(same_disk("8:Ultra Fit:S1:7", "8:Ultra::7"));
+        assert!(!same_disk("8:Ultra:S1:8", "8:Ultra:S1:7"));
+        // An id saved before a reboot: the kernel's numbers start again.
+        assert!(!same_disk("8:Ultra:S2:7", "8:Ultra:S1:7"));
+        assert!(!same_disk("9:Ultra:S1:7", "8:Ultra:S1:7"));
+        // Without the kernel's number, everything has to match.
+        assert!(same_disk("8:Ultra:S1", "8:Ultra:S1"));
+        assert!(!same_disk("8:Ultra:S1", "8:Ultra:"));
+        assert!(!same_disk("8:Ultra:S1:7", "8:Ultra:S1"));
+        assert!(!same_disk("8:Ultra:7", "8:Other:7"));
     }
 
     #[test]
@@ -3660,27 +3717,30 @@ mod writer_tests {
             )
         };
         let picked = disk_id(&v(r#"{"size":"8589934592","model":"A","serial":"1"}"#));
-        let unmounted = std::cell::Cell::new(false);
-        let err = prepare_for_write_with(
-            iso.to_str().unwrap(),
-            TEST_DISK,
-            TEST_DISK,
-            Some(stick("A", "1")),
-            Some(stick("B", "2")),
-            Some(&picked),
-            false,
-            &fake_block_meta,
-            &|dev| {
-                unmounted.set(true);
-                assert_eq!(dev, TEST_DISK);
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert!(unmounted.get(), "the first check passed, so unmount ran");
-        match err {
-            CliErr::Msg(m) => assert!(m.contains("no longer the disk you picked"), "{m}"),
-            _ => panic!(),
+        // Without --expect-id, the disk that passed the first check counts.
+        for expect in [Some(picked.as_str()), None] {
+            let unmounted = std::cell::Cell::new(false);
+            let err = prepare_for_write_with(
+                iso.to_str().unwrap(),
+                TEST_DISK,
+                TEST_DISK,
+                Some(stick("A", "1")),
+                Some(stick("B", "2")),
+                expect,
+                false,
+                &fake_block_meta,
+                &|dev| {
+                    unmounted.set(true);
+                    assert_eq!(dev, TEST_DISK);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(unmounted.get(), "the first check passed, so unmount ran");
+            match err {
+                CliErr::Msg(m) => assert!(m.contains("no longer the disk you picked"), "{m}"),
+                _ => panic!(),
+            }
         }
     }
 

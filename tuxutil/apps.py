@@ -228,6 +228,10 @@ def cmd_list(args):
 def change(args, verb):
     distro = system.detect()
     apps = select(load(), args.ids)
+    for app in apps:
+        # The package manager would take along what needs these: the desktop, or zypper itself.
+        if verb == "remove" and app.get("removable") is False:
+            raise SystemExit(f"{app['name']} can't be removed here: important parts of the system would go with it. Nothing was removed.")
     installed = installed_names(distro.family, strict=True) if verb == "remove" else None
     native, flatpaks, unavailable = plan(apps, distro, installed)
     if unavailable:

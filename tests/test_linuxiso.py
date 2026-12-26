@@ -243,6 +243,21 @@ class ScratchTest(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in tmp.iterdir()), ["in.iso", "out.iso.work"])
 
 
+class LinuxDriveTest(unittest.TestCase):
+    def test_a_drive_that_cannot_hold_links_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            linuxiso.require_linux_drive(Path(tmp))
+        # Like exFAT and FAT, /proc cannot hold a new link.
+        with self.assertRaisesRegex(SystemExit, "exFAT"):
+            linuxiso.require_linux_drive(Path("/proc"))
+        # NTFS mounted with fmask=0177: chmod works, but every file stays 0600.
+        real = Path.chmod
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(Path, "chmod", lambda path, mode: real(path, 0o600)), \
+                self.assertRaisesRegex(SystemExit, "NTFS"):
+            linuxiso.require_linux_drive(Path(tmp))
+
+
 class SiblingTest(unittest.TestCase):
     def test_erofs_root_finds_its_checksum(self):
         paths = ["/arch/x86_64/airootfs.erofs", "/arch/x86_64/airootfs.sha512"]

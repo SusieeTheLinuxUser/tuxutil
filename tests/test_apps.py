@@ -18,7 +18,8 @@ ID_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 def invoke(argv):
     out, err = io.StringIO(), io.StringIO()
     try:
-        with redirect_stdout(out), redirect_stderr(err):
+        with redirect_stdout(out), redirect_stderr(err), \
+                mock.patch("tuxutil.system.in_terminal", return_value=False):
             try:
                 rc = cli.main(argv)
             except SystemExit as exc:
@@ -126,7 +127,7 @@ class DryRunTest(unittest.TestCase):
     def test_native_package_per_family(self):
         expected = {
             "arch": ["pacman", "-S", "--needed", "--noconfirm", "firefox"],
-            "debian": ["sh", "-c", "sh -c 'apt-get update || true' && apt-get install -y firefox-esr"],
+            "debian": ["sh", "-c", "sh -c 'apt-get update || true' && env DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef,confold firefox-esr"],
             "fedora": ["dnf", "install", "-y", "firefox"],
             "suse": ["zypper", "-n", "install", "MozillaFirefox"],
         }
@@ -151,7 +152,7 @@ class DryRunTest(unittest.TestCase):
         with as_family("debian"):
             rc, out, _ = invoke(["--dry-run", "apps", "install", "git", "git"])
         self.assertEqual(rc, 0)
-        self.assertEqual(commands(out), [["sh", "-c", "sh -c 'apt-get update || true' && apt-get install -y git"]])
+        self.assertEqual(commands(out), [["sh", "-c", "sh -c 'apt-get update || true' && env DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef,confold git"]])
 
     def test_native_and_flatpak_are_two_commands(self):
         with as_family("arch"):
@@ -343,6 +344,16 @@ class InstalledNamesTest(unittest.TestCase):
         self.assertEqual(query.call_args_list[0].args[0][:2], ["dpkg-query", "-W"])
         self.assertIn("${db:Status-Status}", query.call_args_list[0].args[0][3])
         self.assertEqual(query.call_args_list[1].args[0][:2], ["flatpak", "list"])
+
+    def test_what_the_system_needs_is_not_removed(self):
+        # On Ubuntu the first two take gnome-shell and the login screen along. On openSUSE
+        # GnuPG takes zypper itself.
+        for name in ("python", "pipewire", "gnupg"):
+            with as_family("debian"), mock.patch.object(system, "run") as run, \
+                    mock.patch.object(apps, "installed_names", return_value=({"python3", "pipewire"}, set())):
+                with self.assertRaisesRegex(SystemExit, "Nothing was removed"):
+                    apps.cmd_remove(mock.Mock(ids=["vlc", name]))
+            run.assert_not_called()
 
     def test_failed_query_stops_removal(self):
         fail = subprocess.CompletedProcess([], 1, "", "")

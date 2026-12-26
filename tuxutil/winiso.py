@@ -948,7 +948,9 @@ def _own_work_dir(work_dir: Optional[str], output_path: str) -> str:
 def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Optional[str] = None):
     iso_path = os.path.abspath(iso_path)
     output_path = os.path.abspath(output_path)
-    if iso_path == output_path:
+    # The same file can have two paths, for example through a linked folder.
+    if iso_path == output_path or (
+            os.path.exists(iso_path) and os.path.exists(output_path) and os.path.samefile(iso_path, output_path)):
         raise SystemExit("Output path must be different from input ISO path.")
     _validate_username(opts.local_username or "User")
     if system.DRY_RUN:
@@ -982,11 +984,26 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
         if '"' in work_dir:
             raise SystemExit(f"Work directory path cannot be used in a WIM update "
                              f"(quotes are not supported): {work_dir}")
+        # Copying a folder into itself goes on until the disk is full.
+        for directory in opts.driver_dirs or []:
+            if os.path.realpath(work_dir).startswith(os.path.join(os.path.realpath(directory), "")):
+                raise SystemExit(f"The driver folder {directory} contains the work folder. "
+                                 "Save the ISO in another folder or pass --work-dir.")
         _check_disk_space(work_dir, iso_path)
         _do_build(iso_path, output_path, opts, work_dir, extract_dir)
     except BaseException:
         shutil.rmtree(work_dir, ignore_errors=True)
         raise
+
+
+def _write_answer_file(folder, text):
+    """Windows ignores case: an Autounattend.xml that came with the source ISO could be
+    the one Setup reads, and wipe a disk."""
+    for name in os.listdir(folder):
+        if name.lower() == "autounattend.xml":
+            os.remove(os.path.join(folder, name))
+    with open(os.path.join(folder, "autounattend.xml"), "w", encoding="utf-8", newline="\r\n") as handle:
+        handle.write(text)
 
 
 def _do_build(iso_path, output_path, opts, work_dir, extract_dir):
@@ -1057,9 +1074,7 @@ def _do_build(iso_path, output_path, opts, work_dir, extract_dir):
     print(f"Install image: {name} (source image bytes before split/move: {size})", flush=True)
 
     system.progress(68, "Writing autounattend.xml...")
-    xml_path = os.path.join(extract_dir, "autounattend.xml")
-    with open(xml_path, "w", encoding="utf-8", newline="\r\n") as handle:
-        handle.write(generate_autounattend(edition, opts))
+    _write_answer_file(extract_dir, generate_autounattend(edition, opts))
     if edition.edition_id:
         ei = os.path.join(sources, "ei.cfg")
         with open(ei, "w", encoding="ascii", newline="") as handle:

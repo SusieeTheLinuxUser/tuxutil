@@ -701,6 +701,7 @@ fn fat_partition_copy_and_verify_on_an_image_file() {
     std::fs::create_dir_all(src.join("sources")).unwrap();
     std::fs::write(src.join("efi/boot/bootx64.efi"), b"signed-bootloader").unwrap();
     std::fs::write(src.join("sources/boot.wim"), b"boot-wim-bytes").unwrap();
+    std::fs::write(src.join("sources/net [RTL8111].inf"), b"driver").unwrap();
     std::fs::write(src.join("setup.exe"), b"setup").unwrap();
     let target = work.join("disk.img");
     let f = std::fs::File::create(&target).unwrap();

@@ -74,6 +74,11 @@
         "torbrowser-launcher"
       ]
     },
+    "also_installed": {
+      "debian": [
+        "torbrowser-launcher"
+      ]
+    },
     "flatpak": "org.torproject.torbrowser-launcher"
   },
   {
@@ -348,6 +353,11 @@
       "suse": [
         "nodejs-default"
       ]
+    },
+    "also_installed": {
+      "suse": [
+        "nodejs24"
+      ]
     }
   },
   {
@@ -469,6 +479,11 @@
         "steam-installer"
       ]
     },
+    "also_installed": {
+      "debian": [
+        "steam-installer"
+      ]
+    },
     "flatpak": "com.valvesoftware.Steam"
   },
   {
@@ -487,6 +502,11 @@
         "lutris"
       ],
       "ubuntu": [
+        "lutris"
+      ]
+    },
+    "also_installed": {
+      "debian": [
         "lutris"
       ]
     },
@@ -595,6 +615,11 @@
       ],
       "ubuntu": []
     },
+    "also_installed": {
+      "debian": [
+        "prismlauncher"
+      ]
+    },
     "flatpak": "org.prismlauncher.PrismLauncher"
   },
   {
@@ -625,6 +650,11 @@
         "gamescope"
       ],
       "ubuntu": []
+    },
+    "also_installed": {
+      "debian": [
+        "gamescope"
+      ]
     }
   },
   {
@@ -1072,6 +1102,11 @@
         "telegram-desktop"
       ],
       "ubuntu": []
+    },
+    "also_installed": {
+      "debian": [
+        "telegram-desktop"
+      ]
     },
     "flatpak": "org.telegram.desktop"
   },

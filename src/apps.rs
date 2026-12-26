@@ -174,6 +174,17 @@ pub fn packages_for(app: &Value, distro: &system::Distro) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Names that count as installed and can be removed, but are never installed: from an
+/// optional repo, or what older versions of tuxutil installed.
+fn also_installed(app: &Value, distro: &system::Distro) -> Vec<String> {
+    app["also_installed"][distro.family.as_str()]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect()
+}
+
 pub fn view(
     app: &Value,
     distro: &system::Distro,
@@ -182,7 +193,10 @@ pub fn view(
 ) -> Value {
     let pkgs = packages_for(app, distro);
     let flatpak = app.get("flatpak").and_then(|f| f.as_str()).unwrap_or("");
-    let native_ok = !pkgs.is_empty() && pkgs.iter().all(|p| native.contains(p));
+    let native_ok = (!pkgs.is_empty() && pkgs.iter().all(|p| native.contains(p)))
+        || also_installed(app, distro)
+            .iter()
+            .any(|p| native.contains(p));
     let flatpak_ok = !flatpak.is_empty() && flatpaks.contains(flatpak);
     json!({
         "id": app["id"],
@@ -233,9 +247,9 @@ pub fn plan(
         let pkgs = packages_for(app, distro);
         if let Some((native_set, flatpak_set)) = installed {
             let have_native: Vec<String> = pkgs
-                .iter()
-                .filter(|p| native_set.contains(*p))
-                .cloned()
+                .into_iter()
+                .chain(also_installed(app, distro))
+                .filter(|p| native_set.contains(p))
                 .collect();
             let have_flatpak: Vec<String> = match app.get("flatpak").and_then(|f| f.as_str()) {
                 Some(f) if flatpak_set.contains(f) => vec![f.to_string()],
@@ -667,6 +681,23 @@ mod tests {
             executed(&runner, "debian", "remove", &["vlc", "git"]),
             [argv(&["pkexec", "apt-get", "remove", "-y", "vlc"])]
         );
+    }
+
+    #[test]
+    fn debian_steam_from_contrib_is_listed_and_removed_but_never_installed() {
+        let steam = load().unwrap().into_iter().find(|a| a["id"] == "steam");
+        let native = HashSet::from(["steam-installer".to_string()]);
+        let none = HashSet::new();
+        let d = distro("debian", "debian");
+        let steam = steam.unwrap();
+        assert_eq!(view(&steam, &d, &native, &none)["installed"], true);
+        assert_eq!(
+            plan(&[&steam], &d, Some((&native, &none))).0,
+            ["steam-installer"]
+        );
+        let (native, flatpaks, _) = plan(&[&steam], &d, None);
+        assert!(native.is_empty());
+        assert_eq!(flatpaks, ["com.valvesoftware.Steam"]);
     }
 
     #[test]

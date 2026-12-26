@@ -81,6 +81,9 @@ class CatalogTest(unittest.TestCase):
                     continue
                 self.assertIn(family, system.INSTALL_CMD)
                 self.assertTrue(names)
+            for family, names in app.get("also_installed", {}).items():
+                self.assertIn(family, system.INSTALL_CMD)
+                self.assertTrue(names and all(isinstance(name, str) and name for name in names))
             flatpak = app.get("flatpak") or ""
             self.assertIsInstance(flatpak, str)
             for family in FAMILIES:
@@ -308,6 +311,13 @@ class RemovePlanTest(unittest.TestCase):
         ):
             native, flatpaks, _ = apps.plan([self.APP], self.DISTRO, installed)
             self.assertEqual((native, flatpaks), want, installed)
+
+    def test_debian_steam_from_contrib_is_listed_and_removed_but_never_installed(self):
+        steam = next(app for app in apps.load() if app["id"] == "steam")
+        native = {"steam-installer"}
+        self.assertTrue(apps.view(steam, "debian", native, set())["installed"])
+        self.assertEqual(apps.plan([steam], "debian", (native, set())), (["steam-installer"], [], []))
+        self.assertEqual(apps.plan([steam], "debian"), ([], ["com.valvesoftware.Steam"], []))
 
     def test_nothing_installed_plans_nothing(self):
         # Removing an app that is not installed must plan no packages, not all of them.

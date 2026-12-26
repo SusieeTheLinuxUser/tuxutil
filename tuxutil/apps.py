@@ -93,10 +93,17 @@ def packages_for(app, distro):
     return list(packages.get(distro.family) or [])
 
 
+def also_installed(app, distro):
+    """Names that count as installed and can be removed, but are never installed: from an
+    optional repo, or what older versions of tuxutil installed."""
+    return list((app.get("also_installed") or {}).get(_distro(distro).family) or [])
+
+
 def view(app, distro, native, flatpaks):
     pkgs = packages_for(app, distro)
     flatpak = app.get("flatpak") or ""
     native_ok = bool(pkgs) and all(pkg in native for pkg in pkgs)
+    native_ok = native_ok or any(pkg in native for pkg in also_installed(app, distro))
     flatpak_ok = bool(flatpak) and flatpak in flatpaks
     return {
         "id": app["id"],
@@ -137,7 +144,7 @@ def plan(apps, distro, installed=None):
     for app in apps:
         pkgs = packages_for(app, distro)
         if installed:
-            have_native = [pkg for pkg in pkgs if pkg in installed[0]]
+            have_native = [pkg for pkg in pkgs + also_installed(app, distro) if pkg in installed[0]]
             have_flatpak = [app["flatpak"]] if app.get("flatpak") in installed[1] else []
             if have_native or have_flatpak:
                 native.extend(have_native)

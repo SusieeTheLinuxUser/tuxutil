@@ -13,6 +13,8 @@ struct App {
     category: String,
     description: String,
     packages: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    also_installed: BTreeMap<String, Vec<String>>,
     flatpak: Option<String>,
 }
 
@@ -60,7 +62,7 @@ fn every_app_follows_the_data_rules() {
         let mut native = app.packages.clone();
         let ubuntu = native.remove("ubuntu").unwrap_or_default();
         assert!(ubuntu.is_empty() || filled(&ubuntu), "{id}: bad ubuntu");
-        for (family, names) in &native {
+        for (family, names) in native.iter().chain(&app.also_installed) {
             assert!(FAMILIES.contains(&family.as_str()), "{id}: family {family}");
             assert!(filled(names), "{id}: bad package list for {family}");
         }

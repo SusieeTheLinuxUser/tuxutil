@@ -820,7 +820,7 @@ fn run_inner(
     if dry_run() {
         return Ok(Output::empty());
     }
-    exec(cmd, check, capture, stdin, extra_env)
+    exec(cmd, check, capture, stdin, extra_env, false)
 }
 
 /// Print the `$ cmd` line. Captured commands feed --json listings, so their
@@ -835,6 +835,19 @@ pub(crate) fn echo(cmd: &[String], capture: bool) {
     }
 }
 
+/// A child's stdout that writes to this process's stderr, without capturing.
+fn child_stdout_to_stderr(cmd: &[String]) -> Result<Stdio, RunError> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let fd = unsafe { libc::dup(libc::STDERR_FILENO) };
+    if fd < 0 {
+        return Err(RunError::Failed {
+            code: 1,
+            cmd: cmd.to_vec(),
+        });
+    }
+    Ok(unsafe { Stdio::from(OwnedFd::from_raw_fd(fd)) })
+}
+
 /// Really start the command: no echo, no dry-run check. Callers go through
 /// [`run`] or a `runner::Runner`, which do both first.
 pub(crate) fn exec(
@@ -843,6 +856,7 @@ pub(crate) fn exec(
     capture: bool,
     stdin: Stdin,
     extra_env: &[(&str, &str)],
+    stdout_stderr: bool,
 ) -> Result<Output, RunError> {
     let stdin_text: Option<&str> = match &stdin {
         Stdin::Text(text) => Some(text.as_str()),
@@ -866,6 +880,8 @@ pub(crate) fn exec(
     if capture {
         // Like Python's stdout=PIPE: only stdout is captured; stderr inherits.
         command.stdout(Stdio::piped());
+    } else if stdout_stderr {
+        command.stdout(child_stdout_to_stderr(cmd)?);
     }
     let mut child = match spawn_tracked(&mut command) {
         Ok(child) => child,

@@ -29,9 +29,10 @@ def cmd_doctor(args):
         pkgs = sorted({system.tool_package(t, distro.family) for t in missing})
         cmd = system.as_root([*system.INSTALL_CMD[distro.family], *pkgs])
         if args.json:
-            # JSON is already on stdout; the installer must not follow it there.
+            # JSON is already on stdout. redirect_stdout moves the `$ cmd` echo;
+            # the child inherits the process stdout fd, so point that at stderr too.
             with redirect_stdout(sys.stderr):
-                system.run(cmd)
+                system.run(cmd, stdout=sys.stderr)
         else:
             system.run(cmd)
     return 0

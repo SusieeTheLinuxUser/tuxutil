@@ -401,32 +401,9 @@ fn install_tools(
     cmd.extend(pkgs);
     if json {
         // JSON is already on stdout; the installer must not follow it there.
-        return install_tools_json(runner, cmd);
+        return runner.run_as_root_stderr(cmd);
     }
     runner.run_as_root(cmd)
-}
-
-fn install_tools_json(runner: &dyn Runner, mut cmd: Vec<String>) -> Result<(), CliErr> {
-    if runner.terminal() {
-        cmd = system::let_apt_ask(cmd);
-    }
-    let cmd = system::as_root_impl(
-        cmd,
-        runner.euid(),
-        runner.desktop(),
-        runner.dry_run(),
-        |b| runner.has(b),
-    )
-    .map_err(CliErr::Msg)?;
-    system::echo(&cmd, true);
-    if runner.dry_run() {
-        return Ok(());
-    }
-    let output = system::exec(&cmd, true, true, system::Stdin::Inherit, &[])?;
-    if !output.stdout.is_empty() {
-        eprint!("{}", output.stdout);
-    }
-    Ok(())
 }
 
 fn cmd_update(runner: &dyn Runner, distro: &system::Distro) -> Result<i32, CliErr> {
@@ -1114,5 +1091,22 @@ mod tests {
         );
         assert!(install_tools(&runner, "nixos", &missing, false).is_err());
         assert_eq!(runner.executed().len(), 1);
+    }
+
+    #[test]
+    fn json_install_still_goes_through_the_runner() {
+        let runner = FakeRunner::desktop_user();
+        install_tools(&runner, "arch", &argv(&["7z"]), true).unwrap();
+        assert_eq!(
+            runner.executed(),
+            [argv(&[
+                "pkexec",
+                "pacman",
+                "-S",
+                "--needed",
+                "--noconfirm",
+                "7zip"
+            ])]
+        );
     }
 }

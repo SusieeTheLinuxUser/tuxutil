@@ -206,7 +206,7 @@ fn job_status(interrupted: bool, child_code: i32) -> JobStatus {
     }
 }
 
-fn arm_namespace_interrupt(pid: i32) -> Option<libc::sigaction> {
+fn arm_namespace_interrupt(pid: i32) -> Option<[libc::sigaction; 3]> {
     NAMESPACE_INTERRUPTED.store(false, Ordering::Relaxed);
     NAMESPACE_PID.store(pid, Ordering::Relaxed);
     unsafe {
@@ -214,21 +214,31 @@ fn arm_namespace_interrupt(pid: i32) -> Option<libc::sigaction> {
         action.sa_sigaction = on_namespace_interrupt as *const () as libc::sighandler_t;
         action.sa_flags = 0;
         libc::sigemptyset(&mut action.sa_mask);
-        let mut previous: libc::sigaction = std::mem::zeroed();
-        if libc::sigaction(libc::SIGINT, &action, &mut previous) == 0 {
-            Some(previous)
-        } else {
-            NAMESPACE_PID.store(0, Ordering::Relaxed);
-            None
+        let mut previous: [libc::sigaction; 3] = std::mem::zeroed();
+        // SIGHUP: the terminal was closed. SIGTERM: the GUI used to send this.
+        for (slot, sig) in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
+            .into_iter()
+            .enumerate()
+        {
+            if libc::sigaction(sig, &action, &mut previous[slot]) != 0 {
+                NAMESPACE_PID.store(0, Ordering::Relaxed);
+                return None;
+            }
         }
+        Some(previous)
     }
 }
 
-fn disarm_namespace_interrupt(previous: Option<libc::sigaction>) {
+fn disarm_namespace_interrupt(previous: Option<[libc::sigaction; 3]>) {
     NAMESPACE_PID.store(0, Ordering::Relaxed);
     if let Some(previous) = previous {
         unsafe {
-            libc::sigaction(libc::SIGINT, &previous, std::ptr::null_mut());
+            for (slot, sig) in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
+                .into_iter()
+                .enumerate()
+            {
+                libc::sigaction(sig, &previous[slot], std::ptr::null_mut());
+            }
         }
     }
 }
@@ -4023,6 +4033,8 @@ fn metadata_and_boot_with(
 fn signature_deletes(paths: &[String], mapped: &[(String, PathBuf)], primary: &str) -> Vec<String> {
     let mut changed_keys: HashSet<String> = mapped.iter().map(|(key, _)| key.clone()).collect();
     changed_keys.insert(primary.to_string());
+    // The rewritten manifest is mapped only after this, so its signatures would otherwise stay.
+    changed_keys.insert("/md5sum.txt".into());
     stale_signature_paths(paths, &changed_keys)
         .into_iter()
         .filter(|path| !mapped.iter().any(|(key, _)| key == path))
@@ -5327,6 +5339,12 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
         symlink(&outside, root.join("dev")).unwrap();
         assert!(require_inside(&root, &root.join("dev")).is_err());
         assert!(require_inside(&root, &root.join("proc")).is_ok());
+        let deletes = signature_deletes(
+            &["/md5sum.txt.sig".into(), "/md5sum.txt".into()],
+            &[],
+            "/casper/filesystem.squashfs",
+        );
+        assert_eq!(deletes, vec!["/md5sum.txt.sig".to_string()]);
 
         assert!(!appended_range_fits(100, 0, 0));
         assert!(!appended_range_fits(100, 90, 20));

@@ -612,7 +612,7 @@ class TestWimCommands(unittest.TestCase):
         lines = winiso._wim_update_lines("/tmp/tuxutil-setup.ps1", ["/drv/net"], remove_onedrive=False)
         text = "\n".join(lines)
         self.assertNotIn("OneDrive", text)
-        self.assertIn("add /drv/net /Drivers/net", text)
+        self.assertIn("add --dereference /drv/net /Drivers/net", text)
 
     def test_commands_do_not_contain_password(self):
         secret = "p<q>&secret"
@@ -694,7 +694,7 @@ class TestWorkDirAndQuoting(unittest.TestCase):
 
     def test_driver_destination_with_space_is_quoted(self):
         lines = winiso._wim_update_lines("/s.ps1", ["/home/u/My Drivers"], False)
-        self.assertIn('add "/home/u/My Drivers" "/Drivers/My Drivers"', lines)
+        self.assertIn('add --dereference "/home/u/My Drivers" "/Drivers/My Drivers"', lines)
 
 
 class TestLocaleDefaults(unittest.TestCase):

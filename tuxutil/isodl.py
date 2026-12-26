@@ -244,6 +244,8 @@ def cmd_download(args):
         total = offset
         if response:
             with response:
+                if offset == 0 and response.status == 206:
+                    raise ValueError("Server sent part of the file when asked for all of it.")
                 if offset and response.status != 206:
                     offset = 0
                 if offset:

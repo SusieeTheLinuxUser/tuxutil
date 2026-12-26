@@ -361,18 +361,18 @@ fn cmd_doctor(distro: &system::Distro, json: bool, install: bool) -> Result<i32,
             "tuxutil": tux,
         });
         crate::outln!("{}", serde_json::to_string(&value).unwrap());
-        return Ok(0);
+    } else {
+        crate::outln!("Distro: {} (family: {})", distro.name, distro.family);
+        crate::outln!(
+            "Missing tools: {}",
+            if missing.is_empty() {
+                "none".into()
+            } else {
+                missing.join(", ")
+            }
+        );
+        crate::outln!("{}", selfupdate::describe(&tux));
     }
-    crate::outln!("Distro: {} (family: {})", distro.name, distro.family);
-    crate::outln!(
-        "Missing tools: {}",
-        if missing.is_empty() {
-            "none".into()
-        } else {
-            missing.join(", ")
-        }
-    );
-    crate::outln!("{}", selfupdate::describe(&tux));
     if install && !missing.is_empty() {
         install_tools(&RealRunner, &distro.family, &missing)?;
     }

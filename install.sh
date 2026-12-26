@@ -136,6 +136,10 @@ as_root() {
 
 ensure_python() {
     if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' 2>/dev/null || {
+            printf 'Python 3.10 or newer is required.\n' >&2
+            exit 1
+        }
         return 0
     fi
     printf 'python3 is missing; installing it with the distro package manager.\n'
@@ -207,7 +211,7 @@ else
         printf 'git is required to clone %s\n' "$REPO_URL" >&2
         exit 1
     fi
-    install_project "git+${REPO_URL}"
+    install_project "git+${REPO_URL}@main"
 fi
 
 if "$VENV/bin/python" -c 'import PySide6' >/dev/null 2>&1; then

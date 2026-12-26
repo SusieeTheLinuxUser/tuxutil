@@ -18,10 +18,10 @@ def cmd_doctor(args):
             "id": distro.id, "name": distro.name, "family": distro.family,
             "missing": missing, "tuxutil": tux,
         }))
-        return 0
-    print(f"Distro: {distro.name} (family: {distro.family})")
-    print("Missing tools: " + (", ".join(missing) or "none"))
-    print(selfupdate.describe(tux))
+    else:
+        print(f"Distro: {distro.name} (family: {distro.family})")
+        print("Missing tools: " + (", ".join(missing) or "none"))
+        print(selfupdate.describe(tux))
     if args.install and missing:
         if distro.family not in system.INSTALL_CMD:
             raise SystemExit(f"Don't know how to install packages on family '{distro.family}'.")

@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -776,7 +777,8 @@ def _wim_update_lines(script_path: str, driver_dirs: Optional[list], remove_oned
             lines.append(f"delete --force {path}")
     lines.append(f"add {_wim_quote(script_path)} /Windows/Setup/Scripts/tuxutil-setup.ps1")
     for name, directory in _driver_names(driver_dirs or []):
-        lines.append(f"add {_wim_quote(directory)} {_wim_quote('/Drivers/' + name)}")
+        # A linked file or folder would be a dead link in the image.
+        lines.append(f"add --dereference {_wim_quote(directory)} {_wim_quote('/Drivers/' + name)}")
     return lines
 
 
@@ -945,6 +947,23 @@ def _own_work_dir(work_dir: Optional[str], output_path: str) -> str:
     return tempfile.mkdtemp(prefix="tuxutil-winiso-", dir=parent)
 
 
+def _cleanup_on_signal():
+    """Turn SIGTERM/SIGHUP into SystemExit so the work dir (and autounattend) is removed."""
+    previous = {}
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        previous[sig] = signal.signal(sig, stop)
+    return previous
+
+
+def _restore_signals(previous):
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
+
+
 def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Optional[str] = None):
     iso_path = os.path.abspath(iso_path)
     output_path = os.path.abspath(output_path)
@@ -977,6 +996,7 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
     os.makedirs(parent, exist_ok=True)
     work_dir = _own_work_dir(work_dir, output_path)
     extract_dir = os.path.join(work_dir, "extract")
+    previous = _cleanup_on_signal()
 
     try:
         # The setup-script path lives under the work dir, so a quote in
@@ -994,6 +1014,8 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
     except BaseException:
         shutil.rmtree(work_dir, ignore_errors=True)
         raise
+    finally:
+        _restore_signals(previous)
 
 
 def _write_answer_file(folder, text):

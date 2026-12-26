@@ -217,5 +217,26 @@ class AsRootTest(unittest.TestCase):
             system.DRY_RUN = False
 
 
+    def test_query_replaces_invalid_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "bad"
+            script.write_text("#!/bin/sh\nprintf '\\377\\n'\n")
+            script.chmod(0o755)
+            got = system.query([str(script)])
+            self.assertEqual(got.returncode, 0)
+            self.assertIn("\ufffd", got.stdout)
+
+    def test_doctor_json_install_still_installs(self):
+        status = {"version": "0", "latest": None, "update_available": False, "update_url": ""}
+        with mock.patch.object(system, "missing_tools", return_value=["7z"]), \
+                mock.patch.object(system, "detect", return_value=system.Distro("arch", "Arch", "arch")), \
+                mock.patch.object(cli.selfupdate, "status", return_value=status), \
+                mock.patch.object(system, "as_root", side_effect=lambda cmd: cmd), \
+                mock.patch.object(system, "run") as run, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["doctor", "--json", "--install"]), 0)
+        run.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

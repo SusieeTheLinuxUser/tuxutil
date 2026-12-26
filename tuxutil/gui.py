@@ -6,6 +6,7 @@ import html
 import json
 import os
 import shlex
+import signal
 import sys
 import urllib.parse
 from pathlib import Path
@@ -1072,6 +1073,8 @@ if HAS_PYSIDE6:
                 self.dynamic_form = form
                 self.options_layout.addWidget(self.dynamic_form)
                 self._options_failed = False
+                if self.flavor == "winiso":
+                    self.on_edition_selected()
 
             self.main_win.run_cli_query([self.flavor, "options", "--json"], on_done)
 
@@ -1889,6 +1892,11 @@ if HAS_PYSIDE6:
             self.set_actions_enabled(False)
 
             proc = QProcess(self)
+            if not is_root and not is_flash:
+                # Own session, so Cancel can stop the job and its helpers (7z, xorriso).
+                params = QProcess.UnixProcessParameters()
+                params.flags = QProcess.UnixProcessFlag.CreateNewSession
+                proc.setUnixProcessParameters(params)
             self.active_process = proc
             env = dict(env or {})
             if password:
@@ -1939,6 +1947,8 @@ if HAS_PYSIDE6:
                 # A flash can finish before its cancel arrives, and then the stick is good.
                 if self.job_cancelled and (exit_code != 0 or not self.active_job_is_flash):
                     self._set_job_status(f"{job_title} cancelled", "warn")
+                    if on_finished and not self.active_job_is_flash:
+                        on_finished()
                 elif exit_code == 0:
                     self._set_job_status(f"{job_title} completed successfully", "ok")
                     if on_finished:
@@ -1947,6 +1957,9 @@ if HAS_PYSIDE6:
                     self._set_job_status(f"{job_title} failed with exit code {exit_code}", "err")
                     if not self.log_visible:
                         self._set_log_visible(True)
+                    # A failed install or tweak can still have changed the machine.
+                    if on_finished and not self.active_job_is_flash:
+                        on_finished()
 
                 proc.deleteLater()
 
@@ -1978,10 +1991,24 @@ if HAS_PYSIDE6:
                 self.btn_cancel_job.setEnabled(False)
                 proc.closeWriteChannel()
                 return
-            proc.terminate()
+            pid = proc.processId()
+            try:
+                # SIGINT to the group, like Ctrl+C: linuxiso and winiso then clean up.
+                os.killpg(pid, signal.SIGINT)
+            except OSError:
+                proc.terminate()
 
             # Only this job: another may have started by the time the timer fires.
-            QTimer.singleShot(1000, lambda: self.active_process is proc and proc.kill())
+            # linuxiso may still be removing a multi-GB scratch tree after SIGINT.
+            QTimer.singleShot(10000, lambda: self._kill_job(proc))
+
+        def _kill_job(self, proc):
+            if self.active_process is not proc:
+                return
+            try:
+                os.killpg(proc.processId(), signal.SIGKILL)
+            except OSError:
+                proc.kill()
 
         def set_actions_enabled(self, enabled):
             """Enable or disable trigger buttons during long job runs."""

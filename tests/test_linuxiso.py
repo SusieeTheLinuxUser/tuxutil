@@ -77,6 +77,7 @@ class DetectTest(unittest.TestCase):
         self.assertFalse(linuxiso.describe(paths, image_kind="nested")["supported"])
         self.assertFalse(linuxiso.describe(paths, image_kind="unchecked")["supported"])
         self.assertTrue(linuxiso.describe(paths, image_kind="squashfs")["supported"])
+        self.assertFalse(linuxiso.describe(paths, image_kind="unknown")["supported"])
 
     def test_primary_kind_lists_inside_fedora_squashfs(self):
         paths = ["/LiveOS/squashfs.img"]
@@ -133,12 +134,16 @@ class BootTextTest(unittest.TestCase):
 
     def test_compression_level_line_is_not_the_compressor(self):
         report = "Compression zstd\n\tcompression-level 19\nBlock size 131072\n"
-        with patch.object(linuxiso.subprocess, "run", return_value=SimpleNamespace(stdout=report)):
+        with patch.object(linuxiso.subprocess, "run", return_value=SimpleNamespace(stdout=report, returncode=0)):
             self.assertEqual(linuxiso._squash_info("x"), ("zstd", "131072"))
+        with patch.object(linuxiso.subprocess, "run", return_value=SimpleNamespace(stdout="Compression lz4\n", returncode=0)):
+            self.assertEqual(linuxiso._squash_info("x")[0], "lz4")
 
     def test_label_rewrite(self):
         out = linuxiso.patch_boot_text("root=live:CDLABEL=OLD\n", old_label="OLD", new_label="NEW")
         self.assertEqual(out, "root=live:CDLABEL=NEW\n")
+        kept = linuxiso.patch_boot_text("root=live:CDLABEL=OLDER\n", old_label="OLD", new_label="NEW")
+        self.assertEqual(kept, "root=live:CDLABEL=OLDER\n")
 
 
 class MisoTest(unittest.TestCase):
@@ -206,6 +211,10 @@ class CmdlineTest(unittest.TestCase):
         self.assertEqual(linuxiso._append_cmdline("--- quiet", ["a=1"]), "a=1 --- quiet")
         self.assertEqual(linuxiso._append_cmdline("quiet --", ["a=1"]), "quiet a=1 --")
         self.assertEqual(linuxiso._append_cmdline("quiet", ["a=1"]), "quiet a=1")
+        self.assertEqual(linuxiso._append_cmdline('quiet test="a -- b"', ["a=1"]),
+                         'quiet test="a -- b" a=1')
+        self.assertEqual(linuxiso._append_cmdline("quiet -- splash", ["splash"]),
+                         "quiet splash -- splash")
 
 
 class FirstBootTest(unittest.TestCase):
@@ -318,6 +327,9 @@ class IsoMetadataTest(unittest.TestCase):
         old = "aaa  ./casper/filesystem.squashfs\nbbb  ./boot/grub/grub.cfg\n"
         new = linuxiso.update_md5sum(old, {"/casper/filesystem.squashfs": "ccc"})
         self.assertEqual(new, "ccc  ./casper/filesystem.squashfs\nbbb  ./boot/grub/grub.cfg\n")
+        binary = linuxiso.update_md5sum("aaa *./casper/filesystem.squashfs\n",
+                                        {"/casper/filesystem.squashfs": "ccc"})
+        self.assertEqual(binary, "ccc *./casper/filesystem.squashfs\n")
 
     def test_md5sum_line_without_a_filename_is_skipped(self):
         # A truncated md5sum.txt (a digest with no file name) must not crash the build.
@@ -333,7 +345,7 @@ class IsoMetadataTest(unittest.TestCase):
             packed.write_bytes(b"new")
             args = SimpleNamespace(kernel_arg=[], label="", default_timeout=None, hostname="")
             with patch.object(linuxiso, "extract_file", side_effect=SystemExit), \
-                    patch.object(linuxiso, "_read_small", return_value=old):
+                    patch.object(linuxiso, "_read_manifest", return_value=old):
                 deletes, mapped = linuxiso._metadata_and_boot(
                     "x.iso", ["/md5sum.txt", squash, squash + ".gpg"], Path(tmp),
                     {"squashfs": squash}, "", args, Path(tmp), {squash: packed})
@@ -605,6 +617,30 @@ class CmdBuildValidationTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 linuxiso.cmd_build(self.args(label=label))
             self.assertIn("no spaces", str(ctx.exception))
+
+    def test_guest_policy_and_family_stay_inside_the_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            (root / "usr/sbin").mkdir(parents=True)
+            policy = root / "usr/sbin/policy-rc.d"
+            policy.write_text("guest policy\n")
+            backup = linuxiso._backup_policy(root)
+            blocker = linuxiso._inside(root, "usr/sbin/policy-rc.d")
+            blocker.write_text("#!/bin/sh\nexit 101\n")
+            linuxiso._restore_policy(root, backup)
+            self.assertEqual(policy.read_text(), "guest policy\n")
+
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (root / "dev").symlink_to(outside)
+            with self.assertRaises(SystemExit):
+                linuxiso._require_inside(root, root / "dev")
+
+            # Host PATH must not pick the family when the guest names none.
+            self.assertEqual(linuxiso._package_family(root, Path(tmp)), "unknown")
+            (root / "usr/bin").mkdir(parents=True)
+            (root / "usr/bin/pacman").write_text("")
+            self.assertEqual(linuxiso._package_family(root, Path(tmp)), "arch")
 
     def test_spaces_in_kernel_args_and_a_plain_label_are_allowed(self):
         # Past the label checks the build stops at the (patched) tool check.

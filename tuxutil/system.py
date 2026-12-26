@@ -191,7 +191,7 @@ def query(cmd, timeout=15):
     """Run a read-only command and return its result. Never dry-runs and never raises."""
     try:
         return subprocess.run([str(c) for c in cmd], capture_output=True, text=True,
-                              check=False, timeout=timeout)
+                              errors="replace", check=False, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return subprocess.CompletedProcess(list(cmd), 127, "", "")
 

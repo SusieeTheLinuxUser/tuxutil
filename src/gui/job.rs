@@ -167,7 +167,6 @@ fn spawn(
     let mut cmd = Command::new(&base[0]);
     cmd.args(&base[1..])
         .args(args)
-        .env_remove("TUXUTIL_PASSWORD")
         .env_remove("TUXUTIL_DOWNLOAD_URL")
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(if kind == JobKind::Flash {

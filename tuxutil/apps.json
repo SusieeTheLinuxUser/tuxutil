@@ -335,7 +335,7 @@
     "id": "nodejs",
     "name": "Node.js",
     "category": "dev",
-    "description": "Node.js runtime. openSUSE Factory currently ships it as nodejs26.",
+    "description": "Node.js runtime. On openSUSE, nodejs-default pulls in the current version.",
     "packages": {
       "arch": [
         "nodejs"
@@ -347,7 +347,7 @@
         "nodejs"
       ],
       "suse": [
-        "nodejs26"
+        "nodejs-default"
       ]
     }
   },

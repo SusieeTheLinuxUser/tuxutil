@@ -13,6 +13,8 @@ struct App {
     category: String,
     description: String,
     packages: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    also_installed: BTreeMap<String, Vec<String>>,
     flatpak: Option<String>,
 }
 
@@ -60,12 +62,16 @@ fn every_app_follows_the_data_rules() {
         let mut native = app.packages.clone();
         let ubuntu = native.remove("ubuntu").unwrap_or_default();
         assert!(ubuntu.is_empty() || filled(&ubuntu), "{id}: bad ubuntu");
-        for (family, names) in &native {
+        for (family, names) in native.iter().chain(&app.also_installed) {
             assert!(FAMILIES.contains(&family.as_str()), "{id}: family {family}");
             assert!(filled(names), "{id}: bad package list for {family}");
         }
         assert!(app.flatpak.iter().all(|f| filled(&[f])), "{id}: flatpak");
         for family in ["arch", "debian", "fedora", "suse"] {
+            // Debian 13 has no Gamescope package and Flathub has no app for it.
+            if (id.as_str(), family) == ("gamescope", "debian") {
+                continue;
+            }
             let found = native.contains_key(family) || app.flatpak.is_some();
             assert!(found, "{id}: neither a package for {family} nor a flatpak");
         }

@@ -409,6 +409,17 @@ class WriteGuardTest(unittest.TestCase):
         # Colons in a model or serial are escaped, so they can't shift the fields.
         self.assertNotEqual(ident("A:B", ""), ident("A", "B:"))
 
+    def test_the_same_stick_is_recognised_without_its_serial(self):
+        # Homebrew's lsblk, first in the user's PATH, can't read serials. Root's can.
+        self.assertTrue(flash.same_disk("8:Ultra Fit:S1:7", "8:Ultra::7"))
+        self.assertFalse(flash.same_disk("8:Ultra:S1:8", "8:Ultra:S1:7"))
+        self.assertFalse(flash.same_disk("9:Ultra:S1:7", "8:Ultra:S1:7"))
+        # Without the kernel's number, everything has to match.
+        self.assertTrue(flash.same_disk("8:Ultra:S1", "8:Ultra:S1"))
+        self.assertFalse(flash.same_disk("8:Ultra:S1", "8:Ultra:"))
+        self.assertFalse(flash.same_disk("8:Ultra:S1:7", "8:Ultra:S1"))
+        self.assertFalse(flash.same_disk("8:Ultra:7", "8:Other:7"))
+
     def test_diskseq_tells_a_swapped_card_apart(self):
         # Same reader, same size: only the kernel's diskseq changes when the card is swapped.
         doc = lambda: {"blockdevices": [disk("sdb", "/dev/sdb", 8 << 30, "usb", True, model="Reader")]}

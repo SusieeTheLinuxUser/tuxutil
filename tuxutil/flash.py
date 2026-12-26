@@ -366,6 +366,14 @@ def disk_id(node):
     return f"{size}:{model}:{serial}" + (f":{seq}" if seq else "")
 
 
+def same_disk(disk, expect):
+    """Is this disk the one the id was made for? The kernel never gives a diskseq out twice,
+    so with one, model and serial don't count: an lsblk without udev (Homebrew's, often
+    first in the user's PATH) can't read them. Without one, a missing serial is no match."""
+    a, b = disk.split(":"), expect.split(":")
+    return disk == expect or (len(a) == len(b) == 4 and (a[0], a[3]) == (b[0], b[3]))
+
+
 def list_disks(normal, inverse, findmnt_doc, swaps_text, zram_backing=()):
     devices, parents = build_topology(normal, inverse)
     mounts = mounts_by_disk(devices, parents, findmnt_doc, swaps_text, zram_backing)
@@ -469,10 +477,8 @@ def prepare(iso, device, confirm, snapshot=None, expect_id=None):
             refuse(f"{real}: {reason}")
         # Not None: reason_for has just found this disk.
         disk = disk_id(node_for(real, build_topology(snapshot[0], snapshot[1])[0]))
-        # Exact match, serial included: a stick with no serial must not stand in for one with.
-        # diskseq (see add_diskseq) tells identical sticks and swapped cards apart.
         # ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
-        if expect_id not in (None, disk):
+        if expect_id is not None and not same_disk(disk, expect_id):
             refuse(f"{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again")
         size = _block_size(real, snapshot)
     elif test_mode() and stat.S_ISREG(st.st_mode):

@@ -772,6 +772,17 @@ pub fn disk_id(node: &Value) -> String {
     id
 }
 
+/// Is this disk the one the id was made for? The kernel never gives a diskseq out twice,
+/// so with one, model and serial don't count: an lsblk without udev (Homebrew's, often
+/// first in the user's PATH) can't read them. Without one, a missing serial is no match.
+fn same_disk(id: &str, expect: &str) -> bool {
+    let kernel = |id: &str| {
+        let parts: Vec<&str> = id.split(':').collect();
+        (parts.len() == 4).then(|| (parts[0].to_string(), parts[3].to_string()))
+    };
+    id == expect || (kernel(id).is_some() && kernel(id) == kernel(expect))
+}
+
 pub fn list_disks(
     normal: &Value,
     inverse: &Value,
@@ -1048,10 +1059,8 @@ fn prepare_with(
         }
         let (devices, _p) = build_topology(&snap.0, &snap.1);
         id = node_for(&real, &devices).map(disk_id);
-        // Exact match, serial included: a stick with no serial must not stand in for one with.
-        // diskseq (see add_diskseq) tells identical sticks and swapped cards apart.
         // ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
-        if expect_id.is_some() && id.as_deref() != expect_id {
+        if expect_id.is_some_and(|e| !id.as_deref().is_some_and(|id| same_disk(id, e))) {
             return Err(refuse(format!(
                 "{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again"
             )));
@@ -1129,17 +1138,29 @@ pub fn cmd_write(args: &WriteArgs) -> Result<i32, CliErr> {
     if test_mode() {
         return cmd_write_root(args);
     }
-    // Fail closed before the root prompt when the target is obviously wrong.
-    let plan = prepare(
+    let argv = checked_root_argv(args, None, &real_meta)?;
+    system::run(&system::as_root(argv).map_err(CliErr::Msg)?, true, false)?;
+    Ok(0)
+}
+
+/// Fail closed before the root prompt when the target is obviously wrong. The root side
+/// gets the id of the disk checked here, so it can't take another one.
+fn checked_root_argv(
+    args: &WriteArgs,
+    snapshot: Option<Snapshot>,
+    meta: &dyn Fn(&str) -> std::io::Result<DeviceMeta>,
+) -> Result<Vec<String>, CliErr> {
+    let id = args.expect_id.as_deref();
+    let plan = prepare_with(
         &args.iso,
         &args.device,
         &args.confirm,
-        None,
-        args.expect_id.as_deref(),
+        snapshot,
+        id,
+        false,
+        meta,
     )?;
-    let root = system::as_root(root_argv(args, plan.id)?).map_err(CliErr::Msg)?;
-    system::run(&root, true, false)?;
-    Ok(0)
+    root_argv(args, plan.id)
 }
 
 // ---------------------------------------------------------------------------
@@ -3160,6 +3181,39 @@ mod write_tests {
             "{err}"
         );
         let _ = std::fs::remove_file(&iso);
+    }
+
+    #[test]
+    fn the_root_side_gets_the_id_of_the_checked_disk() {
+        let iso = temp_iso();
+        let args = WriteArgs {
+            iso: iso.to_str().unwrap().into(),
+            device: TEST_DISK.into(),
+            confirm: TEST_DISK.into(),
+            no_verify: false,
+            cancel_on_eof: false,
+            expect_id: None,
+        };
+        let snap = block_snap(r#"{"filesystems":[]}"#, "");
+        let argv = checked_root_argv(&args, Some(snap), &fake_block_meta).unwrap();
+        assert_eq!(
+            argv[argv.len() - 2..],
+            ["--expect-id", "32017047552:Stick:S2"]
+        );
+        let _ = std::fs::remove_file(&iso);
+    }
+
+    #[test]
+    fn the_same_stick_is_recognised_without_its_serial() {
+        // Homebrew's lsblk, first in the user's PATH, can't read serials. Root's can.
+        assert!(same_disk("8:Ultra Fit:S1:7", "8:Ultra::7"));
+        assert!(!same_disk("8:Ultra:S1:8", "8:Ultra:S1:7"));
+        assert!(!same_disk("9:Ultra:S1:7", "8:Ultra:S1:7"));
+        // Without the kernel's number, everything has to match.
+        assert!(same_disk("8:Ultra:S1", "8:Ultra:S1"));
+        assert!(!same_disk("8:Ultra:S1", "8:Ultra:"));
+        assert!(!same_disk("8:Ultra:S1:7", "8:Ultra:S1"));
+        assert!(!same_disk("8:Ultra:7", "8:Other:7"));
     }
 
     #[test]

@@ -241,6 +241,25 @@ fn arm_namespace_interrupt(pid: i32) -> Option<[libc::sigaction; 3]> {
     }
 }
 
+fn block_namespace_signals() -> libc::sigset_t {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGHUP);
+        let mut previous: libc::sigset_t = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut previous);
+        previous
+    }
+}
+
+fn restore_namespace_signals(previous: libc::sigset_t) {
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+    }
+}
+
 fn disarm_namespace_interrupt(previous: Option<[libc::sigaction; 3]>) {
     NAMESPACE_PID.store(0, Ordering::Relaxed);
     if let Some(previous) = previous {
@@ -275,12 +294,18 @@ fn run_namespace(cmd: &[String], extra_env: &[(&str, &str)]) -> Result<JobStatus
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    // Hold cancel signals until the child pid is armed, then let the child
+    // start with the previous mask so Cancel can still stop it.
+    let previous_mask = block_namespace_signals();
+    system::reset_sigmask(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            restore_namespace_signals(previous_mask);
             return Err(CliErr::Run(system::RunError::NotFound(cmd[0].clone())));
         }
         Err(_) => {
+            restore_namespace_signals(previous_mask);
             return Err(CliErr::Run(system::RunError::Failed {
                 code: 1,
                 cmd: cmd.to_vec(),
@@ -288,6 +313,7 @@ fn run_namespace(cmd: &[String], extra_env: &[(&str, &str)]) -> Result<JobStatus
         }
     };
     let armed = arm_namespace_interrupt(child.id() as i32);
+    restore_namespace_signals(previous_mask);
     let status = child.wait();
     disarm_namespace_interrupt(armed);
     let interrupted = NAMESPACE_INTERRUPTED.swap(false, Ordering::Relaxed);

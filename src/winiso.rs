@@ -1891,6 +1891,14 @@ pub fn build_iso(
                 "Driver directory path cannot be used in a WIM update (quotes are not supported): {directory}"
             )));
         }
+        if directory.contains(['\n', '\r'])
+            || absolute.to_string_lossy().contains(['\n', '\r'])
+            || resolved_s.contains(['\n', '\r'])
+        {
+            return Err(die(format!(
+                "Driver directory path cannot be used in a WIM update (line breaks are not supported): {directory}"
+            )));
+        }
     }
     if !matches!(opts.compression.as_str(), "solid" | "lzx" | "none") {
         return Err(die(format!("Unknown compression: {}", opts.compression)));
@@ -1905,6 +1913,12 @@ pub fn build_iso(
         if work.to_string_lossy().contains('"') {
             return Err(die(format!(
                 "Work directory path cannot be used in a WIM update (quotes are not supported): {}",
+                work.display()
+            )));
+        }
+        if work.to_string_lossy().contains(['\n', '\r']) {
+            return Err(die(format!(
+                "Work directory path cannot be used in a WIM update (line breaks are not supported): {}",
                 work.display()
             )));
         }

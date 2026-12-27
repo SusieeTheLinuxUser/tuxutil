@@ -760,6 +760,58 @@ class CmdBuildValidationTest(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
+    def test_a_second_sigint_during_teardown_still_stops_the_inner_job(self):
+        inner = (
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        outer = (
+            "import subprocess, sys\n"
+            "from tuxutil import linuxiso\n"
+            f"proc = subprocess.Popen([sys.executable, '-c', {inner!r}], start_new_session=True,\n"
+            "                       stdout=subprocess.PIPE, text=True)\n"
+            "proc.stdout.readline()\n"
+            "try:\n"
+            "    print(proc.pid, flush=True)\n"
+            "    proc.wait()\n"
+            "except KeyboardInterrupt:\n"
+            "    pass\n"
+            "finally:\n"
+            "    linuxiso._defer_cancel_during_cleanup()\n"
+            "    linuxiso._stop_inner(proc)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", outer],
+            stdout=subprocess.PIPE,
+            text=True,
+            cwd=str(Path(__file__).resolve().parents[1]),
+        )
+        try:
+            inner_pid = int(proc.stdout.readline())
+            os.kill(proc.pid, signal.SIGINT)
+            time.sleep(0.2)
+            os.kill(proc.pid, signal.SIGINT)
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                try:
+                    state = Path(f"/proc/{inner_pid}/stat").read_text().split()[2]
+                except OSError:
+                    break
+                if state == "Z":
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("inner job still running after a second SIGINT")
+            proc.wait(timeout=2)
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
     def test_a_manifest_that_cannot_be_read_fails_the_build(self):
         failed = subprocess.CompletedProcess([], 1, "", "extract failed")
         with patch.object(linuxiso.subprocess, "run", return_value=failed):

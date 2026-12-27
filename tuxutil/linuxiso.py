@@ -193,10 +193,12 @@ def cmd_build(args):
                     raise subprocess.CalledProcessError(code, cmd)
             return 0
         finally:
+            # A second Ctrl+C during teardown must not skip stopping the worker.
+            _defer_cancel_during_cleanup()
             _stop_inner(proc)
-            _restore_signals(previous)
             if os.environ.get("TUXUTIL_LINUXISO_KEEP") != "1":
                 scrub(scratch)
+            _restore_signals(previous)
     if system.DRY_RUN:
         return 0
     inner_build(args, Path(os.environ["TUXUTIL_LINUXISO_SCRATCH"]))
@@ -278,6 +280,12 @@ def _stop_inner(proc):
 def _restore_signals(previous):
     for sig, handler in previous.items():
         signal.signal(sig, handler)
+
+
+def _defer_cancel_during_cleanup():
+    """Ignore further cancel signals until the worker is stopped and scratch is gone."""
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
 
 
 def _build_argv(args):

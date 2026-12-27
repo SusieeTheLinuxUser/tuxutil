@@ -859,6 +859,23 @@ class TestValidation(unittest.TestCase):
             self.assertIn("path is not valid UTF-8", str(ctx.exception))
             self.assertFalse(os.path.exists(out))
 
+    def test_driver_path_with_a_line_break_is_rejected(self):
+        """A newline in a driver path would start a second WIM update command."""
+        from tuxutil import system
+        with tempfile.TemporaryDirectory() as d:
+            iso = os.path.join(d, "in.iso")
+            open(iso, "wb").close()
+            out = os.path.join(d, "out.iso")
+            drivers = os.path.join(d, "drv\nmore")
+            os.makedirs(drivers)
+            opts = winiso.BuildOptions(driver_dirs=[drivers])
+            with patch.object(system, "require_tools"), \
+                    patch.object(winiso, "_validate_iso"):
+                with self.assertRaises(SystemExit) as ctx:
+                    winiso.build_iso(iso, out, opts)
+            self.assertIn("line breaks are not supported", str(ctx.exception))
+            self.assertFalse(os.path.exists(out))
+
     def test_work_dir_containing_a_quote_is_rejected_and_cleaned_up(self):
         """The setup-script path lives under the work dir; a quote there is unrepresentable."""
         from tuxutil import system

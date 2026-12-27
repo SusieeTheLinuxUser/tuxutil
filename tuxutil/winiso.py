@@ -1018,6 +1018,9 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
         if '"' in os.path.abspath(directory):
             raise SystemExit(f"Driver directory path cannot be used in a WIM update "
                              f"(quotes are not supported): {directory}")
+        if "\n" in directory or "\r" in directory:
+            raise SystemExit(f"Driver directory path cannot be used in a WIM update "
+                             f"(line breaks are not supported): {directory}")
     opts.driver_dirs = resolved_drivers
     if opts.compression not in ("solid", "lzx", "none"):
         raise SystemExit(f"Unknown compression: {opts.compression}")
@@ -1034,6 +1037,9 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
         if '"' in work_dir:
             raise SystemExit(f"Work directory path cannot be used in a WIM update "
                              f"(quotes are not supported): {work_dir}")
+        if "\n" in work_dir or "\r" in work_dir:
+            raise SystemExit(f"Work directory path cannot be used in a WIM update "
+                             f"(line breaks are not supported): {work_dir}")
         # Copying a folder into itself goes on until the disk is full.
         for directory in opts.driver_dirs or []:
             if os.path.realpath(work_dir).startswith(os.path.join(os.path.realpath(directory), "")):

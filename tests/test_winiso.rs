@@ -517,6 +517,30 @@ fn relative_driver_path_with_a_quote_in_cwd_is_rejected() {
 }
 
 #[test]
+fn driver_dir_with_a_line_break_is_rejected_before_extraction() {
+    let fx = Fixture::new("nlpath");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    let drivers = fx.dir.join("drv\nmore");
+    std::fs::create_dir_all(&drivers).unwrap();
+    std::fs::write(&iso, b"windows").unwrap();
+    let out = fx.run_tools(&[
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+        "--drivers",
+        drivers.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("line breaks are not supported"), "{err}");
+    assert!(!out_iso.exists());
+}
+
+#[test]
 fn quoted_work_dir_is_rejected_and_cleaned_up() {
     let fx = Fixture::new("workquote");
     tool_stubs(&fx);

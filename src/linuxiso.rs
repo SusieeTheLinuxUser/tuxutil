@@ -224,13 +224,17 @@ fn arm_namespace_interrupt(pid: i32) -> Option<[libc::sigaction; 3]> {
             .into_iter()
             .enumerate()
         {
-            if libc::sigaction(sig, &action, &mut previous[slot]) != 0 {
+            // Stay immune when started that way (nohup, a script's background job).
+            if libc::sigaction(sig, std::ptr::null(), &mut previous[slot]) != 0 {
                 NAMESPACE_PID.store(0, Ordering::Relaxed);
                 return None;
             }
-            // Stay immune when started that way (nohup, a script's background job).
             if previous[slot].sa_sigaction == libc::SIG_IGN {
-                libc::sigaction(sig, &previous[slot], std::ptr::null_mut());
+                continue;
+            }
+            if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
+                NAMESPACE_PID.store(0, Ordering::Relaxed);
+                return None;
             }
         }
         Some(previous)

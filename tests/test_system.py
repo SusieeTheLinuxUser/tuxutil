@@ -2,6 +2,7 @@ import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -250,6 +251,20 @@ class AsRootTest(unittest.TestCase):
         json.loads(out)
         self.assertNotIn("installer-output", out)
         self.assertIn("installer-output", err)
+
+    def test_cli_resets_ignored_sigint(self):
+        old = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            with mock.patch.object(system, "missing_tools", return_value=[]), \
+                    mock.patch.object(system, "detect", return_value=system.Distro("arch", "Arch", "arch")), \
+                    mock.patch.object(cli.selfupdate, "status", return_value={
+                        "version": "0", "latest": None, "update_available": False, "update_url": ""}), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["doctor"]), 0)
+            self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_DFL)
+        finally:
+            signal.signal(signal.SIGINT, old)
 
     def test_doctor_json_install_keeps_a_failed_installer_off_stdout(self):
         code, out, err = self._doctor_json_install("echo installer-output\nexit 2\n")

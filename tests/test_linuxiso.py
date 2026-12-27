@@ -673,7 +673,7 @@ class CmdBuildValidationTest(unittest.TestCase):
             signal.signal(signal.SIGHUP, old)
 
     def test_stop_inner_reaps_the_namespace_job(self):
-        proc = subprocess.Popen(["sleep", "30"])
+        proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
         linuxiso._stop_inner(proc)
         self.assertIsNotNone(proc.poll())
 

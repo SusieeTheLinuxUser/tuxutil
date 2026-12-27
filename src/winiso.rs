@@ -1293,6 +1293,41 @@ fn base_name(directory: &str) -> String {
         .to_string()
 }
 
+/// `--dereference` would copy a link target from outside the chosen driver folder.
+fn require_driver_links_inside(directory: &str) -> Result<(), CliErr> {
+    let root = std::fs::canonicalize(directory)
+        .map_err(|e| die(format!("Driver directory not found: {directory}: {e}")))?;
+    fn walk(path: &Path, root: &Path, directory: &str) -> Result<(), CliErr> {
+        let entries = std::fs::read_dir(path)
+            .map_err(|e| die(format!("Driver directory not found: {directory}: {e}")))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| die(format!("Driver directory not found: {directory}: {e}")))?;
+            let p = entry.path();
+            let meta = std::fs::symlink_metadata(&p)
+                .map_err(|e| die(format!("Driver directory not found: {directory}: {e}")))?;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::canonicalize(&p).map_err(|_| {
+                    die(format!(
+                        "Driver link points outside {directory}: {}",
+                        p.display()
+                    ))
+                })?;
+                if !target.starts_with(root) {
+                    return Err(die(format!(
+                        "Driver link points outside {directory}: {}",
+                        p.display()
+                    )));
+                }
+            } else if meta.is_dir() {
+                walk(&p, root, directory)?;
+            }
+        }
+        Ok(())
+    }
+    walk(Path::new(directory), &root, directory)
+}
+
 fn driver_names(driver_dirs: &[String]) -> Vec<(String, String)> {
     let mut used = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -1817,6 +1852,7 @@ pub fn build_iso(
         if !Path::new(directory).is_dir() {
             return Err(die(format!("Driver directory not found: {directory}")));
         }
+        require_driver_links_inside(directory)?;
         // wim_quote cannot represent a literal quote in a WIM update path;
         // reject it here instead of sending wimlib a different directory.
         // Check the absolute path as well: a relative path gains a quote from
@@ -3251,6 +3287,26 @@ Default Language:       en-US
             panic!("message")
         };
         assert!(missing.contains("ISO not found"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_driver_link_outside_the_folder_is_refused() {
+        let folder = std::env::temp_dir().join(format!("tuxutil-winiso-drv-{}", uniq()));
+        let drivers = folder.join("drivers");
+        std::fs::create_dir_all(&drivers).unwrap();
+        let outside = folder.join("secret");
+        std::fs::write(&outside, b"nope").unwrap();
+        std::os::unix::fs::symlink(&outside, drivers.join("link")).unwrap();
+        let err = require_driver_links_inside(drivers.to_str().unwrap()).unwrap_err();
+        let CliErr::Msg(text) = err else {
+            panic!("message")
+        };
+        assert!(text.contains("points outside"), "{text}");
+        std::fs::remove_file(drivers.join("link")).unwrap();
+        std::fs::write(drivers.join("inside"), b"ok").unwrap();
+        std::os::unix::fs::symlink(drivers.join("inside"), drivers.join("link")).unwrap();
+        require_driver_links_inside(drivers.to_str().unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&folder);
     }
 

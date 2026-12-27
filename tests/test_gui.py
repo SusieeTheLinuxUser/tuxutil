@@ -864,11 +864,16 @@ class ProcessFailureTest(unittest.TestCase):
             self.win.run_cli_job(["import time; time.sleep(30)"], "Slow")
             proc = self.win.active_process
             self.assertTrue(proc.waitForStarted(5000))
-            with patch("os.killpg") as killpg:
+            with patch("os.killpg") as killpg, patch.object(proc, "terminate") as terminate:
                 self.win.on_cancel_active_job()
                 self.assertFalse(self.win.btn_cancel_job.isEnabled())
                 self.win.on_cancel_active_job()
-                self.assertEqual(killpg.call_count, 1)
+                if self.win._job_new_session:
+                    self.assertEqual(killpg.call_count, 1)
+                    terminate.assert_not_called()
+                else:
+                    self.assertEqual(terminate.call_count, 1)
+                    killpg.assert_not_called()
             proc.kill()
             self.assertTrue(wait_until(lambda: self.win.active_process is None))
             self.win.run_cli_job(["import time; time.sleep(30)"], "Next")

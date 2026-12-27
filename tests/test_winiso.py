@@ -697,6 +697,21 @@ class TestWorkDirAndQuoting(unittest.TestCase):
         lines = winiso._wim_update_lines("/s.ps1", ["/home/u/My Drivers"], False)
         self.assertIn('add --dereference "/home/u/My Drivers" "/Drivers/My Drivers"', lines)
 
+    def test_a_driver_link_outside_the_folder_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            drivers = Path(folder) / "drivers"
+            drivers.mkdir()
+            outside = Path(folder) / "secret"
+            outside.write_text("nope")
+            (drivers / "link").symlink_to(outside)
+            with self.assertRaises(SystemExit) as caught:
+                winiso._require_driver_links_inside(str(drivers))
+            self.assertIn("points outside", str(caught.exception))
+            (drivers / "link").unlink()
+            (drivers / "inside").write_text("ok")
+            (drivers / "link").symlink_to(drivers / "inside")
+            winiso._require_driver_links_inside(str(drivers))
+
 
 class TestLocaleDefaults(unittest.TestCase):
     def test_en_gb_inferred_from_image_language(self):

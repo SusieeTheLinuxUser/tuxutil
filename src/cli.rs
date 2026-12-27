@@ -441,6 +441,10 @@ fn cmd_update(runner: &dyn Runner, distro: &system::Distro) -> Result<i32, CliEr
 }
 
 pub fn main() -> i32 {
+    // A GUI started as a background job inherits ignored SIGINT; Cancel needs the default.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+    }
     // argparse's action="version" fires the moment it sees --version, even when
     // a later subcommand is invalid; clap parses the whole line first and would
     // exit 2. Mirror Python: --version before the subcommand wins.

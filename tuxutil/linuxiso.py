@@ -182,7 +182,7 @@ def cmd_build(args):
             require_linux_drive(scratch)
             print("$ " + shlex.join(map(str, cmd)), flush=True)
             if not system.DRY_RUN:
-                proc = subprocess.Popen([str(c) for c in cmd], env=env)
+                proc = subprocess.Popen([str(c) for c in cmd], env=env, start_new_session=True)
                 code = proc.wait()
                 if code != 0:
                     raise subprocess.CalledProcessError(code, cmd)
@@ -235,11 +235,18 @@ def _stop_inner(proc):
     """Stop the namespace build and wait, so scratch is not deleted under it."""
     if proc is None or proc.poll() is not None:
         return
-    proc.send_signal(signal.SIGINT)
+    # unshare --fork ignores SIGINT and does not pass it on, so signal the whole group.
+    try:
+        os.killpg(proc.pid, signal.SIGINT)
+    except OSError:
+        proc.send_signal(signal.SIGINT)
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
         proc.wait()
 
 

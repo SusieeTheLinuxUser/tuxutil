@@ -769,6 +769,19 @@ def _wim_quote(path: str) -> str:
     return path
 
 
+def _require_driver_links_inside(directory: str):
+    """--dereference would copy a link target from outside the chosen driver folder."""
+    root = os.path.realpath(directory)
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        for name in (*dirnames, *filenames):
+            path = os.path.join(dirpath, name)
+            if not os.path.islink(path):
+                continue
+            target = os.path.realpath(path)
+            if target != root and not target.startswith(root + os.sep):
+                raise SystemExit(f"Driver link points outside {directory}: {path}")
+
+
 def _wim_update_lines(script_path: str, driver_dirs: Optional[list], remove_onedrive: bool) -> list:
     """Update commands. Never deletes provisioned-app files under WindowsApps."""
     lines = []
@@ -987,6 +1000,7 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
     for directory in opts.driver_dirs or []:
         if not os.path.isdir(directory):
             raise SystemExit(f"Driver directory not found: {directory}")
+        _require_driver_links_inside(directory)
         # _wim_quote cannot represent a literal quote in a WIM update path;
         # reject it here instead of sending wimlib a different directory.
         # Check the absolute path as well: a relative path gains a quote from

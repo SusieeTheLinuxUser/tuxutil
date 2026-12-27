@@ -3,6 +3,7 @@ import argparse
 import json
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from contextlib import redirect_stdout
@@ -72,6 +73,9 @@ def main(argv=None):
         module.register(sub)
 
     args = parser.parse_args(argv)
+    # A GUI started as a background job inherits ignored SIGINT; Cancel needs the default.
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     system.DRY_RUN = args.dry_run
     if not args.command:  # like winutil: no arguments opens the GUI
         args = parser.parse_args(["gui"])

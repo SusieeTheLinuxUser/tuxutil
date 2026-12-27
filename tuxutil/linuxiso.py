@@ -182,12 +182,7 @@ def cmd_build(args):
             require_linux_drive(scratch)
             print("$ " + shlex.join(map(str, cmd)), flush=True)
             if not system.DRY_RUN:
-                # Don't take SIGTERM/SIGHUP between the worker starting and proc being set.
-                blocked = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM, signal.SIGHUP))
-                try:
-                    proc = subprocess.Popen([str(c) for c in cmd], env=env, start_new_session=True)
-                finally:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+                proc = _popen_inner(cmd, env)
                 code = proc.wait()
                 if code != 0:
                     raise subprocess.CalledProcessError(code, cmd)
@@ -234,6 +229,24 @@ def _cleanup_on_signal():
             continue
         previous[sig] = signal.signal(sig, stop)
     return previous
+
+
+def _popen_inner(cmd, env):
+    """Start the namespace build, keeping its handle even if a signal arrives."""
+    # Don't take SIGINT/SIGTERM/SIGHUP between the worker starting and proc being set.
+    blocked = signal.pthread_sigmask(
+        signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    )
+    try:
+        return subprocess.Popen(
+            [str(c) for c in cmd],
+            env=env,
+            start_new_session=True,
+            # The child must not inherit the blocked mask, or Cancel cannot stop it.
+            preexec_fn=lambda mask=blocked: signal.pthread_sigmask(signal.SIG_SETMASK, mask),
+        )
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
 
 
 def _stop_inner(proc):
@@ -601,29 +614,37 @@ def _separator_at(body):
     """A standalone, unquoted `--` or `---`. Quoted text is part of a value."""
     i = 0
     single = double = False
+    # Escaped whitespace is part of the token, so `--` after `\ ` is not a separator.
+    boundary = True
     while i < len(body):
         ch = body[i]
         # Inside single quotes GRUB keeps a backslash literal, so the next quote still closes.
         if not single and ch == "\\" and i + 1 < len(body):
+            boundary = False
             i += 2
             continue
         if not double and ch == "'":
             single = not single
+            boundary = False
             i += 1
             continue
         if not single and ch == '"':
             double = not double
+            boundary = False
             i += 1
             continue
-        if not single and not double:
-            boundary = i == 0 or body[i - 1].isspace()
-            if boundary and body.startswith("--", i):
-                end = i + 2
-                if end < len(body) and body[end] == "-":
-                    end += 1
-                fourth = end < len(body) and body[end] == "-"
-                if not fourth and (end == len(body) or body[end].isspace()):
-                    return i
+        if not single and not double and ch.isspace():
+            boundary = True
+            i += 1
+            continue
+        if not single and not double and boundary and body.startswith("--", i):
+            end = i + 2
+            if end < len(body) and body[end] == "-":
+                end += 1
+            fourth = end < len(body) and body[end] == "-"
+            if not fourth and (end == len(body) or body[end].isspace()):
+                return i
+        boundary = False
         i += 1
     return None
 

@@ -1005,6 +1005,12 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
         directory = os.path.realpath(directory)
         _require_driver_links_inside(directory)
         resolved_drivers.append(directory)
+        # The WIM update is UTF-8, so a resolved name with other bytes is refused
+        # instead of being rewritten to a different folder.
+        try:
+            directory.encode("utf-8")
+        except UnicodeEncodeError:
+            raise SystemExit(f"path is not valid UTF-8: {directory}")
         # _wim_quote cannot represent a literal quote in a WIM update path;
         # reject it here instead of sending wimlib a different directory.
         # Check the absolute path as well: a relative path gains a quote from

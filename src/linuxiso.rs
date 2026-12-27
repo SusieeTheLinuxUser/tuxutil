@@ -1795,36 +1795,50 @@ fn separator_at(body: &str) -> Option<usize> {
     let mut i = 0;
     let mut single = false;
     let mut double = false;
+    // Escaped whitespace is part of the token, so `--` after `\ ` is not a separator.
+    let mut boundary = true;
     while i < bytes.len() {
         let b = bytes[i];
         // Inside single quotes GRUB keeps a backslash literal, so the next quote still closes.
         if !single && b == b'\\' && i + 1 < bytes.len() {
+            boundary = false;
             i += 2;
             continue;
         }
         if !double && b == b'\'' {
             single = !single;
+            boundary = false;
             i += 1;
             continue;
         }
         if !single && b == b'"' {
             double = !double;
+            boundary = false;
             i += 1;
             continue;
         }
-        if !single && !double {
-            let boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
-            if boundary && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-                let mut end = i + 2;
-                if end < bytes.len() && bytes[end] == b'-' {
-                    end += 1;
-                }
-                let fourth = end < bytes.len() && bytes[end] == b'-';
-                if !fourth && (end == bytes.len() || bytes[end].is_ascii_whitespace()) {
-                    return Some(i);
-                }
+        if !single && !double && b.is_ascii_whitespace() {
+            boundary = true;
+            i += 1;
+            continue;
+        }
+        if !single
+            && !double
+            && boundary
+            && i + 1 < bytes.len()
+            && bytes[i] == b'-'
+            && bytes[i + 1] == b'-'
+        {
+            let mut end = i + 2;
+            if end < bytes.len() && bytes[end] == b'-' {
+                end += 1;
+            }
+            let fourth = end < bytes.len() && bytes[end] == b'-';
+            if !fourth && (end == bytes.len() || bytes[end].is_ascii_whitespace()) {
+                return Some(i);
             }
         }
+        boundary = false;
         i += 1;
     }
     None
@@ -4662,6 +4676,14 @@ mod tests {
         assert_eq!(
             append_cmdline("foo='x\\' --", &args_of(&["debug"])),
             "foo='x\\' debug --"
+        );
+        assert_eq!(
+            append_cmdline("foo='x\\'\\ -- quiet", &args_of(&["debug"])),
+            "foo='x\\'\\ -- quiet debug"
+        );
+        assert_eq!(
+            append_cmdline("foo\\ -- quiet", &args_of(&["debug"])),
+            "foo\\ -- quiet debug"
         );
         assert_eq!(append_cmdline("quiet", &args_of(&["a=1"])), "quiet a=1");
         assert_eq!(

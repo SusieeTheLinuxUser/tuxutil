@@ -840,6 +840,25 @@ class TestValidation(unittest.TestCase):
                 os.chdir(old_cwd)
             self.assertIn("quotes are not supported", str(ctx.exception))
 
+    def test_driver_symlink_to_a_non_utf8_folder_is_rejected(self):
+        """A resolved driver path must stay the real folder, not a lossy rewrite."""
+        from tuxutil import system
+        with tempfile.TemporaryDirectory() as d:
+            iso = os.path.join(d, "in.iso")
+            open(iso, "wb").close()
+            out = os.path.join(d, "out.iso")
+            real = os.path.join(os.fsencode(d), b"drv-\xff")
+            os.mkdir(real)
+            link = os.path.join(d, "drivers")
+            os.symlink(real, link)
+            opts = winiso.BuildOptions(driver_dirs=[link])
+            with patch.object(system, "require_tools"), \
+                    patch.object(winiso, "_validate_iso"):
+                with self.assertRaises(SystemExit) as ctx:
+                    winiso.build_iso(iso, out, opts)
+            self.assertIn("path is not valid UTF-8", str(ctx.exception))
+            self.assertFalse(os.path.exists(out))
+
     def test_work_dir_containing_a_quote_is_rejected_and_cleaned_up(self):
         """The setup-script path lives under the work dir; a quote there is unrepresentable."""
         from tuxutil import system

@@ -221,6 +221,10 @@ class CmdlineTest(unittest.TestCase):
                          "quiet splash -- splash")
         self.assertEqual(linuxiso._append_cmdline("foo='x\\' --", ["debug"]),
                          "foo='x\\' debug --")
+        self.assertEqual(linuxiso._append_cmdline("foo='x\\'\\ -- quiet", ["debug"]),
+                         "foo='x\\'\\ -- quiet debug")
+        self.assertEqual(linuxiso._append_cmdline("foo\\ -- quiet", ["debug"]),
+                         "foo\\ -- quiet debug")
 
 
 class FirstBootTest(unittest.TestCase):
@@ -675,6 +679,27 @@ class CmdBuildValidationTest(unittest.TestCase):
             self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
         finally:
             signal.signal(signal.SIGHUP, old)
+
+    def test_inner_worker_does_not_inherit_blocked_cancel_signals(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "mask"
+            inner = (
+                "import signal, pathlib\n"
+                "blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])\n"
+                f"pathlib.Path({str(marker)!r}).write_text("
+                "f'{int(signal.SIGINT in blocked)} {int(signal.SIGTERM in blocked)}')\n"
+            )
+            proc = linuxiso._popen_inner(
+                [sys.executable, "-c", inner],
+                os.environ.copy(),
+            )
+            try:
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            self.assertEqual(marker.read_text(), "0 0")
 
     def test_stop_inner_reaps_the_namespace_job(self):
         proc = subprocess.Popen(["sleep", "30"], start_new_session=True)

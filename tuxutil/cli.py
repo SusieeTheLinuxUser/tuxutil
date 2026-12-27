@@ -73,12 +73,13 @@ def main(argv=None):
         module.register(sub)
 
     args = parser.parse_args(argv)
-    # A GUI started as a background job inherits ignored SIGINT; Cancel needs the default.
-    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
     system.DRY_RUN = args.dry_run
     if not args.command:  # like winutil: no arguments opens the GUI
         args = parser.parse_args(["gui"])
+    # Only the window needs this: its jobs inherit SIGINT, and Cancel sends that.
+    # A background CLI job must keep ignoring Ctrl+C, as the shell set it.
+    if args.command == "gui" and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     try:
         return args.func(args) or 0
     except KeyboardInterrupt:

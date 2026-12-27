@@ -252,7 +252,7 @@ class AsRootTest(unittest.TestCase):
         self.assertNotIn("installer-output", out)
         self.assertIn("installer-output", err)
 
-    def test_cli_resets_ignored_sigint(self):
+    def test_cli_keeps_ignored_sigint_except_for_the_window(self):
         old = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
@@ -262,6 +262,9 @@ class AsRootTest(unittest.TestCase):
                         "version": "0", "latest": None, "update_available": False, "update_url": ""}), \
                     redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(["doctor"]), 0)
+            self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+            with mock.patch.object(cli.gui, "cmd_gui", return_value=0):
+                self.assertEqual(cli.main(["gui"]), 0)
             self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_DFL)
         finally:
             signal.signal(signal.SIGINT, old)

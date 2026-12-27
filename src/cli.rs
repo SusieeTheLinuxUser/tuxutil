@@ -441,10 +441,6 @@ fn cmd_update(runner: &dyn Runner, distro: &system::Distro) -> Result<i32, CliEr
 }
 
 pub fn main() -> i32 {
-    // A GUI started as a background job inherits ignored SIGINT; Cancel needs the default.
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_DFL);
-    }
     // argparse's action="version" fires the moment it sees --version, even when
     // a later subcommand is invalid; clap parses the whole line first and would
     // exit 2. Mirror Python: --version before the subcommand wins.
@@ -464,7 +460,15 @@ pub fn main() -> i32 {
         crate::outln!("{}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    let result = match cli.command.unwrap_or(Commands::Gui) {
+    let command = cli.command.unwrap_or(Commands::Gui);
+    // Only the window needs this: its jobs inherit SIGINT, and Cancel sends that.
+    // A background CLI job must keep ignoring Ctrl+C, as the shell set it.
+    if matches!(command, Commands::Gui) {
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+        }
+    }
+    let result = match command {
         Commands::Gui => {
             #[cfg(feature = "gui")]
             return crate::gui::run(cli.dry_run);

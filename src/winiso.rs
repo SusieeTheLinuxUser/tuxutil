@@ -1862,7 +1862,10 @@ pub fn build_iso(
         // Check the absolute path as well: a relative path gains a quote from
         // the current directory when that contains one.
         let absolute = abs_path(directory);
-        if directory.contains('"') || absolute.to_string_lossy().contains('"') {
+        if directory.contains('"')
+            || absolute.to_string_lossy().contains('"')
+            || resolved.to_string_lossy().contains('"')
+        {
             return Err(die(format!(
                 "Driver directory path cannot be used in a WIM update (quotes are not supported): {directory}"
             )));

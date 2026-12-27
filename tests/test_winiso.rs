@@ -428,6 +428,32 @@ fn driver_dir_with_a_quote_is_rejected_before_extraction() {
 }
 
 #[test]
+fn driver_symlink_to_a_quoted_folder_is_rejected_before_extraction() {
+    let fx = Fixture::new("linkquote");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    let quoted = fx.dir.join("Net\"Drivers");
+    let link = fx.dir.join("drivers");
+    std::fs::create_dir_all(&quoted).unwrap();
+    std::os::unix::fs::symlink(&quoted, &link).unwrap();
+    std::fs::write(&iso, b"windows").unwrap();
+    let out = fx.run_tools(&[
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+        "--drivers",
+        link.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("quotes are not supported"), "{err}");
+    assert!(!out_iso.exists());
+}
+
+#[test]
 fn relative_driver_path_with_a_quote_in_cwd_is_rejected() {
     let fx = Fixture::new("cwdquote");
     tool_stubs(&fx);

@@ -689,10 +689,15 @@ class CmdBuildValidationTest(unittest.TestCase):
                 f"pathlib.Path({str(marker)!r}).write_text("
                 "f'{int(signal.SIGINT in blocked)} {int(signal.SIGTERM in blocked)}')\n"
             )
-            proc = linuxiso._popen_inner(
-                [sys.executable, "-c", inner],
-                os.environ.copy(),
-            )
+            mask = linuxiso._block_inner_signals()
+            try:
+                proc = linuxiso._popen_inner(
+                    [sys.executable, "-c", inner],
+                    os.environ.copy(),
+                    mask,
+                )
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             try:
                 self.assertEqual(proc.wait(timeout=5), 0)
             finally:

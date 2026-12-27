@@ -182,7 +182,12 @@ def cmd_build(args):
             require_linux_drive(scratch)
             print("$ " + shlex.join(map(str, cmd)), flush=True)
             if not system.DRY_RUN:
-                proc = _popen_inner(cmd, env)
+                # Keep cancel signals blocked until proc holds the worker.
+                mask = _block_inner_signals()
+                try:
+                    proc = _popen_inner(cmd, env, mask)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
                 code = proc.wait()
                 if code != 0:
                     raise subprocess.CalledProcessError(code, cmd)
@@ -231,22 +236,22 @@ def _cleanup_on_signal():
     return previous
 
 
-def _popen_inner(cmd, env):
-    """Start the namespace build, keeping its handle even if a signal arrives."""
-    # Don't take SIGINT/SIGTERM/SIGHUP between the worker starting and proc being set.
-    blocked = signal.pthread_sigmask(
+def _block_inner_signals():
+    """Hold cancel signals until the caller has stored the worker handle."""
+    return signal.pthread_sigmask(
         signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     )
-    try:
-        return subprocess.Popen(
-            [str(c) for c in cmd],
-            env=env,
-            start_new_session=True,
-            # The child must not inherit the blocked mask, or Cancel cannot stop it.
-            preexec_fn=lambda mask=blocked: signal.pthread_sigmask(signal.SIG_SETMASK, mask),
-        )
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+
+def _popen_inner(cmd, env, mask):
+    """Start the namespace build. The caller keeps cancel signals blocked until it stores the handle."""
+    return subprocess.Popen(
+        [str(c) for c in cmd],
+        env=env,
+        start_new_session=True,
+        # The child must not inherit the blocked mask, or Cancel cannot stop it.
+        preexec_fn=lambda restore=mask: signal.pthread_sigmask(signal.SIG_SETMASK, restore),
+    )
 
 
 def _stop_inner(proc):

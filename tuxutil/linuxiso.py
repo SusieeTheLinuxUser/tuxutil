@@ -177,11 +177,18 @@ def cmd_build(args):
             cmd.append("--dry-run")
         cmd += _build_argv(args)
         previous = _cleanup_on_signal()
+        proc = None
         try:
             require_linux_drive(scratch)
-            system.run(cmd, env=env)
+            print("$ " + shlex.join(map(str, cmd)), flush=True)
+            if not system.DRY_RUN:
+                proc = subprocess.Popen([str(c) for c in cmd], env=env)
+                code = proc.wait()
+                if code != 0:
+                    raise subprocess.CalledProcessError(code, cmd)
             return 0
         finally:
+            _stop_inner(proc)
             _restore_signals(previous)
             if os.environ.get("TUXUTIL_LINUXISO_KEEP") != "1":
                 scrub(scratch)
@@ -217,8 +224,23 @@ def _cleanup_on_signal():
         raise SystemExit(128 + signum)
 
     for sig in (signal.SIGTERM, signal.SIGHUP):
+        old = signal.getsignal(sig)
+        if old == signal.SIG_IGN:
+            continue
         previous[sig] = signal.signal(sig, stop)
     return previous
+
+
+def _stop_inner(proc):
+    """Stop the namespace build and wait, so scratch is not deleted under it."""
+    if proc is None or proc.poll() is not None:
+        return
+    proc.send_signal(signal.SIGINT)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
 
 
 def _restore_signals(previous):
@@ -928,10 +950,11 @@ def _read_manifest(iso, inner):
             ["xorriso", "-osirrox", "on", "-indev", str(iso), "-extract", inner, str(dest)],
             capture_output=True, text=True)
         if result.returncode != 0 or not dest.is_file():
-            return ""
+            err = (result.stderr or "").strip() or "xorriso failed"
+            raise SystemExit(f"could not read {inner}: {err}")
         data = dest.read_bytes()
         if b"\x00" in data[:512]:
-            return ""
+            raise SystemExit(f"could not read {inner}: not a text manifest")
         return data.decode("utf-8", "replace")
 
 

@@ -1,5 +1,7 @@
 import json
 import os
+import signal
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -658,6 +660,29 @@ class CmdBuildValidationTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 linuxiso.cmd_build(self.args(label="My_Linux-1.0", kernel_arg=["console=ttyS0 quiet splash"]))
         self.assertEqual(str(ctx.exception), "stop-here")
+
+    def test_ignored_hangup_stays_ignored(self):
+        old = signal.getsignal(signal.SIGHUP)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            previous = linuxiso._cleanup_on_signal()
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            linuxiso._restore_signals(previous)
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGHUP, old)
+
+    def test_stop_inner_reaps_the_namespace_job(self):
+        proc = subprocess.Popen(["sleep", "30"])
+        linuxiso._stop_inner(proc)
+        self.assertIsNotNone(proc.poll())
+
+    def test_a_manifest_that_cannot_be_read_fails_the_build(self):
+        failed = subprocess.CompletedProcess([], 1, "", "extract failed")
+        with patch.object(linuxiso.subprocess, "run", return_value=failed):
+            with self.assertRaises(SystemExit) as caught:
+                linuxiso._read_manifest("x.iso", "/md5sum.txt")
+        self.assertIn("could not read /md5sum.txt", str(caught.exception))
 
 
 if __name__ == "__main__":

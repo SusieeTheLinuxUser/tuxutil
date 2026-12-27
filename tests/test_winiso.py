@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import textwrap
@@ -906,6 +907,34 @@ class TestAssertUnderLimit(unittest.TestCase):
                 winiso._assert_under_limit(tmp)
             self.assertIn("over 4GB", str(caught.exception))
             self.assertIn("big.wim", str(caught.exception))
+
+
+class TestGetEditionsCleanup(unittest.TestCase):
+    def test_info_installs_a_cleanup_handler(self):
+        seen = {}
+
+        def fake_run(*_args, **_kwargs):
+            seen["term"] = signal.getsignal(signal.SIGTERM)
+            return subprocess.CompletedProcess([], 1, "", "")
+
+        with tempfile.TemporaryDirectory() as cache, \
+                patch.dict(os.environ, {"XDG_CACHE_HOME": cache}), \
+                patch.object(winiso.system, "run", side_effect=fake_run):
+            with self.assertRaises(SystemExit):
+                winiso._get_editions("x.iso")
+        self.assertNotEqual(seen["term"], signal.SIG_DFL)
+        self.assertNotEqual(seen["term"], signal.SIG_IGN)
+
+    def test_ignored_hangup_stays_ignored(self):
+        old = signal.getsignal(signal.SIGHUP)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            previous = winiso._cleanup_on_signal()
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            winiso._restore_signals(previous)
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGHUP, old)
 
 
 if __name__ == "__main__":

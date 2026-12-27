@@ -923,6 +923,7 @@ def _get_editions(iso_path: str) -> list:
     cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "tuxutil")
     os.makedirs(cache, exist_ok=True)
     dest = tempfile.mkdtemp(prefix="winiso-info-", dir=cache)  # not /tmp: often RAM, and this is ~8 GB
+    previous = _cleanup_on_signal()
     try:
         for name in ("sources/install.wim", "sources/install.esd"):
             result = system.run(
@@ -937,6 +938,7 @@ def _get_editions(iso_path: str) -> list:
             f"No install.wim or install.esd found in {iso_path}. Is this a Windows installation ISO?"
         )
     finally:
+        _restore_signals(previous)
         shutil.rmtree(dest, ignore_errors=True)
 
 
@@ -955,6 +957,9 @@ def _cleanup_on_signal():
         raise SystemExit(128 + signum)
 
     for sig in (signal.SIGTERM, signal.SIGHUP):
+        old = signal.getsignal(sig)
+        if old == signal.SIG_IGN:
+            continue
         previous[sig] = signal.signal(sig, stop)
     return previous
 

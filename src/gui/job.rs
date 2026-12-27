@@ -167,6 +167,7 @@ fn spawn(
     let mut cmd = Command::new(&base[0]);
     cmd.args(&base[1..])
         .args(args)
+        .env_remove("TUXUTIL_PASSWORD")
         .env_remove("TUXUTIL_DOWNLOAD_URL")
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(if kind == JobKind::Flash {
@@ -548,6 +549,25 @@ mod tests {
             }
         }
         assert_eq!(stub.log(), "done\norphan\nwait\nflash\nfail\nkilled\n");
+    }
+    #[test]
+    fn an_exported_password_does_not_reach_the_job() {
+        let stub = Stub::new("nopw", r#"test -z "${TUXUTIL_PASSWORD+x}" || exit 7"#);
+        // Other tests in this process may run at the same time; restore whatever was there.
+        let previous = std::env::var_os("TUXUTIL_PASSWORD");
+        std::env::set_var("TUXUTIL_PASSWORD", "leaked");
+        let child = spawn(&stub.cli(), &[], &[], JobKind::Normal);
+        match previous {
+            Some(value) => std::env::set_var("TUXUTIL_PASSWORD", value),
+            None => std::env::remove_var("TUXUTIL_PASSWORD"),
+        }
+        let out = child.unwrap().wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     #[test]
     fn a_program_that_cannot_start_is_a_failure() {

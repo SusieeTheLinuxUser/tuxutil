@@ -228,6 +228,10 @@ fn arm_namespace_interrupt(pid: i32) -> Option<[libc::sigaction; 3]> {
                 NAMESPACE_PID.store(0, Ordering::Relaxed);
                 return None;
             }
+            // Stay immune when started that way (nohup, a script's background job).
+            if previous[slot].sa_sigaction == libc::SIG_IGN {
+                libc::sigaction(sig, &previous[slot], std::ptr::null_mut());
+            }
         }
         Some(previous)
     }

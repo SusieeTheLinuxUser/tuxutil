@@ -1262,14 +1262,23 @@ if HAS_PYSIDE6:
                     return
             self._closing = True
             if self.active_process:
+                proc = self.active_process
+                if not self.job_cancelled:
+                    self.on_cancel_active_job()
+                if not proc.waitForFinished(10000):
+                    try:
+                        if not self._job_new_session:
+                            raise OSError("job is not in its own session")
+                        os.killpg(proc.processId(), signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    proc.waitForFinished(500)
                 try:
-                    self.active_process.readyReadStandardOutput.disconnect()
-                    self.active_process.readyReadStandardError.disconnect()
-                    self.active_process.finished.disconnect()
+                    proc.readyReadStandardOutput.disconnect()
+                    proc.readyReadStandardError.disconnect()
+                    proc.finished.disconnect()
                 except Exception:
                     pass
-                self.active_process.kill()
-                self.active_process.waitForFinished(500)
                 self.active_process = None
 
             for q in list(self._active_queries):
@@ -1990,6 +1999,8 @@ if HAS_PYSIDE6:
             if self.active_job_is_root:
                 QMessageBox.information(self, "System Job Running", ROOT_JOB_BUSY)
                 return
+            if self.job_cancelled:
+                return
 
             self.log_text.appendPlainText("\nTerminating job at user request...")
             self.job_cancelled = True
@@ -2000,6 +2011,7 @@ if HAS_PYSIDE6:
                 self.btn_cancel_job.setEnabled(False)
                 proc.closeWriteChannel()
                 return
+            self.btn_cancel_job.setEnabled(False)
             pid = proc.processId()
             try:
                 if not self._job_new_session:

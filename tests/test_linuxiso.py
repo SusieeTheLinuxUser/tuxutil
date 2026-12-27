@@ -219,6 +219,8 @@ class CmdlineTest(unittest.TestCase):
                          'quiet test="a -- b" a=1')
         self.assertEqual(linuxiso._append_cmdline("quiet -- splash", ["splash"]),
                          "quiet splash -- splash")
+        self.assertEqual(linuxiso._append_cmdline("foo='x\\' --", ["debug"]),
+                         "foo='x\\' debug --")
 
 
 class FirstBootTest(unittest.TestCase):
@@ -681,16 +683,19 @@ class CmdBuildValidationTest(unittest.TestCase):
 
     def test_an_inner_job_that_ignores_sigint_dies_before_the_gui_kill(self):
         inner = (
-            "import signal, time\n"
+            "import signal, sys, time\n"
             "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "print('ready', flush=True)\n"
             "time.sleep(30)\n"
         )
         outer = (
             "import subprocess, sys\n"
             "from tuxutil import linuxiso\n"
-            f"proc = subprocess.Popen([sys.executable, '-c', {inner!r}], start_new_session=True)\n"
-            "print(proc.pid, flush=True)\n"
+            f"proc = subprocess.Popen([sys.executable, '-c', {inner!r}], start_new_session=True,\n"
+            "                       stdout=subprocess.PIPE, text=True)\n"
+            "proc.stdout.readline()\n"
             "try:\n"
+            "    print(proc.pid, flush=True)\n"
             "    proc.wait()\n"
             "except KeyboardInterrupt:\n"
             "    pass\n"

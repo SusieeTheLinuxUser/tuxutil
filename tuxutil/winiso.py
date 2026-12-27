@@ -997,10 +997,14 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
         return
     system.require_tools(REQUIRED_TOOLS)
     _validate_iso(iso_path)
+    resolved_drivers = []
     for directory in opts.driver_dirs or []:
         if not os.path.isdir(directory):
             raise SystemExit(f"Driver directory not found: {directory}")
+        # Resolve first: link/.. is a different folder to the kernel than to abspath.
+        directory = os.path.realpath(directory)
         _require_driver_links_inside(directory)
+        resolved_drivers.append(directory)
         # _wim_quote cannot represent a literal quote in a WIM update path;
         # reject it here instead of sending wimlib a different directory.
         # Check the absolute path as well: a relative path gains a quote from
@@ -1008,6 +1012,7 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
         if '"' in os.path.abspath(directory):
             raise SystemExit(f"Driver directory path cannot be used in a WIM update "
                              f"(quotes are not supported): {directory}")
+    opts.driver_dirs = resolved_drivers
     if opts.compression not in ("solid", "lzx", "none"):
         raise SystemExit(f"Unknown compression: {opts.compression}")
 

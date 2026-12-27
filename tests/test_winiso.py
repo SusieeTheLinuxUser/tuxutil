@@ -712,6 +712,16 @@ class TestWorkDirAndQuoting(unittest.TestCase):
             (drivers / "link").symlink_to(drivers / "inside")
             winiso._require_driver_links_inside(str(drivers))
 
+    def test_driver_names_follow_the_kernel_path_for_link_dotdot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "here").mkdir()
+            (base / "evil" / "nested").mkdir(parents=True)
+            (base / "link").symlink_to(base / "evil" / "nested")
+            given = str(base / "link" / "..")
+            names = list(winiso._driver_names([os.path.realpath(given)]))
+            self.assertEqual(Path(names[0][1]).resolve(), (base / "evil").resolve())
+
 
 class TestLocaleDefaults(unittest.TestCase):
     def test_en_gb_inferred_from_image_language(self):

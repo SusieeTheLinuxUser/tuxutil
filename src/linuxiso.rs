@@ -1797,7 +1797,8 @@ fn separator_at(body: &str) -> Option<usize> {
     let mut double = false;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
+        // Inside single quotes GRUB keeps a backslash literal, so the next quote still closes.
+        if !single && b == b'\\' && i + 1 < bytes.len() {
             i += 2;
             continue;
         }
@@ -4657,6 +4658,10 @@ mod tests {
         assert_eq!(
             append_cmdline("quiet --", &args_of(&["a=1"])),
             "quiet a=1 --"
+        );
+        assert_eq!(
+            append_cmdline("foo='x\\' --", &args_of(&["debug"])),
+            "foo='x\\' debug --"
         );
         assert_eq!(append_cmdline("quiet", &args_of(&["a=1"])), "quiet a=1");
         assert_eq!(

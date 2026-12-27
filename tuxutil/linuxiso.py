@@ -182,7 +182,12 @@ def cmd_build(args):
             require_linux_drive(scratch)
             print("$ " + shlex.join(map(str, cmd)), flush=True)
             if not system.DRY_RUN:
-                proc = subprocess.Popen([str(c) for c in cmd], env=env, start_new_session=True)
+                # Don't take SIGTERM/SIGHUP between the worker starting and proc being set.
+                blocked = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM, signal.SIGHUP))
+                try:
+                    proc = subprocess.Popen([str(c) for c in cmd], env=env, start_new_session=True)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
                 code = proc.wait()
                 if code != 0:
                     raise subprocess.CalledProcessError(code, cmd)
@@ -598,7 +603,8 @@ def _separator_at(body):
     single = double = False
     while i < len(body):
         ch = body[i]
-        if ch == "\\" and i + 1 < len(body):
+        # Inside single quotes GRUB keeps a backslash literal, so the next quote still closes.
+        if not single and ch == "\\" and i + 1 < len(body):
             i += 2
             continue
         if not double and ch == "'":

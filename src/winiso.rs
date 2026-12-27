@@ -1340,7 +1340,8 @@ fn driver_names(driver_dirs: &[String]) -> Vec<(String, String)> {
             n += 1;
         }
         used.insert(name.to_lowercase());
-        let absolute = abs_path(directory);
+        // Same folder the kernel opens for link/.., not the string-normalized path.
+        let absolute = std::fs::canonicalize(directory).unwrap_or_else(|_| abs_path(directory));
         out.push((name, absolute.to_string_lossy().into_owned()));
     }
     out
@@ -1852,7 +1853,10 @@ pub fn build_iso(
         if !Path::new(directory).is_dir() {
             return Err(die(format!("Driver directory not found: {directory}")));
         }
-        require_driver_links_inside(directory)?;
+        // Resolve first: link/.. is a different folder to the kernel than to abs_path.
+        let resolved = std::fs::canonicalize(directory)
+            .map_err(|e| die(format!("Driver directory not found: {directory}: {e}")))?;
+        require_driver_links_inside(&resolved.to_string_lossy())?;
         // wim_quote cannot represent a literal quote in a WIM update path;
         // reject it here instead of sending wimlib a different directory.
         // Check the absolute path as well: a relative path gains a quote from

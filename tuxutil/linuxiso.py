@@ -241,7 +241,9 @@ def _stop_inner(proc):
     except OSError:
         proc.send_signal(signal.SIGINT)
     try:
-        proc.wait(timeout=10)
+        # The GUI SIGKILLs the outer job 10 s after Cancel. Finish first, or the
+        # inner build can keep running after the outer process is gone.
+        proc.wait(timeout=4)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)

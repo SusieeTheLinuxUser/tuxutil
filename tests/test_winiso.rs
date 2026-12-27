@@ -460,7 +460,9 @@ fn driver_symlink_to_a_non_utf8_folder_is_rejected_before_extraction() {
     tool_stubs(&fx);
     let iso = fx.dir.join("in.iso");
     let out_iso = fx.dir.join("out.iso");
-    let real = fx.dir.join(std::ffi::OsString::from_vec(b"drv-\xff".to_vec()));
+    let real = fx
+        .dir
+        .join(std::ffi::OsString::from_vec(b"drv-\xff".to_vec()));
     let link = fx.dir.join("drivers");
     std::fs::create_dir_all(&real).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();

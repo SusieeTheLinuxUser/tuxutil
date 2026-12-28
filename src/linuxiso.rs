@@ -2705,6 +2705,11 @@ fn file_contains(path: &Path, needle: &[u8]) -> Result<bool, CliErr> {
     }
 }
 
+// xorriso can extract a link pointing outside the scratch directory.
+fn extracted_regular_file(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+}
+
 /// The checksum manifest is rewritten in full. A truncated read would drop
 /// entries for files that did not change.
 fn read_manifest(iso: &Path, inner: &str) -> Result<String, CliErr> {
@@ -2719,7 +2724,7 @@ fn read_manifest(iso: &Path, inner: &str) -> Result<String, CliErr> {
         &[],
     );
     let text = match extracted {
-        Ok(out) if out.code == 0 && dest.is_file() => read_all_text(&dest),
+        Ok(out) if out.code == 0 && extracted_regular_file(&dest) => read_all_text(&dest),
         Ok(out) => Err(die(format!(
             "could not read {inner}: {}",
             if out.stderr.trim().is_empty() {
@@ -2746,7 +2751,7 @@ fn read_small(iso: &Path, inner: &str) -> Result<String, CliErr> {
         &[],
     );
     let text = match result {
-        Ok(out) if out.code == 0 && dest.is_file() => {
+        Ok(out) if out.code == 0 && extracted_regular_file(&dest) => {
             let data = read_prefix(&dest, SMALL_READ_LIMIT).unwrap_or_default();
             if data.iter().take(512).any(|b| *b == 0) {
                 String::new()
@@ -4825,6 +4830,17 @@ mod tests {
             append_cmdline("esc=\\\"--\\\" quiet --", &args_of(&["a=1"])),
             "esc=\\\"--\\\" quiet a=1 --"
         );
+    }
+
+    #[test]
+    fn extracted_metadata_must_not_be_a_link() {
+        let folder = tempdir("metadata");
+        let target = folder.0.join("outside");
+        let link = folder.0.join("f");
+        std::fs::write(&target, "outside data").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(extracted_regular_file(&target));
+        assert!(!extracted_regular_file(&link));
     }
 
     #[test]

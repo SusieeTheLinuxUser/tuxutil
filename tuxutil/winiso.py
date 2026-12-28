@@ -952,7 +952,7 @@ def _get_editions(iso_path: str) -> list:
         )
     finally:
         _restore_signals(previous)
-        shutil.rmtree(dest, ignore_errors=True)
+        _remove_scratch(dest)
 
 
 def _own_work_dir(work_dir: Optional[str], output_path: str) -> str:
@@ -980,6 +980,17 @@ def _cleanup_on_signal():
 def _restore_signals(previous):
     for sig, handler in previous.items():
         signal.signal(sig, handler)
+
+
+def _remove_scratch(path):
+    """A second cancel must not leave the answer file or install image behind."""
+    previous = {}
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous[sig] = signal.signal(sig, signal.SIG_IGN)
+        shutil.rmtree(path, ignore_errors=True)
+    finally:
+        _restore_signals(previous)
 
 
 def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Optional[str] = None):
@@ -1048,7 +1059,7 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
         _check_disk_space(work_dir, iso_path)
         _do_build(iso_path, output_path, opts, work_dir, extract_dir)
     except BaseException:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        _remove_scratch(work_dir)
         raise
     finally:
         _restore_signals(previous)
@@ -1152,7 +1163,7 @@ def _do_build(iso_path, output_path, opts, work_dir, extract_dir):
         _run(_xorriso_argv(extract_dir, partial, label, uefi_rel))
 
     system.progress(95, "Cleaning up...")
-    shutil.rmtree(work_dir, ignore_errors=True)
+    _remove_scratch(work_dir)
     output_size = os.path.getsize(output_path)
     system.progress(100, f"Done. {output_path} ({output_size / (1024 ** 3):.2f} GB)")
     print(

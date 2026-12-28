@@ -615,6 +615,11 @@ pub fn cmd_build(args: &BuildCli) -> Result<i32, CliErr> {
             Ok((status, cmd))
         })();
         if std::env::var("TUXUTIL_LINUXISO_KEEP").ok().as_deref() != Some("1") {
+            // The worker is gone. A second Ctrl+C or closing the window after
+            // Cancel must not interrupt cleanup. This CLI exits right after it.
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                unsafe { libc::signal(sig, libc::SIG_IGN) };
+            }
             scrub(&scratch);
         }
         return match outcome {

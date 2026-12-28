@@ -307,6 +307,20 @@ class SelinuxTest(unittest.TestCase):
 
 
 class IsoMetadataTest(unittest.TestCase):
+    def test_extracted_links_are_not_read(self):
+        def extract(cmd, **kwargs):
+            Path(cmd[-1]).symlink_to(target)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(linuxiso.subprocess, "run", side_effect=extract):
+            target = Path(tmp) / "outside"
+            target.write_text("outside data")
+            with self.subTest("boot config"):
+                self.assertEqual(linuxiso._read_small("x.iso", "/grub.cfg"), "")
+            with self.assertRaisesRegex(SystemExit, "could not read /md5sum.txt"):
+                linuxiso._read_manifest("x.iso", "/md5sum.txt")
+
     def test_device_nodes_become_pseudo_lines(self):
         listing = ("crw-rw-rw- 0/5   1,  3 2024-01-01 00:00 squashfs-root/dev/null\n"
                    "brw-r----- 0/6 8,0 2024-01-01 00:00 squashfs-root/dev/sda\n"

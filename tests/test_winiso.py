@@ -971,6 +971,32 @@ class TestAssertUnderLimit(unittest.TestCase):
 
 
 class TestGetEditionsCleanup(unittest.TestCase):
+    def test_cancel_is_ignored_only_during_info_and_build_cleanup(self):
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        original = [signal.getsignal(sig) for sig in signals]
+        remove = winiso.shutil.rmtree
+        seen = []
+
+        def cleanup(*args, **kwargs):
+            seen.append([signal.getsignal(sig) for sig in signals])
+            remove(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as cache, \
+                patch.dict(os.environ, {"XDG_CACHE_HOME": cache}), \
+                patch.object(winiso.shutil, "rmtree", side_effect=cleanup), \
+                patch.object(winiso.system, "require_tools"), \
+                patch.object(winiso.system, "run", side_effect=KeyboardInterrupt), \
+                patch.object(winiso, "_validate_iso"), \
+                patch.object(winiso, "_check_disk_space", side_effect=KeyboardInterrupt):
+            iso = os.path.join(cache, "in.iso")
+            Path(iso).touch()
+            with self.assertRaises(KeyboardInterrupt):
+                winiso._get_editions(iso)
+            with self.assertRaises(KeyboardInterrupt):
+                winiso.build_iso(iso, os.path.join(cache, "out.iso"), winiso.BuildOptions())
+        self.assertEqual(seen, [[signal.SIG_IGN] * 3] * 2)
+        self.assertEqual([signal.getsignal(sig) for sig in signals], original)
+
     def test_info_installs_a_cleanup_handler(self):
         seen = {}
 

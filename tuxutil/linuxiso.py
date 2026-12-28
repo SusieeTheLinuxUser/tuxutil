@@ -983,7 +983,7 @@ def _read_small(iso, inner):
         result = subprocess.run(
             ["xorriso", "-osirrox", "on", "-indev", str(iso), "-extract", inner, str(dest)],
             capture_output=True, text=True)
-        if result.returncode != 0 or not dest.is_file():
+        if result.returncode != 0 or dest.is_symlink() or not dest.is_file():
             return ""
         data = dest.read_bytes()[:2_000_000]
         if b"\x00" in data[:512]:
@@ -998,7 +998,7 @@ def _read_manifest(iso, inner):
         result = subprocess.run(
             ["xorriso", "-osirrox", "on", "-indev", str(iso), "-extract", inner, str(dest)],
             capture_output=True, text=True)
-        if result.returncode != 0 or not dest.is_file():
+        if result.returncode != 0 or dest.is_symlink() or not dest.is_file():
             err = (result.stderr or "").strip() or "xorriso failed"
             raise SystemExit(f"could not read {inner}: {err}")
         data = dest.read_bytes()

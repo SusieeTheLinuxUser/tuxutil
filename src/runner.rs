@@ -15,6 +15,10 @@ pub trait Runner {
     fn dry_run(&self) -> bool;
     /// Really start the command. Actions call [`Runner::run`] instead.
     fn exec(&self, cmd: &[String]) -> Result<(), RunError>;
+    /// Like [`Runner::exec`], with the child's stdout on this process's stderr.
+    fn exec_stderr(&self, cmd: &[String]) -> Result<(), RunError> {
+        self.exec(cmd)
+    }
     /// Run a read-only command. Never dry-runs and never fails (127 instead).
     fn query(&self, cmd: &[String], timeout: Duration) -> Output;
     /// True when binary is on PATH or in `extra_dirs` (colon-separated, may be "").
@@ -37,8 +41,26 @@ pub trait Runner {
         Ok(self.exec(cmd)?)
     }
 
+    /// Echo to stderr, then run with the child's stdout also on stderr.
+    fn run_stderr(&self, cmd: &[String]) -> Result<(), CliErr> {
+        system::echo(cmd, true);
+        if self.dry_run() {
+            return Ok(());
+        }
+        Ok(self.exec_stderr(cmd)?)
+    }
+
     /// [`Runner::run`] as root, behind pkexec/sudo/doas when needed.
-    fn run_as_root(&self, mut cmd: Vec<String>) -> Result<(), CliErr> {
+    fn run_as_root(&self, cmd: Vec<String>) -> Result<(), CliErr> {
+        self.escalate_and_run(cmd, false)
+    }
+
+    /// [`Runner::run_as_root`], with the command echo and the child's stdout on stderr.
+    fn run_as_root_stderr(&self, cmd: Vec<String>) -> Result<(), CliErr> {
+        self.escalate_and_run(cmd, true)
+    }
+
+    fn escalate_and_run(&self, mut cmd: Vec<String>, to_stderr: bool) -> Result<(), CliErr> {
         if self.terminal() {
             cmd = system::let_apt_ask(cmd);
         }
@@ -46,7 +68,11 @@ pub trait Runner {
             self.has(b)
         })
         .map_err(CliErr::Msg)?;
-        self.run(&cmd)
+        if to_stderr {
+            self.run_stderr(&cmd)
+        } else {
+            self.run(&cmd)
+        }
     }
 }
 
@@ -64,21 +90,11 @@ impl Runner for RealRunner {
     }
 
     fn exec(&self, cmd: &[String]) -> Result<(), RunError> {
-        // Ctrl-C reaches the child too. Dying on it here would give the prompt back while
-        // the package manager still works, or waits for an answer, as root. A handler and
-        // not SIG_IGN, because the child would inherit that and never stop.
-        let handler = on_interrupt as *const () as libc::sighandler_t;
-        let old = unsafe { libc::signal(libc::SIGINT, handler) };
-        if old == libc::SIG_IGN {
-            unsafe { libc::signal(libc::SIGINT, old) }; // a script's background job
-        }
-        let result = system::exec(cmd, true, false, system::Stdin::Inherit, &[]);
-        unsafe { libc::signal(libc::SIGINT, old) };
-        if INTERRUPTED.load(Ordering::Relaxed) {
-            eprintln!("Interrupted.");
-            std::process::exit(130);
-        }
-        result.map(|_| ())
+        self.exec_with(cmd, false)
+    }
+
+    fn exec_stderr(&self, cmd: &[String]) -> Result<(), RunError> {
+        self.exec_with(cmd, true)
     }
 
     fn query(&self, cmd: &[String], timeout: Duration) -> Output {
@@ -103,6 +119,26 @@ impl Runner for RealRunner {
 
     fn terminal(&self) -> bool {
         std::io::stdin().is_terminal()
+    }
+}
+
+impl RealRunner {
+    fn exec_with(&self, cmd: &[String], stdout_stderr: bool) -> Result<(), RunError> {
+        // Ctrl-C reaches the child too. Dying on it here would give the prompt back while
+        // the package manager still works, or waits for an answer, as root. A handler and
+        // not SIG_IGN, because the child would inherit that and never stop.
+        let handler = on_interrupt as *const () as libc::sighandler_t;
+        let old = unsafe { libc::signal(libc::SIGINT, handler) };
+        if old == libc::SIG_IGN {
+            unsafe { libc::signal(libc::SIGINT, old) }; // a script's background job
+        }
+        let result = system::exec(cmd, true, false, system::Stdin::Inherit, &[], stdout_stderr);
+        unsafe { libc::signal(libc::SIGINT, old) };
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            eprintln!("Interrupted.");
+            std::process::exit(130);
+        }
+        result.map(|_| ())
     }
 }
 

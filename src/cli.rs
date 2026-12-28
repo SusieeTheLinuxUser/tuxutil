@@ -361,26 +361,31 @@ fn cmd_doctor(distro: &system::Distro, json: bool, install: bool) -> Result<i32,
             "tuxutil": tux,
         });
         crate::outln!("{}", serde_json::to_string(&value).unwrap());
-        return Ok(0);
+    } else {
+        crate::outln!("Distro: {} (family: {})", distro.name, distro.family);
+        crate::outln!(
+            "Missing tools: {}",
+            if missing.is_empty() {
+                "none".into()
+            } else {
+                missing.join(", ")
+            }
+        );
+        crate::outln!("{}", selfupdate::describe(&tux));
     }
-    crate::outln!("Distro: {} (family: {})", distro.name, distro.family);
-    crate::outln!(
-        "Missing tools: {}",
-        if missing.is_empty() {
-            "none".into()
-        } else {
-            missing.join(", ")
-        }
-    );
-    crate::outln!("{}", selfupdate::describe(&tux));
     if install && !missing.is_empty() {
-        install_tools(&RealRunner, &distro.family, &missing)?;
+        install_tools(&RealRunner, &distro.family, &missing, json)?;
     }
     Ok(0)
 }
 
 /// Install the packages that provide the missing external tools.
-fn install_tools(runner: &dyn Runner, family: &str, missing: &[String]) -> Result<(), CliErr> {
+fn install_tools(
+    runner: &dyn Runner,
+    family: &str,
+    missing: &[String],
+    json: bool,
+) -> Result<(), CliErr> {
     let install_cmd = system::install_cmd(family).ok_or_else(|| {
         CliErr::Msg(format!(
             "Don't know how to install packages on family '{family}'."
@@ -394,6 +399,10 @@ fn install_tools(runner: &dyn Runner, family: &str, missing: &[String]) -> Resul
     pkgs.dedup();
     let mut cmd: Vec<String> = install_cmd.iter().map(|s| s.to_string()).collect();
     cmd.extend(pkgs);
+    if json {
+        // JSON is already on stdout; the installer must not follow it there.
+        return runner.run_as_root_stderr(cmd);
+    }
     runner.run_as_root(cmd)
 }
 
@@ -451,7 +460,15 @@ pub fn main() -> i32 {
         crate::outln!("{}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    let result = match cli.command.unwrap_or(Commands::Gui) {
+    let command = cli.command.unwrap_or(Commands::Gui);
+    // Only the window needs this: its jobs inherit SIGINT, and Cancel sends that.
+    // A background CLI job must keep ignoring Ctrl+C, as the shell set it.
+    if matches!(command, Commands::Gui) {
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+        }
+    }
+    let result = match command {
         Commands::Gui => {
             #[cfg(feature = "gui")]
             return crate::gui::run(cli.dry_run);
@@ -1032,7 +1049,7 @@ mod tests {
     fn apt_never_stops_at_a_config_file_question() {
         let runner = FakeRunner::desktop_user();
         cmd_update(&runner, &distro("debian")).unwrap();
-        install_tools(&runner, "debian", &argv(&["7z"])).unwrap();
+        install_tools(&runner, "debian", &argv(&["7z"]), false).unwrap();
         for cmd in runner.executed() {
             let cmd = cmd.join(" ");
             // dpkg's own question, and the ones packages ask through debconf (GRUB does).
@@ -1047,7 +1064,7 @@ mod tests {
         let mut runner = FakeRunner::desktop_user();
         runner.terminal = true;
         cmd_update(&runner, &distro("debian")).unwrap();
-        install_tools(&runner, "debian", &argv(&["7z"])).unwrap();
+        install_tools(&runner, "debian", &argv(&["7z"]), false).unwrap();
         let keep = "-o Dpkg::Options::=--force-confdef,confold";
         assert_eq!(
             runner
@@ -1067,7 +1084,7 @@ mod tests {
     fn install_tools_maps_tools_to_packages_once_each() {
         let runner = FakeRunner::desktop_user();
         let missing = argv(&["mksquashfs", "unsquashfs", "7z"]);
-        install_tools(&runner, "arch", &missing).unwrap();
+        install_tools(&runner, "arch", &missing, false).unwrap();
         assert_eq!(
             runner.executed(),
             [argv(&[
@@ -1080,7 +1097,24 @@ mod tests {
                 "squashfs-tools"
             ])]
         );
-        assert!(install_tools(&runner, "nixos", &missing).is_err());
+        assert!(install_tools(&runner, "nixos", &missing, false).is_err());
         assert_eq!(runner.executed().len(), 1);
+    }
+
+    #[test]
+    fn json_install_still_goes_through_the_runner() {
+        let runner = FakeRunner::desktop_user();
+        install_tools(&runner, "arch", &argv(&["7z"]), true).unwrap();
+        assert_eq!(
+            runner.executed(),
+            [argv(&[
+                "pkexec",
+                "pacman",
+                "-S",
+                "--needed",
+                "--noconfirm",
+                "7zip"
+            ])]
+        );
     }
 }

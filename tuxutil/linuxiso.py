@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -175,13 +176,29 @@ def cmd_build(args):
         if system.DRY_RUN:
             cmd.append("--dry-run")
         cmd += _build_argv(args)
+        previous = _cleanup_on_signal()
+        proc = None
         try:
             require_linux_drive(scratch)
-            system.run(cmd, env=env)
+            print("$ " + shlex.join(map(str, cmd)), flush=True)
+            if not system.DRY_RUN:
+                # Keep cancel signals blocked until proc holds the worker.
+                mask = _block_inner_signals()
+                try:
+                    proc = _popen_inner(cmd, env, mask)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                code = proc.wait()
+                if code != 0:
+                    raise subprocess.CalledProcessError(code, cmd)
             return 0
         finally:
+            # A second Ctrl+C during teardown must not skip stopping the worker.
+            _defer_cancel_during_cleanup()
+            _stop_inner(proc)
             if os.environ.get("TUXUTIL_LINUXISO_KEEP") != "1":
                 scrub(scratch)
+            _restore_signals(previous)
     if system.DRY_RUN:
         return 0
     inner_build(args, Path(os.environ["TUXUTIL_LINUXISO_SCRATCH"]))
@@ -206,9 +223,75 @@ def require_linux_drive(folder):
                          "would not work. Save it on a Linux drive, not on exFAT, FAT or NTFS.")
 
 
+def _cleanup_on_signal():
+    """Turn SIGTERM/SIGHUP into SystemExit so the scratch directory is removed."""
+    previous = {}
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        old = signal.getsignal(sig)
+        if old == signal.SIG_IGN:
+            continue
+        previous[sig] = signal.signal(sig, stop)
+    return previous
+
+
+def _block_inner_signals():
+    """Hold cancel signals until the caller has stored the worker handle."""
+    return signal.pthread_sigmask(
+        signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    )
+
+
+def _popen_inner(cmd, env, mask):
+    """Start the namespace build. The caller keeps cancel signals blocked until it stores the handle."""
+    return subprocess.Popen(
+        [str(c) for c in cmd],
+        env=env,
+        start_new_session=True,
+        # The child must not inherit the blocked mask, or Cancel cannot stop it.
+        preexec_fn=lambda restore=mask: signal.pthread_sigmask(signal.SIG_SETMASK, restore),
+    )
+
+
+def _stop_inner(proc):
+    """Stop the namespace build and wait, so scratch is not deleted under it."""
+    if proc is None or proc.poll() is not None:
+        return
+    # unshare --fork ignores SIGINT and does not pass it on, so signal the whole group.
+    try:
+        os.killpg(proc.pid, signal.SIGINT)
+    except OSError:
+        proc.send_signal(signal.SIGINT)
+    try:
+        # The GUI SIGKILLs the outer job 10 s after Cancel. Finish first, or the
+        # inner build can keep running after the outer process is gone.
+        proc.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.wait()
+
+
+def _restore_signals(previous):
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
+
+
+def _defer_cancel_during_cleanup():
+    """Ignore further cancel signals until the worker is stopped and scratch is gone."""
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+
+
 def _build_argv(args):
     # --flag=value form: a value starting with "-" (say -out.iso) still parses in the inner run.
-    cmd = ["linuxiso", "build", args.iso, f"--output={args.output}"]
+    # `--` keeps a dash-leading ISO path from being read as a flag.
+    cmd = ["linuxiso", "build", f"--output={args.output}"]
     for pkg in args.add_pkg or []:
         cmd.append(f"--add-pkg={pkg}")
     for pkg in args.remove_pkg or []:
@@ -223,6 +306,7 @@ def _build_argv(args):
         cmd.append(f"--default-timeout={args.default_timeout}")
     if args.compression:
         cmd.append(f"--compression={args.compression}")
+    cmd += ["--", args.iso]
     return cmd
 
 
@@ -301,6 +385,9 @@ def describe(paths, *, label="", disk_info="", treeinfo="", boot_text="", image_
             supported = False
             notes.append("Live root is an ext4 LiveOS/rootfs.img nested in the squashfs "
                          "(older Fedora), which isn't supported.")
+        elif image_kind == "unknown":
+            supported = False
+            notes.append("Live root image format is not recognized.")
         elif image_kind == "unchecked":
             supported = False
             notes.append("Couldn't list the squashfs with unsquashfs to check for a nested LiveOS/rootfs.img. "
@@ -476,7 +563,7 @@ def is_label_carrier(path):
 
 def patch_boot_text(text, *, old_label="", new_label="", kernel_args=(), timeout=None, kind="grub", hostname=""):
     if old_label and new_label and old_label != new_label and old_label in text:
-        text = text.replace(old_label, new_label)
+        text = _replace_volume_label(text, old_label, new_label)
     # Our changes invalidate the media checksum, and on Fedora the default entry
     # halts the boot when that check fails.
     text = re.sub(r"[ \t]+rd\.live\.check\b", "", text)
@@ -511,17 +598,84 @@ def _add_kernel_args(text, args, kind):
     return re.sub(pattern, repl, text)
 
 
+def _is_word_byte(ch):
+    return ch.isalnum() or ch == "_"
+
+
+def _label_boundary(text, start, length):
+    prev_ok = start == 0 or not _is_word_byte(text[start - 1])
+    end = start + length
+    next_ok = end >= len(text) or not _is_word_byte(text[end])
+    return prev_ok and next_ok
+
+
+def _replace_volume_label(text, old, new):
+    """Replace a volume label only as a whole word, so OLD in OLDER stays."""
+    out = []
+    i = 0
+    while i < len(text):
+        if text.startswith(old, i) and _label_boundary(text, i, len(old)):
+            out.append(new)
+            i += len(old)
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _separator_at(body):
+    """A standalone, unquoted `--` or `---`. Quoted text is part of a value."""
+    i = 0
+    single = double = False
+    # Escaped whitespace is part of the token, so `--` after `\ ` is not a separator.
+    boundary = True
+    while i < len(body):
+        ch = body[i]
+        # Inside single quotes GRUB keeps a backslash literal, so the next quote still closes.
+        if not single and ch == "\\" and i + 1 < len(body):
+            boundary = False
+            i += 2
+            continue
+        if not double and ch == "'":
+            single = not single
+            boundary = False
+            i += 1
+            continue
+        if not single and ch == '"':
+            double = not double
+            boundary = False
+            i += 1
+            continue
+        if not single and not double and ch.isspace():
+            boundary = True
+            i += 1
+            continue
+        if not single and not double and boundary and body.startswith("--", i):
+            end = i + 2
+            if end < len(body) and body[end] == "-":
+                end += 1
+            fourth = end < len(body) and body[end] == "-"
+            if not fourth and (end == len(body) or body[end].isspace()):
+                return i
+        boundary = False
+        i += 1
+    return None
+
+
 def _append_cmdline(body, args):
-    present = set(body.split())
+    # Tokens after `--` or `---` are not kernel arguments, so they do not count
+    # as already present.
+    at = _separator_at(body)
+    prefix = body if at is None else body[:at]
+    present = set(prefix.split())
     extra = [arg for arg in args if arg not in present]
     if not extra:
         return body
     addition = " ".join(extra)
     # The kernel stops reading its own arguments at "--", and "---" marks the same
     # spot for Debian-style installers. Ours have to go before either.
-    sep = re.search(r"(?:^|(?<=\s))---?(\s|$)", body)
-    if sep:
-        return f"{body[:sep.start()].rstrip()} {addition} {body[sep.start():]}".lstrip()
+    if at is not None:
+        return f"{body[:at].rstrip()} {addition} {body[at:]}".lstrip()
     if body.strip() == "":
         return addition
     return body.rstrip() + " " + addition
@@ -603,15 +757,23 @@ def update_md5sum(text, updates):
         digest, rel = fields
         key = _md5_key(rel)
         if key in updates:
-            lines.append(f"{updates[key]}  {rel.strip()}")
+            lines.append(_format_md5_row(updates[key], rel))
             seen.add(key)
         else:
             lines.append(line)
     for key, digest in updates.items():
         if key not in seen:
             rel = "./" + key.lstrip("/")
-            lines.append(f"{digest}  {rel}")
+            lines.append(_format_md5_row(digest, rel))
     return ("\n".join(lines) + "\n") if lines else ""
+
+
+def _format_md5_row(digest, rel):
+    """Text mode is two spaces. Binary mode is one space and a `*` that is not part of the name."""
+    rel = rel.strip()
+    if rel.startswith("*"):
+        return f"{digest} *{rel[1:]}"
+    return f"{digest}  {rel}"
 
 
 def format_checksum(digest, basename):
@@ -829,6 +991,22 @@ def _read_small(iso, inner):
         return data.decode("utf-8", "replace")
 
 
+def _read_manifest(iso, inner):
+    """The checksum manifest is rewritten in full. A truncated read would drop rows."""
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "f"
+        result = subprocess.run(
+            ["xorriso", "-osirrox", "on", "-indev", str(iso), "-extract", inner, str(dest)],
+            capture_output=True, text=True)
+        if result.returncode != 0 or not dest.is_file():
+            err = (result.stderr or "").strip() or "xorriso failed"
+            raise SystemExit(f"could not read {inner}: {err}")
+        data = dest.read_bytes()
+        if b"\x00" in data[:512]:
+            raise SystemExit(f"could not read {inner}: not a text manifest")
+        return data.decode("utf-8", "replace")
+
+
 # --- build ------------------------------------------------------------------
 
 def inner_build(args, scratch):
@@ -1016,14 +1194,17 @@ def _unpack_erofs(image, dest):
     dest.mkdir(parents=True)
     # ponytail: fsck.erofs turns device nodes into regular files in a user
     # namespace. Live boot mounts devtmpfs on /dev, which hides them.
-    run(["fsck.erofs", f"--extract={dest}", "--preserve", "--overwrite", str(image)], ok=(0, 1))
+    # Exit 1 is a fatal extract, even when etc was created before the failure.
+    run(["fsck.erofs", f"--extract={dest}", "--preserve", "--overwrite", str(image)], ok=(0,))
     if not (dest / "etc").exists() and not (dest / "usr").exists():
         raise SystemExit("fsck.erofs did not extract a root filesystem.")
 
 
 def _squash_info(image):
     result = subprocess.run(["unsquashfs", "-s", str(image)], capture_output=True, text=True)
-    comp, block = "xz", None
+    if result.returncode != 0:
+        raise SystemExit(f"unsquashfs -s failed (exit {result.returncode}); the source compressor is unknown.")
+    comp, block = None, None
     for line in (result.stdout or "").splitlines():
         low = line.lower()
         # Not the indented "compression-level 19" line of a non-default level.
@@ -1033,8 +1214,8 @@ def _squash_info(image):
             token = line.split()[-1]
             if token.isdigit():
                 block = token
-    if comp not in COMPRESSIONS:
-        comp = "xz"
+    if not comp:
+        raise SystemExit("unsquashfs -s reported no compressor; refusing to guess one.")
     return comp, block
 
 
@@ -1172,11 +1353,18 @@ def _read_os_release(root):
 
 def _package_family(root, scratch):
     text = _read_os_release(root)
-    if not text:
-        return "unknown"
-    copy = scratch / "os-release"
-    copy.write_text(text)
-    return system.detect(copy).family
+    if text:
+        info = system.parse_os_release(text)
+        tokens = [info.get("ID", "").lower(), *info.get("ID_LIKE", "").lower().split()]
+        for token in tokens:
+            if token in system.FAMILY_IDS:
+                return system.FAMILY_IDS[token]
+    # os-release did not name a family. Look inside the guest, not on the host PATH.
+    for binary, family in system.PKG_BINARIES.items():
+        for rel in (f"usr/bin/{binary}", f"bin/{binary}", f"usr/sbin/{binary}", f"sbin/{binary}"):
+            if (root / rel).is_file():
+                return family
+    return "unknown"
 
 
 def _run_packages(root, family, add, remove, mounts):
@@ -1190,9 +1378,11 @@ def _run_packages(root, family, add, remove, mounts):
     try:
         env = _chroot_env()
         if family == "debian":
-            policy = _inside(root, "usr/sbin/policy-rc.d")
-            policy.write_text("#!/bin/sh\nexit 101\n")
-            policy.chmod(0o755)
+            _require_policy_parent(root)
+            policy = _backup_policy(root)
+            blocker = _inside(root, "usr/sbin/policy-rc.d")
+            blocker.write_text("#!/bin/sh\nexit 101\n")
+            blocker.chmod(0o755)
             apt = ["chroot", str(root), "apt-get", "-y", "-o", "APT::Sandbox::User=root",
                    "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
             run([*apt, "update"], env=env)
@@ -1238,22 +1428,62 @@ def _run_packages(root, family, add, remove, mounts):
                 run(["chroot", str(root), "apk", "add", *add], env=env)
     finally:
         _restore_resolv(root, saved)
-        if policy and policy.exists():
-            policy.unlink()
+        if policy is not None:
+            _restore_policy(root, policy)
+
+
+def _require_inside(root, path):
+    if not Path(path).resolve().is_relative_to(Path(root).resolve()):
+        raise SystemExit(f"Refusing to use {path}: a symlink in the image points outside it.")
+
+
+def _require_policy_parent(root):
+    """Refuse a guest usr/sbin that resolves outside the image. The policy file itself may be a symlink."""
+    parent = Path(root) / "usr/sbin"
+    if (parent.exists() or parent.is_symlink()) and not parent.resolve().is_relative_to(Path(root).resolve()):
+        raise SystemExit("Refusing to write usr/sbin/policy-rc.d: a symlink in the image points outside it.")
+
+
+def _backup_policy(root):
+    path = root / "usr/sbin/policy-rc.d"
+    if path.is_symlink():
+        return ("symlink", os.readlink(path))
+    if path.is_file():
+        return ("file", path.read_bytes(), path.stat().st_mode)
+    return ("missing",)
+
+
+def _restore_policy(root, backup):
+    _require_policy_parent(root)
+    path = root / "usr/sbin/policy-rc.d"
+    if path.exists() or path.is_symlink():
+        path.unlink()
+    kind = backup[0]
+    if kind == "missing":
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "symlink":
+        path.symlink_to(backup[1])
+        return
+    path.write_bytes(backup[1])
+    path.chmod(backup[2])
 
 
 def _mount_api(root, mounts):
     proc = root / "proc"
+    _require_inside(root, proc)
     proc.mkdir(parents=True, exist_ok=True)
     run(["mount", "-t", "proc", "proc", str(proc)])
     mounts.add(proc)
     dev = root / "dev"
+    _require_inside(root, dev)
     dev.mkdir(parents=True, exist_ok=True)
     for name in ("null", "zero", "full", "random", "urandom", "tty", "console", "ptmx", "fuse"):
         src = Path("/dev") / name
         if not src.exists():
             continue
         dest = dev / name
+        _require_inside(root, dest.parent)
         if dest.is_symlink():
             dest.unlink()
         if not dest.exists():
@@ -1261,6 +1491,7 @@ def _mount_api(root, mounts):
         run(["mount", "--bind", str(src), str(dest)])
         mounts.add(dest)
     pts = dev / "pts"
+    _require_inside(root, pts)
     pts.mkdir(exist_ok=True)
     result = run(["mount", "-t", "devpts", "devpts", str(pts)], ok=(0, 32))
     if result.returncode == 0:
@@ -1384,7 +1615,7 @@ def _metadata_and_boot(iso, paths, scratch, info, label, args, root, changed):
     # Before md5sum.txt: a deleted signature must not keep its row there, or `md5sum -c` fails.
     deletes = stale_signature_paths(paths, set(iso_to_host) | {primary, "/md5sum.txt"})
     if "/md5sum.txt" in paths:
-        old = _read_small(iso, "/md5sum.txt")
+        old = _read_manifest(iso, "/md5sum.txt")
         updates = {}
         for iso_path, host in iso_to_host.items():
             if Path(host).is_file():
@@ -1425,6 +1656,8 @@ def _patch_fat(image, *, old_label, new_label, kernel_args, timeout, hostname=""
             if not any(low.endswith(ext) for ext in (".cfg", ".conf", ".txt")):
                 continue
             local = Path(tmp) / Path(inner.replace("::", "").lstrip("/")).name
+            if local.exists():
+                local.unlink()
             got = subprocess.run(["mcopy", "-i", str(image), "-n", inner, str(local)],
                                  capture_output=True, text=True, env=env)
             if got.returncode != 0 or not local.is_file():

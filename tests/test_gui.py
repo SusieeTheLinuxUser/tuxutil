@@ -14,7 +14,8 @@ from tuxutil import flash, gui, linuxiso, winiso
 try:
     import PySide6
     from PySide6.QtCore import Qt, QTimer
-    from PySide6.QtWidgets import QApplication, QLineEdit, QStyle, QStyleOptionGroupBox, QWidget
+    from PySide6.QtGui import QCloseEvent
+    from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox, QStyle, QStyleOptionGroupBox, QWidget
     HAS_PYSIDE6 = True
 except ImportError:
     HAS_PYSIDE6 = False
@@ -857,6 +858,40 @@ class ProcessFailureTest(unittest.TestCase):
             self.assertEqual(proc.state(), type(proc).ProcessState.Running)
             proc.kill()
             self.assertTrue(wait_until(lambda: self.win.active_process is None))
+
+    def test_a_second_cancel_click_does_not_signal_again(self):
+        with patch.dict(os.environ, {"TUXUTIL_CLI": f"{sys.executable} -c"}):
+            self.win.run_cli_job(["import time; time.sleep(30)"], "Slow")
+            proc = self.win.active_process
+            self.assertTrue(proc.waitForStarted(5000))
+            with patch("os.killpg") as killpg, patch.object(proc, "terminate") as terminate:
+                self.win.on_cancel_active_job()
+                self.assertFalse(self.win.btn_cancel_job.isEnabled())
+                self.win.on_cancel_active_job()
+                if self.win._job_new_session:
+                    self.assertEqual(killpg.call_count, 1)
+                    terminate.assert_not_called()
+                else:
+                    self.assertEqual(terminate.call_count, 1)
+                    killpg.assert_not_called()
+            proc.kill()
+            self.assertTrue(wait_until(lambda: self.win.active_process is None))
+            self.win.run_cli_job(["import time; time.sleep(30)"], "Next")
+            self.assertTrue(self.win.btn_cancel_job.isEnabled())
+            self.win.active_process.kill()
+            self.assertTrue(wait_until(lambda: self.win.active_process is None))
+
+    def test_close_anyway_cancels_before_killing(self):
+        with patch.dict(os.environ, {"TUXUTIL_CLI": f"{sys.executable} -c"}), \
+                patch("PySide6.QtWidgets.QMessageBox.warning", return_value=QMessageBox.Yes):
+            self.win.run_cli_job(["import time; time.sleep(30)"], "Slow")
+            proc = self.win.active_process
+            self.assertTrue(proc.waitForStarted(5000))
+            event = QCloseEvent()
+            with patch.object(self.win, "on_cancel_active_job", wraps=self.win.on_cancel_active_job) as cancel:
+                self.win.closeEvent(event)
+            cancel.assert_called_once()
+            self.assertTrue(wait_until(lambda: proc.state() == type(proc).ProcessState.NotRunning, timeout_ms=12000))
 
     def test_cancel_timer_does_not_kill_the_next_job(self):
         with patch.dict(os.environ, {"TUXUTIL_CLI": f"{sys.executable} -c"}):

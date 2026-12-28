@@ -571,3 +571,95 @@ esac
         assert_eq!(std::fs::read_to_string(&precious).unwrap(), "precious");
     }
 }
+
+fn sleeping_build(fx: &Fixture) -> Command {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    build_stubs(fx);
+    fx.stub(
+        "unshare",
+        r#"ln -s "$TUXUTIL_LINUXISO_SCRATCH" "$TUXUTIL_STUB_DIR/running"; exec sleep 30"#,
+    );
+    let iso = fx.dir.join("in.iso");
+    std::fs::write(&iso, b"x").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuxutil"));
+    cmd.args([
+        "linuxiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        fx.dir.join("out.iso").to_str().unwrap(),
+    ])
+    .env("PATH", format!("{}:/bin:/usr/bin", fx.dir.display()))
+    .env("TUXUTIL_STUB_DIR", &fx.dir)
+    .env("TUXUTIL_LINUXISO_FREE_BYTES", "9999999999999")
+    .env_remove("TUXUTIL_LINUXISO_INNER")
+    .env_remove("TUXUTIL_LINUXISO_KEEP")
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .process_group(0);
+    cmd
+}
+
+#[test]
+fn ignored_hangup_does_not_stop_the_build() {
+    use std::os::unix::process::CommandExt;
+    let fx = Fixture::new("nohup");
+    let mut cmd = sleeping_build(&fx);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let marker = fx.dir.join("running");
+    for _ in 0..100 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(marker.exists(), "build never started");
+    let pid = child.id() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "nohup build died on hangup"
+    );
+    unsafe {
+        libc::kill(-pid, libc::SIGTERM);
+    }
+    let _ = child.wait();
+}
+
+#[test]
+fn second_interrupt_does_not_abandon_scratch() {
+    use std::time::{Duration, Instant};
+    let fx = Fixture::new("double-cancel");
+    let mut child = common::allow_cancel(&mut sleeping_build(&fx))
+        .spawn()
+        .unwrap();
+    let marker = fx.dir.join("running");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let scratch = marker.read_link().unwrap();
+    for i in 0..2048 {
+        std::fs::write(scratch.join(i.to_string()), b"").unwrap();
+    }
+    // Wait for the first entry to disappear so the second signal hits scrub.
+    let first = scratch.read_dir().unwrap().next().unwrap().unwrap().path();
+    let pid = child.id() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while first.exists() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    unsafe { libc::kill(pid, libc::SIGINT) };
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert!(!scratch.exists());
+}

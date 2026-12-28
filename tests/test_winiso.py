@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import textwrap
@@ -612,7 +613,7 @@ class TestWimCommands(unittest.TestCase):
         lines = winiso._wim_update_lines("/tmp/tuxutil-setup.ps1", ["/drv/net"], remove_onedrive=False)
         text = "\n".join(lines)
         self.assertNotIn("OneDrive", text)
-        self.assertIn("add /drv/net /Drivers/net", text)
+        self.assertIn("add --dereference /drv/net /Drivers/net", text)
 
     def test_commands_do_not_contain_password(self):
         secret = "p<q>&secret"
@@ -694,7 +695,32 @@ class TestWorkDirAndQuoting(unittest.TestCase):
 
     def test_driver_destination_with_space_is_quoted(self):
         lines = winiso._wim_update_lines("/s.ps1", ["/home/u/My Drivers"], False)
-        self.assertIn('add "/home/u/My Drivers" "/Drivers/My Drivers"', lines)
+        self.assertIn('add --dereference "/home/u/My Drivers" "/Drivers/My Drivers"', lines)
+
+    def test_a_driver_link_outside_the_folder_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            drivers = Path(folder) / "drivers"
+            drivers.mkdir()
+            outside = Path(folder) / "secret"
+            outside.write_text("nope")
+            (drivers / "link").symlink_to(outside)
+            with self.assertRaises(SystemExit) as caught:
+                winiso._require_driver_links_inside(str(drivers))
+            self.assertIn("points outside", str(caught.exception))
+            (drivers / "link").unlink()
+            (drivers / "inside").write_text("ok")
+            (drivers / "link").symlink_to(drivers / "inside")
+            winiso._require_driver_links_inside(str(drivers))
+
+    def test_driver_names_follow_the_kernel_path_for_link_dotdot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "here").mkdir()
+            (base / "evil" / "nested").mkdir(parents=True)
+            (base / "link").symlink_to(base / "evil" / "nested")
+            given = str(base / "link" / "..")
+            names = list(winiso._driver_names([os.path.realpath(given)]))
+            self.assertEqual(Path(names[0][1]).resolve(), (base / "evil").resolve())
 
 
 class TestLocaleDefaults(unittest.TestCase):
@@ -814,6 +840,42 @@ class TestValidation(unittest.TestCase):
                 os.chdir(old_cwd)
             self.assertIn("quotes are not supported", str(ctx.exception))
 
+    def test_driver_symlink_to_a_non_utf8_folder_is_rejected(self):
+        """A resolved driver path must stay the real folder, not a lossy rewrite."""
+        from tuxutil import system
+        with tempfile.TemporaryDirectory() as d:
+            iso = os.path.join(d, "in.iso")
+            open(iso, "wb").close()
+            out = os.path.join(d, "out.iso")
+            real = os.path.join(os.fsencode(d), b"drv-\xff")
+            os.mkdir(real)
+            link = os.path.join(d, "drivers")
+            os.symlink(real, link)
+            opts = winiso.BuildOptions(driver_dirs=[link])
+            with patch.object(system, "require_tools"), \
+                    patch.object(winiso, "_validate_iso"):
+                with self.assertRaises(SystemExit) as ctx:
+                    winiso.build_iso(iso, out, opts)
+            self.assertIn("path is not valid UTF-8", str(ctx.exception))
+            self.assertFalse(os.path.exists(out))
+
+    def test_driver_path_with_a_line_break_is_rejected(self):
+        """A newline in a driver path would start a second WIM update command."""
+        from tuxutil import system
+        with tempfile.TemporaryDirectory() as d:
+            iso = os.path.join(d, "in.iso")
+            open(iso, "wb").close()
+            out = os.path.join(d, "out.iso")
+            drivers = os.path.join(d, "drv\nmore")
+            os.makedirs(drivers)
+            opts = winiso.BuildOptions(driver_dirs=[drivers])
+            with patch.object(system, "require_tools"), \
+                    patch.object(winiso, "_validate_iso"):
+                with self.assertRaises(SystemExit) as ctx:
+                    winiso.build_iso(iso, out, opts)
+            self.assertIn("line breaks are not supported", str(ctx.exception))
+            self.assertFalse(os.path.exists(out))
+
     def test_work_dir_containing_a_quote_is_rejected_and_cleaned_up(self):
         """The setup-script path lives under the work dir; a quote there is unrepresentable."""
         from tuxutil import system
@@ -906,6 +968,34 @@ class TestAssertUnderLimit(unittest.TestCase):
                 winiso._assert_under_limit(tmp)
             self.assertIn("over 4GB", str(caught.exception))
             self.assertIn("big.wim", str(caught.exception))
+
+
+class TestGetEditionsCleanup(unittest.TestCase):
+    def test_info_installs_a_cleanup_handler(self):
+        seen = {}
+
+        def fake_run(*_args, **_kwargs):
+            seen["term"] = signal.getsignal(signal.SIGTERM)
+            return subprocess.CompletedProcess([], 1, "", "")
+
+        with tempfile.TemporaryDirectory() as cache, \
+                patch.dict(os.environ, {"XDG_CACHE_HOME": cache}), \
+                patch.object(winiso.system, "run", side_effect=fake_run):
+            with self.assertRaises(SystemExit):
+                winiso._get_editions("x.iso")
+        self.assertNotEqual(seen["term"], signal.SIG_DFL)
+        self.assertNotEqual(seen["term"], signal.SIG_IGN)
+
+    def test_ignored_hangup_stays_ignored(self):
+        old = signal.getsignal(signal.SIGHUP)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            previous = winiso._cleanup_on_signal()
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            winiso._restore_signals(previous)
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGHUP, old)
 
 
 if __name__ == "__main__":

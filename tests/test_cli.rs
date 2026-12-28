@@ -163,6 +163,52 @@ fn doctor_install_dry_run_prints_the_install_command() {
 }
 
 #[test]
+fn doctor_json_install_keeps_installer_output_off_stdout() {
+    let fx = Fixture::new("json-install");
+    fx.os_release("ID=debian\nPRETTY_NAME=\"Test Debian\"\n");
+    fx.stub("pkexec", "echo installer-output; echo installer-error >&2");
+    let out = Command::new(env!("CARGO_BIN_EXE_tuxutil"))
+        .args(["doctor", "--json", "--install"])
+        .env("PATH", &fx.dir)
+        .env("DISPLAY", ":0")
+        .env("TUXUTIL_RELEASES_URL", "http://127.0.0.1:1/")
+        .env("TUXUTIL_OS_RELEASE", fx.dir.join("os-release"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    serde_json::from_str::<serde_json::Value>(text.trim()).expect(&text);
+    assert!(!text.contains("installer-output"), "{text}");
+    let err = stderr(&out);
+    assert!(err.contains("installer-output"), "{err}");
+    assert!(err.contains("installer-error"), "{err}");
+}
+
+#[test]
+fn doctor_json_install_keeps_a_failed_installer_off_stdout() {
+    let fx = Fixture::new("json-install-fail");
+    fx.os_release("ID=debian\nPRETTY_NAME=\"Test Debian\"\n");
+    fx.stub("pkexec", "echo installer-output; exit 2");
+    let out = Command::new(env!("CARGO_BIN_EXE_tuxutil"))
+        .args(["doctor", "--json", "--install"])
+        .env("PATH", &fx.dir)
+        .env("DISPLAY", ":0")
+        .env("TUXUTIL_RELEASES_URL", "http://127.0.0.1:1/")
+        .env("TUXUTIL_OS_RELEASE", fx.dir.join("os-release"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let text = stdout(&out);
+    serde_json::from_str::<serde_json::Value>(text.trim()).expect(&text);
+    assert!(!text.contains("installer-output"), "{text}");
+    assert!(
+        stderr(&out).contains("installer-output"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn doctor_install_on_unknown_family_refuses() {
     let fx = Fixture::new("unknown");
     fx.os_release("ID=weirddistro\nPRETTY_NAME=\"Weird\"\n");

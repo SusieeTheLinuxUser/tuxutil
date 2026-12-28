@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -768,6 +769,19 @@ def _wim_quote(path: str) -> str:
     return path
 
 
+def _require_driver_links_inside(directory: str):
+    """--dereference would copy a link target from outside the chosen driver folder."""
+    root = os.path.realpath(directory)
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        for name in (*dirnames, *filenames):
+            path = os.path.join(dirpath, name)
+            if not os.path.islink(path):
+                continue
+            target = os.path.realpath(path)
+            if target != root and not target.startswith(root + os.sep):
+                raise SystemExit(f"Driver link points outside {directory}: {path}")
+
+
 def _wim_update_lines(script_path: str, driver_dirs: Optional[list], remove_onedrive: bool) -> list:
     """Update commands. Never deletes provisioned-app files under WindowsApps."""
     lines = []
@@ -776,7 +790,8 @@ def _wim_update_lines(script_path: str, driver_dirs: Optional[list], remove_oned
             lines.append(f"delete --force {path}")
     lines.append(f"add {_wim_quote(script_path)} /Windows/Setup/Scripts/tuxutil-setup.ps1")
     for name, directory in _driver_names(driver_dirs or []):
-        lines.append(f"add {_wim_quote(directory)} {_wim_quote('/Drivers/' + name)}")
+        # A linked file or folder would be a dead link in the image.
+        lines.append(f"add --dereference {_wim_quote(directory)} {_wim_quote('/Drivers/' + name)}")
     return lines
 
 
@@ -921,6 +936,7 @@ def _get_editions(iso_path: str) -> list:
     cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "tuxutil")
     os.makedirs(cache, exist_ok=True)
     dest = tempfile.mkdtemp(prefix="winiso-info-", dir=cache)  # not /tmp: often RAM, and this is ~8 GB
+    previous = _cleanup_on_signal()
     try:
         for name in ("sources/install.wim", "sources/install.esd"):
             result = system.run(
@@ -935,6 +951,7 @@ def _get_editions(iso_path: str) -> list:
             f"No install.wim or install.esd found in {iso_path}. Is this a Windows installation ISO?"
         )
     finally:
+        _restore_signals(previous)
         shutil.rmtree(dest, ignore_errors=True)
 
 
@@ -943,6 +960,26 @@ def _own_work_dir(work_dir: Optional[str], output_path: str) -> str:
     parent = os.path.abspath(work_dir) if work_dir else os.path.dirname(output_path)
     os.makedirs(parent, exist_ok=True)
     return tempfile.mkdtemp(prefix="tuxutil-winiso-", dir=parent)
+
+
+def _cleanup_on_signal():
+    """Turn SIGTERM/SIGHUP into SystemExit so the work dir (and autounattend) is removed."""
+    previous = {}
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        old = signal.getsignal(sig)
+        if old == signal.SIG_IGN:
+            continue
+        previous[sig] = signal.signal(sig, stop)
+    return previous
+
+
+def _restore_signals(previous):
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
 
 
 def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Optional[str] = None):
@@ -960,9 +997,20 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
         return
     system.require_tools(REQUIRED_TOOLS)
     _validate_iso(iso_path)
+    resolved_drivers = []
     for directory in opts.driver_dirs or []:
         if not os.path.isdir(directory):
             raise SystemExit(f"Driver directory not found: {directory}")
+        # Resolve first: link/.. is a different folder to the kernel than to abspath.
+        directory = os.path.realpath(directory)
+        _require_driver_links_inside(directory)
+        resolved_drivers.append(directory)
+        # The WIM update is UTF-8, so a resolved name with other bytes is refused
+        # instead of being rewritten to a different folder.
+        try:
+            directory.encode("utf-8")
+        except UnicodeEncodeError:
+            raise SystemExit(f"path is not valid UTF-8: {directory}")
         # _wim_quote cannot represent a literal quote in a WIM update path;
         # reject it here instead of sending wimlib a different directory.
         # Check the absolute path as well: a relative path gains a quote from
@@ -970,6 +1018,10 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
         if '"' in os.path.abspath(directory):
             raise SystemExit(f"Driver directory path cannot be used in a WIM update "
                              f"(quotes are not supported): {directory}")
+        if "\n" in directory or "\r" in directory:
+            raise SystemExit(f"Driver directory path cannot be used in a WIM update "
+                             f"(line breaks are not supported): {directory}")
+    opts.driver_dirs = resolved_drivers
     if opts.compression not in ("solid", "lzx", "none"):
         raise SystemExit(f"Unknown compression: {opts.compression}")
 
@@ -977,6 +1029,7 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
     os.makedirs(parent, exist_ok=True)
     work_dir = _own_work_dir(work_dir, output_path)
     extract_dir = os.path.join(work_dir, "extract")
+    previous = _cleanup_on_signal()
 
     try:
         # The setup-script path lives under the work dir, so a quote in
@@ -984,6 +1037,9 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
         if '"' in work_dir:
             raise SystemExit(f"Work directory path cannot be used in a WIM update "
                              f"(quotes are not supported): {work_dir}")
+        if "\n" in work_dir or "\r" in work_dir:
+            raise SystemExit(f"Work directory path cannot be used in a WIM update "
+                             f"(line breaks are not supported): {work_dir}")
         # Copying a folder into itself goes on until the disk is full.
         for directory in opts.driver_dirs or []:
             if os.path.realpath(work_dir).startswith(os.path.join(os.path.realpath(directory), "")):
@@ -994,6 +1050,8 @@ def build_iso(iso_path: str, output_path: str, opts: BuildOptions, work_dir: Opt
     except BaseException:
         shutil.rmtree(work_dir, ignore_errors=True)
         raise
+    finally:
+        _restore_signals(previous)
 
 
 def _write_answer_file(folder, text):

@@ -166,8 +166,10 @@ fn reexec_status(code: i32, cmd: Vec<String>) -> Result<i32, CliErr> {
 /// The namespace job's pid, so a Ctrl+C handler can stop that process group.
 static NAMESPACE_PID: AtomicI32 = AtomicI32::new(0);
 static NAMESPACE_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static NAMESPACE_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-extern "C" fn on_namespace_interrupt(_sig: i32) {
+extern "C" fn on_namespace_interrupt(sig: i32) {
+    NAMESPACE_SIGNAL.store(sig, Ordering::Relaxed);
     NAMESPACE_INTERRUPTED.store(true, Ordering::Relaxed);
     // Negative pid: the job was started in its own process group.
     if let Some(group) = interrupt_target(NAMESPACE_PID.load(Ordering::Relaxed)) {
@@ -191,11 +193,12 @@ struct JobStatus {
     interrupted: bool,
 }
 
-/// Ctrl+C exits 130 after the job has been reaped. Any other status is the child's.
+/// An interrupt exits 128 plus the signal after the job has been reaped.
 fn job_status(interrupted: bool, child_code: i32) -> JobStatus {
     if interrupted {
+        let sig = NAMESPACE_SIGNAL.load(Ordering::Relaxed);
         JobStatus {
-            code: 130,
+            code: if sig > 0 { 128 + sig } else { 130 },
             interrupted: true,
         }
     } else {
@@ -206,29 +209,67 @@ fn job_status(interrupted: bool, child_code: i32) -> JobStatus {
     }
 }
 
-fn arm_namespace_interrupt(pid: i32) -> Option<libc::sigaction> {
+fn arm_namespace_interrupt(pid: i32) -> Option<[libc::sigaction; 3]> {
     NAMESPACE_INTERRUPTED.store(false, Ordering::Relaxed);
+    NAMESPACE_SIGNAL.store(0, Ordering::Relaxed);
     NAMESPACE_PID.store(pid, Ordering::Relaxed);
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = on_namespace_interrupt as *const () as libc::sighandler_t;
         action.sa_flags = 0;
         libc::sigemptyset(&mut action.sa_mask);
-        let mut previous: libc::sigaction = std::mem::zeroed();
-        if libc::sigaction(libc::SIGINT, &action, &mut previous) == 0 {
-            Some(previous)
-        } else {
-            NAMESPACE_PID.store(0, Ordering::Relaxed);
-            None
+        let mut previous: [libc::sigaction; 3] = std::mem::zeroed();
+        // SIGHUP: the terminal was closed. SIGTERM: the GUI used to send this.
+        for (slot, sig) in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
+            .into_iter()
+            .enumerate()
+        {
+            // Stay immune when started that way (nohup, a script's background job).
+            if libc::sigaction(sig, std::ptr::null(), &mut previous[slot]) != 0 {
+                NAMESPACE_PID.store(0, Ordering::Relaxed);
+                return None;
+            }
+            if previous[slot].sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
+            if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
+                NAMESPACE_PID.store(0, Ordering::Relaxed);
+                return None;
+            }
         }
+        Some(previous)
     }
 }
 
-fn disarm_namespace_interrupt(previous: Option<libc::sigaction>) {
+fn block_namespace_signals() -> libc::sigset_t {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGHUP);
+        let mut previous: libc::sigset_t = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut previous);
+        previous
+    }
+}
+
+fn restore_namespace_signals(previous: libc::sigset_t) {
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+    }
+}
+
+fn disarm_namespace_interrupt(previous: Option<[libc::sigaction; 3]>) {
     NAMESPACE_PID.store(0, Ordering::Relaxed);
     if let Some(previous) = previous {
         unsafe {
-            libc::sigaction(libc::SIGINT, &previous, std::ptr::null_mut());
+            for (slot, sig) in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
+                .into_iter()
+                .enumerate()
+            {
+                libc::sigaction(sig, &previous[slot], std::ptr::null_mut());
+            }
         }
     }
 }
@@ -253,12 +294,18 @@ fn run_namespace(cmd: &[String], extra_env: &[(&str, &str)]) -> Result<JobStatus
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    // Hold cancel signals until the child pid is armed, then let the child
+    // start with the previous mask so Cancel can still stop it.
+    let previous_mask = block_namespace_signals();
+    system::reset_sigmask(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            restore_namespace_signals(previous_mask);
             return Err(CliErr::Run(system::RunError::NotFound(cmd[0].clone())));
         }
         Err(_) => {
+            restore_namespace_signals(previous_mask);
             return Err(CliErr::Run(system::RunError::Failed {
                 code: 1,
                 cmd: cmd.to_vec(),
@@ -266,6 +313,7 @@ fn run_namespace(cmd: &[String], extra_env: &[(&str, &str)]) -> Result<JobStatus
         }
     };
     let armed = arm_namespace_interrupt(child.id() as i32);
+    restore_namespace_signals(previous_mask);
     let status = child.wait();
     disarm_namespace_interrupt(armed);
     let interrupted = NAMESPACE_INTERRUPTED.swap(false, Ordering::Relaxed);
@@ -567,12 +615,17 @@ pub fn cmd_build(args: &BuildCli) -> Result<i32, CliErr> {
             Ok((status, cmd))
         })();
         if std::env::var("TUXUTIL_LINUXISO_KEEP").ok().as_deref() != Some("1") {
+            // The worker is gone. A second Ctrl+C or closing the window after
+            // Cancel must not interrupt cleanup. This CLI exits right after it.
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                unsafe { libc::signal(sig, libc::SIG_IGN) };
+            }
             scrub(&scratch);
         }
         return match outcome {
             Ok((status, _)) if status.interrupted => {
                 eprintln!("Interrupted.");
-                Ok(130)
+                Ok(status.code)
             }
             Ok((status, cmd)) => reexec_status(status.code, cmd),
             Err(err) => Err(err),
@@ -1773,35 +1826,50 @@ fn separator_at(body: &str) -> Option<usize> {
     let mut i = 0;
     let mut single = false;
     let mut double = false;
+    // Escaped whitespace is part of the token, so `--` after `\ ` is not a separator.
+    let mut boundary = true;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
+        // Inside single quotes GRUB keeps a backslash literal, so the next quote still closes.
+        if !single && b == b'\\' && i + 1 < bytes.len() {
+            boundary = false;
             i += 2;
             continue;
         }
         if !double && b == b'\'' {
             single = !single;
+            boundary = false;
             i += 1;
             continue;
         }
         if !single && b == b'"' {
             double = !double;
+            boundary = false;
             i += 1;
             continue;
         }
-        if !single && !double {
-            let boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
-            if boundary && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-                let mut end = i + 2;
-                if end < bytes.len() && bytes[end] == b'-' {
-                    end += 1;
-                }
-                let fourth = end < bytes.len() && bytes[end] == b'-';
-                if !fourth && (end == bytes.len() || bytes[end].is_ascii_whitespace()) {
-                    return Some(i);
-                }
+        if !single && !double && b.is_ascii_whitespace() {
+            boundary = true;
+            i += 1;
+            continue;
+        }
+        if !single
+            && !double
+            && boundary
+            && i + 1 < bytes.len()
+            && bytes[i] == b'-'
+            && bytes[i + 1] == b'-'
+        {
+            let mut end = i + 2;
+            if end < bytes.len() && bytes[end] == b'-' {
+                end += 1;
+            }
+            let fourth = end < bytes.len() && bytes[end] == b'-';
+            if !fourth && (end == bytes.len() || bytes[end].is_ascii_whitespace()) {
+                return Some(i);
             }
         }
+        boundary = false;
         i += 1;
     }
     None
@@ -4023,6 +4091,8 @@ fn metadata_and_boot_with(
 fn signature_deletes(paths: &[String], mapped: &[(String, PathBuf)], primary: &str) -> Vec<String> {
     let mut changed_keys: HashSet<String> = mapped.iter().map(|(key, _)| key.clone()).collect();
     changed_keys.insert(primary.to_string());
+    // The rewritten manifest is mapped only after this, so its signatures would otherwise stay.
+    changed_keys.insert("/md5sum.txt".into());
     stale_signature_paths(paths, &changed_keys)
         .into_iter()
         .filter(|path| !mapped.iter().any(|(key, _)| key == path))
@@ -4364,8 +4434,12 @@ mod tests {
         assert_eq!(set_timeout("set timeout=5\n", 0, "grub"), "set timeout=0\n");
         assert_eq!(fat_timeout("::/EFI/BOOT/grub.cfg", Some(5)), Some(5));
         assert_eq!(fat_timeout("::/README.txt", Some(5)), None);
+        NAMESPACE_SIGNAL.store(libc::SIGINT, Ordering::Relaxed);
         let stopped = job_status(true, 0);
         assert!(stopped.interrupted && stopped.code == 130);
+        NAMESPACE_SIGNAL.store(libc::SIGTERM, Ordering::Relaxed);
+        let terminated = job_status(true, 0);
+        assert!(terminated.interrupted && terminated.code == 143);
         let finished = job_status(false, 7);
         assert!(!finished.interrupted && finished.code == 7);
         assert_eq!(interrupt_target(0), None);
@@ -4629,6 +4703,18 @@ mod tests {
         assert_eq!(
             append_cmdline("quiet --", &args_of(&["a=1"])),
             "quiet a=1 --"
+        );
+        assert_eq!(
+            append_cmdline("foo='x\\' --", &args_of(&["debug"])),
+            "foo='x\\' debug --"
+        );
+        assert_eq!(
+            append_cmdline("foo='x\\'\\ -- quiet", &args_of(&["debug"])),
+            "foo='x\\'\\ -- quiet debug"
+        );
+        assert_eq!(
+            append_cmdline("foo\\ -- quiet", &args_of(&["debug"])),
+            "foo\\ -- quiet debug"
         );
         assert_eq!(append_cmdline("quiet", &args_of(&["a=1"])), "quiet a=1");
         assert_eq!(
@@ -5327,6 +5413,12 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
         symlink(&outside, root.join("dev")).unwrap();
         assert!(require_inside(&root, &root.join("dev")).is_err());
         assert!(require_inside(&root, &root.join("proc")).is_ok());
+        let deletes = signature_deletes(
+            &["/md5sum.txt.sig".into(), "/md5sum.txt".into()],
+            &[],
+            "/casper/filesystem.squashfs",
+        );
+        assert_eq!(deletes, vec!["/md5sum.txt.sig".to_string()]);
 
         assert!(!appended_range_fits(100, 0, 0));
         assert!(!appended_range_fits(100, 90, 20));

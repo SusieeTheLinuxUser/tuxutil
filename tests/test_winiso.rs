@@ -428,6 +428,61 @@ fn driver_dir_with_a_quote_is_rejected_before_extraction() {
 }
 
 #[test]
+fn driver_symlink_to_a_quoted_folder_is_rejected_before_extraction() {
+    let fx = Fixture::new("linkquote");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    let quoted = fx.dir.join("Net\"Drivers");
+    let link = fx.dir.join("drivers");
+    std::fs::create_dir_all(&quoted).unwrap();
+    std::os::unix::fs::symlink(&quoted, &link).unwrap();
+    std::fs::write(&iso, b"windows").unwrap();
+    let out = fx.run_tools(&[
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+        "--drivers",
+        link.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("quotes are not supported"), "{err}");
+    assert!(!out_iso.exists());
+}
+
+#[test]
+fn driver_symlink_to_a_non_utf8_folder_is_rejected_before_extraction() {
+    use std::os::unix::ffi::OsStringExt;
+    let fx = Fixture::new("utf8drv");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    let real = fx
+        .dir
+        .join(std::ffi::OsString::from_vec(b"drv-\xff".to_vec()));
+    let link = fx.dir.join("drivers");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    std::fs::write(&iso, b"windows").unwrap();
+    let out = fx.run_tools(&[
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+        "--drivers",
+        link.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("path is not valid UTF-8"), "{err}");
+    assert!(!out_iso.exists());
+}
+
+#[test]
 fn relative_driver_path_with_a_quote_in_cwd_is_rejected() {
     let fx = Fixture::new("cwdquote");
     tool_stubs(&fx);
@@ -458,6 +513,30 @@ fn relative_driver_path_with_a_quote_in_cwd_is_rejected() {
         "{}",
         stderr(&out)
     );
+    assert!(!out_iso.exists());
+}
+
+#[test]
+fn driver_dir_with_a_line_break_is_rejected_before_extraction() {
+    let fx = Fixture::new("nlpath");
+    tool_stubs(&fx);
+    let iso = fx.dir.join("in.iso");
+    let out_iso = fx.dir.join("out.iso");
+    let drivers = fx.dir.join("drv\nmore");
+    std::fs::create_dir_all(&drivers).unwrap();
+    std::fs::write(&iso, b"windows").unwrap();
+    let out = fx.run_tools(&[
+        "winiso",
+        "build",
+        iso.to_str().unwrap(),
+        "-o",
+        out_iso.to_str().unwrap(),
+        "--drivers",
+        drivers.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("line breaks are not supported"), "{err}");
     assert!(!out_iso.exists());
 }
 

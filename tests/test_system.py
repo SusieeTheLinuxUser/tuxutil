@@ -1,6 +1,8 @@
 import io
+import json
 import os
 import shlex
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -215,6 +217,64 @@ class AsRootTest(unittest.TestCase):
             self.assertEqual(self._as_root(1000, {}, {}), ["cmd", "--flag"])
         finally:
             system.DRY_RUN = False
+
+
+    def test_query_replaces_invalid_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "bad"
+            script.write_text("#!/bin/sh\nprintf '\\377\\n'\n")
+            script.chmod(0o755)
+            got = system.query([str(script)])
+            self.assertEqual(got.returncode, 0)
+            self.assertIn("\ufffd", got.stdout)
+
+    def _doctor_json_install(self, stub_body):
+        status = {"version": "0", "latest": None, "update_available": False, "update_url": ""}
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "install"
+            stub.write_text("#!/bin/sh\n" + stub_body)
+            stub.chmod(0o755)
+            err_path = Path(tmp) / "stderr"
+            with err_path.open("w") as err, \
+                    mock.patch.object(system, "missing_tools", return_value=["7z"]), \
+                    mock.patch.object(system, "detect", return_value=system.Distro("arch", "Arch", "arch")), \
+                    mock.patch.object(cli.selfupdate, "status", return_value=status), \
+                    mock.patch.object(system, "as_root", return_value=[str(stub)]), \
+                    redirect_stdout(stdout), redirect_stderr(err):
+                code = cli.main(["doctor", "--json", "--install"])
+            return code, stdout.getvalue(), err_path.read_text()
+
+    def test_doctor_json_install_still_installs(self):
+        code, out, err = self._doctor_json_install("echo installer-output\n")
+        self.assertEqual(code, 0)
+        json.loads(out)
+        self.assertNotIn("installer-output", out)
+        self.assertIn("installer-output", err)
+
+    def test_cli_keeps_ignored_sigint_except_for_the_window(self):
+        old = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            with mock.patch.object(system, "missing_tools", return_value=[]), \
+                    mock.patch.object(system, "detect", return_value=system.Distro("arch", "Arch", "arch")), \
+                    mock.patch.object(cli.selfupdate, "status", return_value={
+                        "version": "0", "latest": None, "update_available": False, "update_url": ""}), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["doctor"]), 0)
+            self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+            with mock.patch.object(cli.gui, "cmd_gui", return_value=0):
+                self.assertEqual(cli.main(["gui"]), 0)
+            self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_DFL)
+        finally:
+            signal.signal(signal.SIGINT, old)
+
+    def test_doctor_json_install_keeps_a_failed_installer_off_stdout(self):
+        code, out, err = self._doctor_json_install("echo installer-output\nexit 2\n")
+        self.assertEqual(code, 2)
+        json.loads(out)
+        self.assertNotIn("installer-output", out)
+        self.assertIn("installer-output", err)
 
 
 if __name__ == "__main__":

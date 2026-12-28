@@ -40,6 +40,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(self.sums)
             return
+        if self.path == "/unasked-partial":
+            # A 206 to a request that asked for the whole file.
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes 0-49/{len(DATA)}")
+            self.send_header("Content-Length", "50")
+            self.end_headers()
+            self.wfile.write(DATA[:50])
+            return
         if self.path == "/unknown-total":
             # 206 with an unknown total and a body cut short; HTTP/1.0 closes after the response.
             start = int(self.headers["Range"].split("=", 1)[1].split("-", 1)[0])
@@ -154,6 +162,15 @@ class IsoDownloadTests(unittest.TestCase):
             self.assertEqual(self.run_download(self.base + "/stale.iso", folder,
                                                sha256=hashlib.sha256(DATA).hexdigest()), 0)
             self.assertEqual((folder / "stale.iso").read_bytes(), DATA)
+
+    def test_a_partial_answer_to_a_full_request_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(self.run_download(self.base + "/unasked-partial", folder), 1)
+            self.assertIn("part of the file", err.getvalue())
+            self.assertFalse((folder / "unasked-partial").exists())
 
     def test_unknown_range_total_still_refuses_a_truncated_body(self):
         """A 206 with `Content-Range: bytes N-M/*` names its last byte; a short body is not whole."""

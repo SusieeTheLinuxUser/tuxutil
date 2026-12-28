@@ -3,8 +3,10 @@ import argparse
 import json
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+from contextlib import redirect_stdout
 
 from . import __version__, apps, flash, gui, isodl, linuxiso, selfupdate, system, tweaks, winiso
 
@@ -18,15 +20,22 @@ def cmd_doctor(args):
             "id": distro.id, "name": distro.name, "family": distro.family,
             "missing": missing, "tuxutil": tux,
         }))
-        return 0
-    print(f"Distro: {distro.name} (family: {distro.family})")
-    print("Missing tools: " + (", ".join(missing) or "none"))
-    print(selfupdate.describe(tux))
+    else:
+        print(f"Distro: {distro.name} (family: {distro.family})")
+        print("Missing tools: " + (", ".join(missing) or "none"))
+        print(selfupdate.describe(tux))
     if args.install and missing:
         if distro.family not in system.INSTALL_CMD:
             raise SystemExit(f"Don't know how to install packages on family '{distro.family}'.")
         pkgs = sorted({system.tool_package(t, distro.family) for t in missing})
-        system.run(system.as_root([*system.INSTALL_CMD[distro.family], *pkgs]))
+        cmd = system.as_root([*system.INSTALL_CMD[distro.family], *pkgs])
+        if args.json:
+            # JSON is already on stdout. redirect_stdout moves the `$ cmd` echo;
+            # the child inherits the process stdout fd, so point that at stderr too.
+            with redirect_stdout(sys.stderr):
+                system.run(cmd, stdout=sys.stderr)
+        else:
+            system.run(cmd)
     return 0
 
 
@@ -67,6 +76,10 @@ def main(argv=None):
     system.DRY_RUN = args.dry_run
     if not args.command:  # like winutil: no arguments opens the GUI
         args = parser.parse_args(["gui"])
+    # Only the window needs this: its jobs inherit SIGINT, and Cancel sends that.
+    # A background CLI job must keep ignoring Ctrl+C, as the shell set it.
+    if args.command == "gui" and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     try:
         return args.func(args) or 0
     except KeyboardInterrupt:

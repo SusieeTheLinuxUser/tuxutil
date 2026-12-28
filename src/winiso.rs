@@ -1293,7 +1293,60 @@ fn base_name(directory: &str) -> String {
         .to_string()
 }
 
-fn driver_names(driver_dirs: &[String]) -> Vec<(String, String)> {
+/// `--dereference` would copy a link target from outside the chosen driver folder.
+fn require_driver_links_inside(directory: &Path) -> Result<(), CliErr> {
+    let root = std::fs::canonicalize(directory).map_err(|e| {
+        die(format!(
+            "Driver directory not found: {}: {e}",
+            directory.display()
+        ))
+    })?;
+    fn walk(path: &Path, root: &Path, directory: &Path) -> Result<(), CliErr> {
+        let entries = std::fs::read_dir(path).map_err(|e| {
+            die(format!(
+                "Driver directory not found: {}: {e}",
+                directory.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                die(format!(
+                    "Driver directory not found: {}: {e}",
+                    directory.display()
+                ))
+            })?;
+            let p = entry.path();
+            let meta = std::fs::symlink_metadata(&p).map_err(|e| {
+                die(format!(
+                    "Driver directory not found: {}: {e}",
+                    directory.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::canonicalize(&p).map_err(|_| {
+                    die(format!(
+                        "Driver link points outside {}: {}",
+                        directory.display(),
+                        p.display()
+                    ))
+                })?;
+                if !target.starts_with(root) {
+                    return Err(die(format!(
+                        "Driver link points outside {}: {}",
+                        directory.display(),
+                        p.display()
+                    )));
+                }
+            } else if meta.is_dir() {
+                walk(&p, root, directory)?;
+            }
+        }
+        Ok(())
+    }
+    walk(directory, &root, directory)
+}
+
+fn driver_names(driver_dirs: &[String]) -> Result<Vec<(String, String)>, CliErr> {
     let mut used = std::collections::HashSet::new();
     let mut out = Vec::new();
     for directory in driver_dirs {
@@ -1305,17 +1358,18 @@ fn driver_names(driver_dirs: &[String]) -> Vec<(String, String)> {
             n += 1;
         }
         used.insert(name.to_lowercase());
-        let absolute = abs_path(directory);
-        out.push((name, absolute.to_string_lossy().into_owned()));
+        // Same folder the kernel opens for link/.., not the string-normalized path.
+        let absolute = std::fs::canonicalize(directory).unwrap_or_else(|_| abs_path(directory));
+        out.push((name, path_str(&absolute)?));
     }
-    out
+    Ok(out)
 }
 
 fn wim_update_lines(
     script_path: &str,
     driver_dirs: &[String],
     remove_onedrive: bool,
-) -> Vec<String> {
+) -> Result<Vec<String>, CliErr> {
     let mut lines = Vec::new();
     if remove_onedrive {
         for path in ONEDRIVE_SETUP {
@@ -1326,7 +1380,7 @@ fn wim_update_lines(
         "add {} /Windows/Setup/Scripts/tuxutil-setup.ps1",
         wim_quote(script_path)
     ));
-    for (name, directory) in driver_names(driver_dirs) {
+    for (name, directory) in driver_names(driver_dirs)? {
         lines.push(format!(
             // A linked file or folder would be a dead link in the image.
             "add --dereference {} {}",
@@ -1334,7 +1388,7 @@ fn wim_update_lines(
             wim_quote(&format!("/Drivers/{name}"))
         ));
     }
-    lines
+    Ok(lines)
 }
 
 pub fn choose_boot_files(root: &Path) -> Result<(PathBuf, PathBuf, String), String> {
@@ -1568,7 +1622,7 @@ fn stage_winpe_drivers(extract_dir: &Path, driver_dirs: &[String]) -> Result<(),
     }
     let dest_root = extract_dir.join("$WinPEDriver$");
     std::fs::create_dir_all(&dest_root).map_err(io_err)?;
-    for (name, directory) in driver_names(driver_dirs) {
+    for (name, directory) in driver_names(driver_dirs)? {
         copy_dir(Path::new(&directory), &dest_root.join(name))?;
     }
     Ok(())
@@ -1817,14 +1871,32 @@ pub fn build_iso(
         if !Path::new(directory).is_dir() {
             return Err(die(format!("Driver directory not found: {directory}")));
         }
+        // Resolve first: link/.. is a different folder to the kernel than to abs_path.
+        let resolved = std::fs::canonicalize(directory)
+            .map_err(|e| die(format!("Driver directory not found: {directory}: {e}")))?;
+        require_driver_links_inside(&resolved)?;
         // wim_quote cannot represent a literal quote in a WIM update path;
         // reject it here instead of sending wimlib a different directory.
         // Check the absolute path as well: a relative path gains a quote from
         // the current directory when that contains one.
+        // The WIM update file is UTF-8, so a resolved name with other bytes is refused
+        // instead of being rewritten to a different folder.
+        let resolved_s = path_str(&resolved)?;
         let absolute = abs_path(directory);
-        if directory.contains('"') || absolute.to_string_lossy().contains('"') {
+        if directory.contains('"')
+            || absolute.to_string_lossy().contains('"')
+            || resolved_s.contains('"')
+        {
             return Err(die(format!(
                 "Driver directory path cannot be used in a WIM update (quotes are not supported): {directory}"
+            )));
+        }
+        if directory.contains(['\n', '\r'])
+            || absolute.to_string_lossy().contains(['\n', '\r'])
+            || resolved_s.contains(['\n', '\r'])
+        {
+            return Err(die(format!(
+                "Driver directory path cannot be used in a WIM update (line breaks are not supported): {directory}"
             )));
         }
     }
@@ -1841,6 +1913,12 @@ pub fn build_iso(
         if work.to_string_lossy().contains('"') {
             return Err(die(format!(
                 "Work directory path cannot be used in a WIM update (quotes are not supported): {}",
+                work.display()
+            )));
+        }
+        if work.to_string_lossy().contains(['\n', '\r']) {
+            return Err(die(format!(
+                "Work directory path cannot be used in a WIM update (line breaks are not supported): {}",
                 work.display()
             )));
         }
@@ -1959,7 +2037,7 @@ fn do_build(
         &path_str(&script_path)?,
         opts.driver_dirs.as_deref().unwrap_or(&[]),
         opts.remove_onedrive,
-    );
+    )?;
     let update_text = joined(&update_lines);
     win_run(
         &argv(&["wimlib-imagex", "update", &path_str(&new_wim)?]),
@@ -3123,15 +3201,16 @@ Default Language:       en-US
         assert!(none.iter().any(|a| a == "--compress=none"));
         assert!(wim_export_argv("a", 1, "b", "xz").is_err());
 
-        let lines = wim_update_lines("/tmp/tuxutil-setup.ps1", &[], true);
+        let lines = wim_update_lines("/tmp/tuxutil-setup.ps1", &[], true).unwrap();
         let text = lines.join("\n");
         assert!(text.contains("delete --force /Windows/System32/OneDriveSetup.exe"));
         assert!(
             text.contains("add /tmp/tuxutil-setup.ps1 /Windows/Setup/Scripts/tuxutil-setup.ps1")
         );
         assert!(!text.contains("WindowsApps"));
-        let kept =
-            wim_update_lines("/tmp/tuxutil-setup.ps1", &["/drv/net".into()], false).join("\n");
+        let kept = wim_update_lines("/tmp/tuxutil-setup.ps1", &["/drv/net".into()], false)
+            .unwrap()
+            .join("\n");
         assert!(!kept.contains("OneDrive"));
         assert!(kept.contains("add --dereference /drv/net /Drivers/net"));
         let secret = "p<q>&secret";
@@ -3140,7 +3219,7 @@ Default Language:       en-US
             .join(" ")
             + &argv.join(" ");
         assert!(!joined.contains(secret));
-        let quoted = wim_update_lines("/s.ps1", &["/home/u/My Drivers".into()], false);
+        let quoted = wim_update_lines("/s.ps1", &["/home/u/My Drivers".into()], false).unwrap();
         assert!(
             quoted
                 .iter()
@@ -3251,6 +3330,26 @@ Default Language:       en-US
             panic!("message")
         };
         assert!(missing.contains("ISO not found"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_driver_link_outside_the_folder_is_refused() {
+        let folder = std::env::temp_dir().join(format!("tuxutil-winiso-drv-{}", uniq()));
+        let drivers = folder.join("drivers");
+        std::fs::create_dir_all(&drivers).unwrap();
+        let outside = folder.join("secret");
+        std::fs::write(&outside, b"nope").unwrap();
+        std::os::unix::fs::symlink(&outside, drivers.join("link")).unwrap();
+        let err = require_driver_links_inside(&drivers).unwrap_err();
+        let CliErr::Msg(text) = err else {
+            panic!("message")
+        };
+        assert!(text.contains("points outside"), "{text}");
+        std::fs::remove_file(drivers.join("link")).unwrap();
+        std::fs::write(drivers.join("inside"), b"ok").unwrap();
+        std::os::unix::fs::symlink(drivers.join("inside"), drivers.join("link")).unwrap();
+        require_driver_links_inside(&drivers).unwrap();
         let _ = std::fs::remove_dir_all(&folder);
     }
 

@@ -1,6 +1,10 @@
 import json
 import os
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -77,6 +81,7 @@ class DetectTest(unittest.TestCase):
         self.assertFalse(linuxiso.describe(paths, image_kind="nested")["supported"])
         self.assertFalse(linuxiso.describe(paths, image_kind="unchecked")["supported"])
         self.assertTrue(linuxiso.describe(paths, image_kind="squashfs")["supported"])
+        self.assertFalse(linuxiso.describe(paths, image_kind="unknown")["supported"])
 
     def test_primary_kind_lists_inside_fedora_squashfs(self):
         paths = ["/LiveOS/squashfs.img"]
@@ -133,12 +138,16 @@ class BootTextTest(unittest.TestCase):
 
     def test_compression_level_line_is_not_the_compressor(self):
         report = "Compression zstd\n\tcompression-level 19\nBlock size 131072\n"
-        with patch.object(linuxiso.subprocess, "run", return_value=SimpleNamespace(stdout=report)):
+        with patch.object(linuxiso.subprocess, "run", return_value=SimpleNamespace(stdout=report, returncode=0)):
             self.assertEqual(linuxiso._squash_info("x"), ("zstd", "131072"))
+        with patch.object(linuxiso.subprocess, "run", return_value=SimpleNamespace(stdout="Compression lz4\n", returncode=0)):
+            self.assertEqual(linuxiso._squash_info("x")[0], "lz4")
 
     def test_label_rewrite(self):
         out = linuxiso.patch_boot_text("root=live:CDLABEL=OLD\n", old_label="OLD", new_label="NEW")
         self.assertEqual(out, "root=live:CDLABEL=NEW\n")
+        kept = linuxiso.patch_boot_text("root=live:CDLABEL=OLDER\n", old_label="OLD", new_label="NEW")
+        self.assertEqual(kept, "root=live:CDLABEL=OLDER\n")
 
 
 class MisoTest(unittest.TestCase):
@@ -206,6 +215,16 @@ class CmdlineTest(unittest.TestCase):
         self.assertEqual(linuxiso._append_cmdline("--- quiet", ["a=1"]), "a=1 --- quiet")
         self.assertEqual(linuxiso._append_cmdline("quiet --", ["a=1"]), "quiet a=1 --")
         self.assertEqual(linuxiso._append_cmdline("quiet", ["a=1"]), "quiet a=1")
+        self.assertEqual(linuxiso._append_cmdline('quiet test="a -- b"', ["a=1"]),
+                         'quiet test="a -- b" a=1')
+        self.assertEqual(linuxiso._append_cmdline("quiet -- splash", ["splash"]),
+                         "quiet splash -- splash")
+        self.assertEqual(linuxiso._append_cmdline("foo='x\\' --", ["debug"]),
+                         "foo='x\\' debug --")
+        self.assertEqual(linuxiso._append_cmdline("foo='x\\'\\ -- quiet", ["debug"]),
+                         "foo='x\\'\\ -- quiet debug")
+        self.assertEqual(linuxiso._append_cmdline("foo\\ -- quiet", ["debug"]),
+                         "foo\\ -- quiet debug")
 
 
 class FirstBootTest(unittest.TestCase):
@@ -318,6 +337,9 @@ class IsoMetadataTest(unittest.TestCase):
         old = "aaa  ./casper/filesystem.squashfs\nbbb  ./boot/grub/grub.cfg\n"
         new = linuxiso.update_md5sum(old, {"/casper/filesystem.squashfs": "ccc"})
         self.assertEqual(new, "ccc  ./casper/filesystem.squashfs\nbbb  ./boot/grub/grub.cfg\n")
+        binary = linuxiso.update_md5sum("aaa *./casper/filesystem.squashfs\n",
+                                        {"/casper/filesystem.squashfs": "ccc"})
+        self.assertEqual(binary, "ccc *./casper/filesystem.squashfs\n")
 
     def test_md5sum_line_without_a_filename_is_skipped(self):
         # A truncated md5sum.txt (a digest with no file name) must not crash the build.
@@ -333,7 +355,7 @@ class IsoMetadataTest(unittest.TestCase):
             packed.write_bytes(b"new")
             args = SimpleNamespace(kernel_arg=[], label="", default_timeout=None, hostname="")
             with patch.object(linuxiso, "extract_file", side_effect=SystemExit), \
-                    patch.object(linuxiso, "_read_small", return_value=old):
+                    patch.object(linuxiso, "_read_manifest", return_value=old):
                 deletes, mapped = linuxiso._metadata_and_boot(
                     "x.iso", ["/md5sum.txt", squash, squash + ".gpg"], Path(tmp),
                     {"squashfs": squash}, "", args, Path(tmp), {squash: packed})
@@ -606,12 +628,196 @@ class CmdBuildValidationTest(unittest.TestCase):
                 linuxiso.cmd_build(self.args(label=label))
             self.assertIn("no spaces", str(ctx.exception))
 
+    def test_guest_policy_and_family_stay_inside_the_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            (root / "usr/sbin").mkdir(parents=True)
+            policy = root / "usr/sbin/policy-rc.d"
+            policy.write_text("guest policy\n")
+            backup = linuxiso._backup_policy(root)
+            blocker = linuxiso._inside(root, "usr/sbin/policy-rc.d")
+            blocker.write_text("#!/bin/sh\nexit 101\n")
+            linuxiso._restore_policy(root, backup)
+            self.assertEqual(policy.read_text(), "guest policy\n")
+
+            escaped = Path(tmp) / "escaped"
+            (escaped / "usr").mkdir(parents=True)
+            host = Path(tmp) / "host-sbin"
+            host.mkdir()
+            (host / "policy-rc.d").write_text("host policy\n")
+            (escaped / "usr/sbin").symlink_to(host)
+            with self.assertRaises(SystemExit):
+                linuxiso._require_policy_parent(escaped)
+            self.assertEqual((host / "policy-rc.d").read_text(), "host policy\n")
+
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (root / "dev").symlink_to(outside)
+            with self.assertRaises(SystemExit):
+                linuxiso._require_inside(root, root / "dev")
+
+            # Host PATH must not pick the family when the guest names none.
+            self.assertEqual(linuxiso._package_family(root, Path(tmp)), "unknown")
+            (root / "usr/bin").mkdir(parents=True)
+            (root / "usr/bin/pacman").write_text("")
+            self.assertEqual(linuxiso._package_family(root, Path(tmp)), "arch")
+
     def test_spaces_in_kernel_args_and_a_plain_label_are_allowed(self):
         # Past the label checks the build stops at the (patched) tool check.
         with patch.object(linuxiso.system, "require_tools", side_effect=SystemExit("stop-here")):
             with self.assertRaises(SystemExit) as ctx:
                 linuxiso.cmd_build(self.args(label="My_Linux-1.0", kernel_arg=["console=ttyS0 quiet splash"]))
         self.assertEqual(str(ctx.exception), "stop-here")
+
+    def test_ignored_hangup_stays_ignored(self):
+        old = signal.getsignal(signal.SIGHUP)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            previous = linuxiso._cleanup_on_signal()
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            linuxiso._restore_signals(previous)
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGHUP, old)
+
+    def test_inner_worker_does_not_inherit_blocked_cancel_signals(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "mask"
+            inner = (
+                "import signal, pathlib\n"
+                "blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])\n"
+                f"pathlib.Path({str(marker)!r}).write_text("
+                "f'{int(signal.SIGINT in blocked)} {int(signal.SIGTERM in blocked)}')\n"
+            )
+            mask = linuxiso._block_inner_signals()
+            try:
+                proc = linuxiso._popen_inner(
+                    [sys.executable, "-c", inner],
+                    os.environ.copy(),
+                    mask,
+                )
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            try:
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            self.assertEqual(marker.read_text(), "0 0")
+
+    def test_stop_inner_reaps_the_namespace_job(self):
+        proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        linuxiso._stop_inner(proc)
+        self.assertIsNotNone(proc.poll())
+
+    def test_an_inner_job_that_ignores_sigint_dies_before_the_gui_kill(self):
+        inner = (
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        outer = (
+            "import subprocess, sys\n"
+            "from tuxutil import linuxiso\n"
+            f"proc = subprocess.Popen([sys.executable, '-c', {inner!r}], start_new_session=True,\n"
+            "                       stdout=subprocess.PIPE, text=True)\n"
+            "proc.stdout.readline()\n"
+            "try:\n"
+            "    print(proc.pid, flush=True)\n"
+            "    proc.wait()\n"
+            "except KeyboardInterrupt:\n"
+            "    pass\n"
+            "finally:\n"
+            "    linuxiso._stop_inner(proc)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", outer],
+            stdout=subprocess.PIPE,
+            text=True,
+            cwd=str(Path(__file__).resolve().parents[1]),
+        )
+        try:
+            inner_pid = int(proc.stdout.readline())
+            os.kill(proc.pid, signal.SIGINT)
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                try:
+                    state = Path(f"/proc/{inner_pid}/stat").read_text().split()[2]
+                except OSError:
+                    break
+                if state == "Z":
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("inner job still running after the outer SIGINT")
+            proc.wait(timeout=2)
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_a_second_sigint_during_teardown_still_stops_the_inner_job(self):
+        inner = (
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        outer = (
+            "import subprocess, sys\n"
+            "from tuxutil import linuxiso\n"
+            f"proc = subprocess.Popen([sys.executable, '-c', {inner!r}], start_new_session=True,\n"
+            "                       stdout=subprocess.PIPE, text=True)\n"
+            "proc.stdout.readline()\n"
+            "try:\n"
+            "    print(proc.pid, flush=True)\n"
+            "    proc.wait()\n"
+            "except KeyboardInterrupt:\n"
+            "    pass\n"
+            "finally:\n"
+            "    linuxiso._defer_cancel_during_cleanup()\n"
+            "    linuxiso._stop_inner(proc)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", outer],
+            stdout=subprocess.PIPE,
+            text=True,
+            cwd=str(Path(__file__).resolve().parents[1]),
+        )
+        try:
+            inner_pid = int(proc.stdout.readline())
+            os.kill(proc.pid, signal.SIGINT)
+            time.sleep(0.2)
+            os.kill(proc.pid, signal.SIGINT)
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                try:
+                    state = Path(f"/proc/{inner_pid}/stat").read_text().split()[2]
+                except OSError:
+                    break
+                if state == "Z":
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("inner job still running after a second SIGINT")
+            proc.wait(timeout=2)
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_a_manifest_that_cannot_be_read_fails_the_build(self):
+        failed = subprocess.CompletedProcess([], 1, "", "extract failed")
+        with patch.object(linuxiso.subprocess, "run", return_value=failed):
+            with self.assertRaises(SystemExit) as caught:
+                linuxiso._read_manifest("x.iso", "/md5sum.txt")
+        self.assertIn("could not read /md5sum.txt", str(caught.exception))
 
 
 if __name__ == "__main__":

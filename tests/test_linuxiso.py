@@ -161,6 +161,22 @@ class MisoTest(unittest.TestCase):
 class MisoHostnameTest(unittest.TestCase):
     """--hostname must land in the top miso layer: livefs shadows rootfs at boot."""
 
+    def test_linked_layer_is_refused_after_listing_normalization(self):
+        layer = "/manjaro/x86_64/livefs.sfs"
+        for listing in (layer + '"', "/other\n" + layer):
+            with self.subTest(listing=listing), tempfile.TemporaryDirectory() as folder:
+                scratch = Path(folder)
+                target = scratch / "backup.sfs"
+                target.write_bytes(b"hsqs")
+                result = subprocess.CompletedProcess([], 0, listing, "")
+                with patch.object(linuxiso.subprocess, "run", return_value=result) as probe, \
+                        patch.object(linuxiso, "run", side_effect=lambda cmd: Path(cmd[-1]).symlink_to(target)):
+                    paths = linuxiso.list_iso_files("in.iso")
+                    with self.assertRaises(SystemExit) as caught:
+                        linuxiso._patch_upper_hostname("in.iso", paths, scratch, SimpleNamespace())
+                    self.assertEqual(str(caught.exception), f"{layer} is a link in this ISO, not a file.")
+                    probe.assert_called_once()
+
     def test_patches_topmost_upper_layer_that_ships_etc_hostname(self):
         upper = ["/manjaro/x86_64/desktopfs.sfs", "/manjaro/x86_64/mhwdfs.sfs",
                  "/manjaro/x86_64/livefs.sfs"]

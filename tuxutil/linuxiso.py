@@ -891,6 +891,8 @@ def volume_label(iso):
 def extract_file(iso, inner, dest):
     dest.parent.mkdir(parents=True, exist_ok=True)
     run(["xorriso", "-osirrox", "on", "-indev", str(iso), "-extract", inner, str(dest)])
+    if dest.is_symlink():
+        raise SystemExit(f"{inner} is a link in this ISO, not a file.")
 
 
 def _file_offset(iso, inner):

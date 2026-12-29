@@ -1257,18 +1257,30 @@ fn unmount_one(device: Option<&str>, mountpoint: Option<&str>) -> bool {
 }
 
 /// Unmount filesystems that resolve onto this disk. Abort if any remain.
-pub fn unmount_target(device: &str) -> Result<(), CliErr> {
-    unmount_target_impl(device, &load_snapshot()?, &load_snapshot, &unmount_one)
+pub fn unmount_target(device: &str, expect_id: &str) -> Result<(), CliErr> {
+    unmount_target_impl(
+        device,
+        expect_id,
+        &load_snapshot()?,
+        &load_snapshot,
+        &unmount_one,
+    )
 }
 
 fn unmount_target_impl(
     device: &str,
+    expect_id: &str,
     snapshot: &Snapshot,
     reload: &dyn Fn() -> Result<Snapshot, CliErr>,
     unmount: &dyn Fn(Option<&str>, Option<&str>) -> bool,
 ) -> Result<(), CliErr> {
     let (devices, parents) = build_topology(&snapshot.0, &snapshot.1);
     let wanted = canon(device);
+    if !node_for(&wanted, &devices).is_some_and(|node| same_disk(&disk_id(node), expect_id)) {
+        return Err(refuse(format!(
+            "{device} is no longer the disk you picked; refresh the list and pick again"
+        )));
+    }
     // Apply the refusal policy to THIS (newer) snapshot before unmounting
     // anything: a protected mount that appeared since the last check must
     // refuse the write, not be unmounted. Data mounts stay unmountable.
@@ -1376,13 +1388,16 @@ fn prepare_for_write_with(
     expect_id: Option<&str>,
     test_mode: bool,
     meta: &dyn Fn(&str) -> std::io::Result<DeviceMeta>,
-    unmount: &dyn Fn(&str) -> Result<(), CliErr>,
+    unmount: &dyn Fn(&str, &str) -> Result<(), CliErr>,
 ) -> Result<Plan, CliErr> {
     let plan = prepare_with(iso, device, confirm, first, expect_id, test_mode, meta)?;
-    if plan.block {
-        unmount(&plan.device)?;
-    }
     let id = plan.id.as_deref();
+    if plan.block {
+        unmount(
+            &plan.device,
+            id.ok_or_else(|| refuse("missing disk identity".into()))?,
+        )?;
+    }
     prepare_with(iso, device, confirm, second, id, test_mode, meta)
 }
 
@@ -1821,10 +1836,11 @@ fn hybrid_summary_line_has_boot(text: &str) -> bool {
 /// MBR or GPT system area (isohybrid, grub2-mbr, ...). Microsoft ISOs have no
 /// system area; their files are read with 7z.
 fn hybrid_boot_from_output(code: i32, text: &str, iso: &str) -> Result<bool, CliErr> {
-    if code != 0
-        && !text.to_lowercase().contains("isohybrid")
-        && !text.contains("System area")
-        && !text.contains("No System Area")
+    if code < 0
+        || (code != 0
+            && !text.to_lowercase().contains("isohybrid")
+            && !text.contains("System area")
+            && !text.contains("No System Area"))
     {
         return Err(refuse(format!(
             "xorriso could not inspect {iso}: {}",
@@ -1921,7 +1937,7 @@ pub fn list_iso(iso: &str) -> Result<Vec<HashMap<String, String>>, CliErr> {
         Duration::from_secs(300),
     );
     // 7z uses exit status 1 for warnings (for example a quirky El Torito image).
-    if out.code > 1 {
+    if !matches!(out.code, 0 | 1) {
         return Err(refuse(format!(
             "7z could not list {iso}: {}",
             out.stderr.trim()
@@ -3265,6 +3281,9 @@ mod write_tests {
 }
 
 #[cfg(test)]
+const TEST_ID: &str = "8589934592:Stick:S2";
+
+#[cfg(test)]
 mod writer_tests {
     use super::*;
 
@@ -3651,12 +3670,18 @@ mod writer_tests {
         );
         let again = stick_snap(r#"{"filesystems":[]}"#, "");
         let calls = std::cell::RefCell::new(Vec::new());
-        let err = unmount_target_impl(TEST_DISK, &snap, &|| Ok(again.clone()), &|dev, mp| {
-            calls
-                .borrow_mut()
-                .push((dev.map(String::from), mp.map(String::from)));
-            false
-        })
+        let err = unmount_target_impl(
+            TEST_DISK,
+            TEST_ID,
+            &snap,
+            &|| Ok(again.clone()),
+            &|dev, mp| {
+                calls
+                    .borrow_mut()
+                    .push((dev.map(String::from), mp.map(String::from)));
+                false
+            },
+        )
         .unwrap_err();
         match err {
             CliErr::Msg(m) => assert!(
@@ -3684,8 +3709,14 @@ mod writer_tests {
             r#"{"filesystems":[{"target":"/run/media/user/STICK","source":"/dev/tuxutiltest0p1","fstype":"vfat"}]}"#,
             "",
         );
-        let err = unmount_target_impl(TEST_DISK, &mounted, &|| Ok(still.clone()), &|_, _| true)
-            .unwrap_err();
+        let err = unmount_target_impl(
+            TEST_DISK,
+            TEST_ID,
+            &mounted,
+            &|| Ok(still.clone()),
+            &|_, _| true,
+        )
+        .unwrap_err();
         match err {
             CliErr::Msg(m) => assert!(
                 m.contains("/run/media/user/STICK is still mounted on /dev/tuxutiltest0"),
@@ -3695,7 +3726,48 @@ mod writer_tests {
         }
         // once nothing is mounted anymore, the recheck passes
         let empty = stick_snap(r#"{"filesystems":[]}"#, "");
-        unmount_target_impl(TEST_DISK, &mounted, &|| Ok(empty.clone()), &|_, _| true).unwrap();
+        unmount_target_impl(
+            TEST_DISK,
+            TEST_ID,
+            &mounted,
+            &|| Ok(empty.clone()),
+            &|_, _| true,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn replacement_is_refused_before_unmounting_its_data() {
+        let tmp = TempDir::new("swap-before-unmount");
+        let iso = temp_iso(tmp.path());
+        let picked = stick_snap(r#"{"filesystems":[]}"#, "");
+        let mut replacement = picked.clone();
+        replacement.0["blockdevices"][0]["serial"] = v(r#""other""#);
+        let called = std::cell::Cell::new(false);
+        let result = prepare_for_write_with(
+            iso.to_str().unwrap(),
+            TEST_DISK,
+            TEST_DISK,
+            Some(picked),
+            Some(replacement.clone()),
+            None,
+            false,
+            &fake_block_meta,
+            &|dev, id| {
+                unmount_target_impl(
+                    dev,
+                    id,
+                    &replacement,
+                    &|| Ok(replacement.clone()),
+                    &|_, _| {
+                        called.set(true);
+                        true
+                    },
+                )
+            },
+        );
+        assert!(result.is_err());
+        assert!(!called.get(), "the replacement was already unmounted");
     }
 
     #[test]
@@ -3729,7 +3801,7 @@ mod writer_tests {
                 expect,
                 false,
                 &fake_block_meta,
-                &|dev| {
+                &|dev, _| {
                     unmounted.set(true);
                     assert_eq!(dev, TEST_DISK);
                     Ok(())
@@ -4115,6 +4187,7 @@ mod review_fix_tests {
         let unmounted = std::cell::Cell::new(false);
         let err = unmount_target_impl(
             "/dev/tuxutiltest0",
+            TEST_ID,
             &snap,
             &|| Ok(again.clone()),
             &|_, _| {
@@ -4165,12 +4238,18 @@ mod review_fix_tests {
             Vec::new(),
         );
         let calls = std::cell::RefCell::new(Vec::new());
-        unmount_target_impl(&disk_path, &snap, &|| Ok(again.clone()), &|dev, mp| {
-            calls
-                .borrow_mut()
-                .push((dev.map(String::from), mp.map(String::from)));
-            true
-        })
+        unmount_target_impl(
+            &disk_path,
+            TEST_ID,
+            &snap,
+            &|| Ok(again.clone()),
+            &|dev, mp| {
+                calls
+                    .borrow_mut()
+                    .push((dev.map(String::from), mp.map(String::from)));
+                true
+            },
+        )
         .unwrap();
         // the by-uuid alias and the lsblk node resolved to the same device:
         // exactly one unmount for the one mountpoint, and the alias itself is

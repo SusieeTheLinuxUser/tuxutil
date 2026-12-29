@@ -136,7 +136,7 @@ def cmd_info(args):
 
 def cmd_build(args):
     iso = Path(args.iso)
-    out = Path(args.output)
+    out = Path(args.output).resolve()
     if not iso.is_file():
         raise SystemExit(f"ISO not found: {iso}")
     if not out.parent.is_dir():
@@ -1084,9 +1084,11 @@ def inner_build(args, scratch):
         partitions = patch_appended_partitions(iso, scratch / "meta", label, args.label or "",
                                                list(args.kernel_arg or []), args.default_timeout, args.hostname)
         system.progress(90, "writing ISO")
-        with system.atomic_output(out) as partial:
-            run(xorriso_rebuild_cmd(iso, partial, label=args.label or "", deletes=deletes,
-                                     maps=[(host, path) for path, host in maps.items()], partitions=partitions))
+        # Every unshare --pid builder is PID 1. Only its scratch directory is unique.
+        partial = scratch / "new.iso"
+        run(xorriso_rebuild_cmd(iso, partial, label=args.label or "", deletes=deletes,
+                                 maps=[(host, path) for path, host in maps.items()], partitions=partitions))
+        os.replace(partial, out)
         system.progress(100, "done")
         print(f"Wrote {out}")
     finally:
@@ -1545,16 +1547,20 @@ def _chroot_env():
 def _umount_children(root, mounts):
     """Drop API mounts under the root before it is packed. Overlay mounts stay until finally."""
     kept = []
+    failed = []
     for point in mounts.points:
         try:
             inside = Path(point).resolve().is_relative_to(root.resolve())
         except (OSError, ValueError):
             inside = str(point).startswith(str(root) + os.sep) or Path(point) == root
         if inside and Path(point) != root:
-            subprocess.run(["umount", "-l", str(point)], check=False)
-        else:
-            kept.append(point)
+            if subprocess.run(["umount", "-l", str(point)], check=False).returncode == 0:
+                continue
+            failed.append(str(point))
+        kept.append(point)
     mounts.points = kept
+    if failed:
+        raise SystemExit(f"Could not unmount {', '.join(failed)} before repacking the live root.")
 
 
 def _metadata_and_boot(iso, paths, scratch, info, label, args, root, changed):

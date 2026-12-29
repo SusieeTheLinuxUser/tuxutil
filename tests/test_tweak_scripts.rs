@@ -3,6 +3,8 @@
 //! tests/test_tweaks.py. PATH holds links to a few text tools and nothing else,
 //! so a script that calls systemctl, pacman or the like fails instead of running it.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -96,6 +98,67 @@ fn tweak(id: &str) -> Value {
         .into_iter()
         .find(|t| t["id"] == id)
         .unwrap()
+}
+
+#[test]
+fn sysctl_failures_keep_the_live_values_and_allow_retry() {
+    let etc = Etc::new("sysctl");
+    let bin = etc.dir.join("bin");
+    common::write_stub(
+        &bin,
+        "sysctl",
+        r#"
+        cd "${0%/*}" || exit 1
+        key=${2%%=*}
+        if [ "$1" = -n ]; then cat "$key"; exit; fi
+        [ "$2" != "$(cat refuse)" ] || exit 1
+        printf '%s\n' "${2#*=}" > "$key"
+    "#,
+    );
+    let mut failures = Vec::new();
+    for (id, key, old, new) in [
+        ("swappiness", "vm.swappiness", "20", "10"),
+        ("max-map-count", "vm.max_map_count", "90000", "1048576"),
+        (
+            "inotify-watches",
+            "fs.inotify.max_user_watches",
+            "12000",
+            "524288",
+        ),
+        ("vfs-cache-pressure", "vm.vfs_cache_pressure", "75", "50"),
+        ("tcp-bbr", "net.core.default_qdisc", "cake", "fq"),
+    ] {
+        let t = tweak(id);
+        let cc = "net.ipv4.tcp_congestion_control";
+        etc.write("sysctl.d/other.conf", "untouched");
+        std::fs::write(bin.join(cc), "reno\n").unwrap();
+        std::fs::write(bin.join(key), old).unwrap();
+        std::fs::write(bin.join("refuse"), format!("{key}={new}")).unwrap();
+        assert!(!etc.succeeds(&t["apply"][0]));
+        if etc.succeeds(&t["check"]) || std::fs::read_to_string(bin.join(cc)).unwrap() != "reno\n" {
+            failures.push(format!("{id} left changes after failed apply"));
+        }
+        std::fs::write(bin.join("refuse"), "").unwrap();
+        etc.apply(&t);
+        let refused = if id == "tcp-bbr" {
+            format!("{cc}=reno")
+        } else {
+            format!("{key}={old}")
+        };
+        std::fs::write(bin.join("refuse"), refused).unwrap();
+        assert!(!etc.succeeds(&t["undo"][0]));
+        if !etc.succeeds(&t["check"])
+            || std::fs::read_to_string(bin.join(key)).unwrap().trim() != new
+        {
+            failures.push(format!("{id} cannot retry undo"));
+            continue;
+        }
+        std::fs::write(bin.join("refuse"), "").unwrap();
+        etc.undo(&t);
+        assert_eq!(std::fs::read_to_string(bin.join(key)).unwrap().trim(), old);
+        assert_eq!(std::fs::read_to_string(bin.join(cc)).unwrap(), "reno\n");
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]

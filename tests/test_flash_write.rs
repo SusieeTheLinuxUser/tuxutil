@@ -327,6 +327,22 @@ fn regular_file_outside_test_mode_is_refused() {
 // --- the real writer, on a regular file (test mode) ---
 
 #[test]
+fn killed_inspector_never_starts_a_write() {
+    for tool in ["7z", "xorriso"] {
+        let fx = Fixture::new(tool);
+        write_stub(
+            &fx.dir,
+            tool,
+            "echo 'System area summary: MBR'; kill -KILL $$",
+        );
+        let out = fx.run_write(&[]);
+        assert_eq!(std::fs::read(&fx.stick).unwrap(), vec![0; 1000], "{tool}");
+        assert!(!out.status.success(), "{tool}: {}", stdout(&out));
+        assert!(stderr(&out).contains(tool), "{}", stderr(&out));
+    }
+}
+
+#[test]
 fn raw_write_round_trip_via_the_binary() {
     let fx = Fixture::new("roundtrip");
     // a payload bigger than one 1 MiB block, with a recognizable tail

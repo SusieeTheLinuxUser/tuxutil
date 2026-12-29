@@ -2550,6 +2550,9 @@ fn extract_file(iso: &Path, inner: &str, dest: &Path) -> Result<(), CliErr> {
         false,
         &[],
     )?;
+    if dest.is_symlink() {
+        return Err(die(format!("{inner} is a link in this ISO, not a file.")));
+    }
     Ok(())
 }
 
@@ -3976,7 +3979,8 @@ fn metadata_and_boot_with(
         }
         let dest = work.join("boot").join(path.trim_start_matches('/'));
         if let Err(err) = extract(iso, path, &dest) {
-            if is_boot_config(path) {
+            // Leave linked boot configs untouched in the original ISO.
+            if is_boot_config(path) && !dest.is_symlink() {
                 return Err(err);
             }
             continue;

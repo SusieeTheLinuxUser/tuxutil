@@ -474,6 +474,7 @@ fn a_stacked_image_gets_the_overlay_and_the_hostname_where_they_show() {
     for (tag, named, changed) in [
         ("stacked", "mhwdfs", &["rootfs", "mhwdfs"][..]),
         ("stacked-none", "none", &["rootfs"][..]),
+        ("stacked-link", "linked", &[][..]),
     ] {
         let fx = Fixture::new(tag);
         build_stubs(&fx);
@@ -484,9 +485,21 @@ fn a_stacked_image_gets_the_overlay_and_the_hostname_where_they_show() {
 for last; do before=$now now=$last; done
 case "$*" in
   *report_lba*) echo 'File data lba: 0 , 0 ,' ;;
-  *-find*) printf '/manjaro/x86_64/%s.sfs\n' rootfs desktopfs mhwdfs livefs ;;
+  *-find*)
+    printf '/manjaro/x86_64/%s.sfs\n' rootfs desktopfs mhwdfs
+    echo /boot/grub/grub.cfg
+    if [ "$HOSTNAME_IN" = linked ]; then
+      echo '/manjaro/x86_64/livefs.sfs"'
+    else
+      echo /manjaro/x86_64/livefs.sfs
+    fi ;;
   *pvd_info*) echo "Volume id: 'MANJARO'" ;;
-  *osirrox*) echo "hsqs$before" > "$last" ;;
+  *osirrox*)
+    case "$before:$HOSTNAME_IN" in
+      */livefs.sfs:linked) ln -s "$TUXUTIL_STUB_DIR/backup.sfs" "$last" ;;
+      */grub.cfg:*) ln -s "$TUXUTIL_STUB_DIR/precious" "$last" ;;
+      *) echo "hsqs$before" > "$last" ;;
+    esac ;;
   *-outdev*)
     echo "$*" > "$TUXUTIL_STUB_DIR/rebuild.txt"
     while [ "$1" != -outdev ]; do shift; done
@@ -522,6 +535,7 @@ esac
         );
         let iso = fx.dir.join("in.iso");
         std::fs::write(&iso, b"hsqs").unwrap();
+        std::fs::write(fx.dir.join("backup.sfs"), b"hsqs/backup.sfs").unwrap();
         let precious = fx.dir.join("precious");
         std::fs::write(&precious, "precious").unwrap();
         let overlay = fx.dir.join("overlay");
@@ -545,6 +559,14 @@ esac
                 ("HOSTNAME_IN", named),
             ],
         );
+        if named == "linked" {
+            assert!(!out.status.success());
+            assert!(stderr(&out)
+                .contains("/manjaro/x86_64/livefs.sfs is a link in this ISO, not a file."));
+            assert!(!out_iso.exists());
+            assert!(!fx.dir.join("rebuild.txt").exists());
+            continue;
+        }
         assert_eq!(
             out.status.code(),
             Some(0),

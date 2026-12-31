@@ -512,6 +512,7 @@ def prepare(iso, device, confirm, snapshot=None, expect_id=None):
         "device": real,
         "size": size,
         "block": block,
+        "stat": st,
         "id": disk,
     }
 
@@ -733,38 +734,30 @@ def assert_writable_target(path, block):
     return real
 
 
-def _open_target(path, block):
-    return open(assert_writable_target(path, block), "r+b", buffering=1024 * 1024)
-
-
 @contextmanager
-def held_device(path, block):
-    """Kernel check, then keep udev and desktop automounters away while writing.
-
-    O_EXCL fails with EBUSY if anything still holds the disk, including an md,
-    LVM or btrfs member that no lsblk mountpoint shows. udev skips probing a
-    disk under an exclusive BSD lock, so a half-written stick is not automounted.
-    """
-    if not block:
-        yield
-        return
-    try:
-        os.close(os.open(path, os.O_RDONLY | os.O_EXCL))
-    except OSError as err:
-        refuse(f"{path} is in use: {err.strerror}")
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
+def held_device(path, block, *, exclusive, checked=None):
+    """Keep the checked file descriptor open through writing and verification."""
+    real = assert_writable_target(path, block)
+    flags = os.O_RDWR | (os.O_EXCL if block and exclusive else 0)
+    with os.fdopen(os.open(real, flags), "r+b", buffering=1024 * 1024) as dst:
+        fd = dst.fileno()
+        if block:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        held = os.fstat(fd)
+        if not os.path.samestat(held, os.stat(real)) or (
+                checked is not None and (not os.path.samestat(held, checked) or held.st_rdev != checked.st_rdev)):
+            refuse(f"{path} changed since the safety checks")
+        if block and not exclusive:
+            # mkfs needs its own exclusive open. Probe after waiting for udev.
+            os.close(os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_EXCL))
+        yield dst
 
 
-def write_raw(iso, target, block, verify=True, target_size=None):
+def write_raw(iso, target, block, verify=True, target_size=None, checked=None):
     written = 0
     source_hash = hashlib.sha256()
     step = 64 * 1024 * 1024
-    with held_device(target, block), open(iso, "rb") as src, _open_target(target, block) as dst:
+    with held_device(target, block, exclusive=True, checked=checked) as dst, open(iso, "rb") as src:
         total = os.fstat(src.fileno()).st_size
         if not total:
             refuse("ISO is empty")
@@ -785,24 +778,25 @@ def write_raw(iso, target, block, verify=True, target_size=None):
                 system.progress(min(70, int(written * 70 / total)), "writing")
         dst.flush()
         os.fsync(dst.fileno())
-        if verify:
-            drop_cache(dst.fileno(), target)
-    if written != total:
-        refuse(f"short write: {written} of {total} bytes")
-    if not verify:
-        system.progress(100, "written")
-        return
-    system.progress(75, "verifying")
+        if written != total:
+            refuse(f"short write: {written} of {total} bytes")
+        if not verify:
+            system.progress(100, "written")
+            return
+        drop_cache(dst.fileno(), f"/proc/{os.getpid()}/fd/{dst.fileno()}")
+        system.progress(75, "verifying")
 
-    def on_progress(done):
-        if total and (done == total or done % (32 * 1024 * 1024) < 1024 * 1024):
-            system.progress(75 + int(25 * done / total), "verifying")
+        def on_progress(done):
+            if done == total or done % (32 * 1024 * 1024) < 1024 * 1024:
+                system.progress(75 + int(25 * done / total), "verifying")
 
-    readback = sha256_file(target, length=total, on_progress=on_progress)
-    if readback != source_hash.hexdigest():
-        refuse("SHA-256 of the target does not match the ISO")
-    print(f"flash: verified raw write {readback}", flush=True)
-    system.progress(100, "verified")
+        # sha256_file closes its input. Give it a duplicate of the locked descriptor.
+        dst.seek(0)
+        readback = sha256_file(os.dup(dst.fileno()), length=total, on_progress=on_progress)
+        if readback != source_hash.hexdigest():
+            refuse("SHA-256 of the target does not match the ISO")
+        print(f"flash: verified raw write {readback}", flush=True)
+        system.progress(100, "verified")
 
 
 def make_scratch():
@@ -816,7 +810,7 @@ def mtools_env():
     return env
 
 
-def partition_and_format(target, block):
+def partition_and_format(target, block, held=None):
     """MBR with one FAT32 partition (type 0x0C), formatted in place. No loop device.
 
     Not an EFI System Partition: Windows does not mount those, so Setup boots
@@ -826,6 +820,8 @@ def partition_and_format(target, block):
     --no-tell-kernel keeps partition nodes from appearing mid-write.
     """
     target = assert_writable_target(target, block)
+    if block and held is not None:
+        target = f"/proc/{os.getpid()}/fd/{held.fileno()}"
     system.run(
         ["sfdisk", "--wipe", "always", "--wipe-partitions", "always",
          "--no-reread", "--no-tell-kernel", target],
@@ -982,20 +978,18 @@ def write_windows(iso, device, confirm, verify=True, expect_id=None):
         # ponytail: 5% is a rough allowance for FAT tables and cluster slack.
         if payload > plan["size"] * 0.95:
             refuse(f"files are {payload} bytes and the target is {plan['size']} bytes")
-        with held_device(plan["device"], plan["block"]):
+        with held_device(plan["device"], plan["block"], exclusive=False, checked=plan["stat"]) as dst:
+            fd = dst.fileno()
+            target = f"/proc/{os.getpid()}/fd/{fd}" if plan["block"] else plan["device"]
             system.progress(45, "partitioning")
-            offset, _length = partition_and_format(plan["device"], plan["block"])
+            offset, _length = partition_and_format(plan["device"], plan["block"], dst)
             system.progress(55, "copying files")
-            copy_tree(root, plan["device"], offset)
-            fd = os.open(plan["device"], os.O_RDWR)
-            try:
-                os.fsync(fd)
-                drop_cache(fd, plan["device"])
-            finally:
-                os.close(fd)
+            copy_tree(root, target, offset)
+            os.fsync(fd)
+            drop_cache(fd, target)
             if verify:
                 system.progress(80, "verifying")
-                verify_tree(root, plan["device"], offset)
+                verify_tree(root, target, offset)
         if plan["block"]:
             # The lock is gone, so the kernel can now see the finished table.
             system.run(["blockdev", "--rereadpt", plan["device"]], check=False)
@@ -1085,7 +1079,7 @@ def cmd_write_root(args):
         else:
             plan = prepare_for_write(args.iso, args.device, args.confirm, plan["id"])
             write_raw(plan["iso"], plan["device"], plan["block"], verify=not args.no_verify,
-                      target_size=plan["size"])
+                      target_size=plan["size"], checked=plan["stat"])
     except subprocess.CalledProcessError as err:
         refuse(f"command failed ({err.returncode}): {shlex.join(str(part) for part in err.cmd)}")
     except OSError as err:

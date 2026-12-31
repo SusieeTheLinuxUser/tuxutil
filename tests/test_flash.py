@@ -681,6 +681,59 @@ class WriteGuardTest(unittest.TestCase):
                     flash.cmd_write_root(argparse_ns(str(iso), str(target), str(target)))
             self.assertEqual(target.read_bytes(), b"keep")
 
+    def test_raw_write_refuses_a_replacement_during_lock_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            iso, target = work / "x.iso", work / "disk.img"
+            iso.write_bytes(b"new")
+            target.write_bytes(b"old")
+
+            def swap(fd, operation):
+                target.rename(work / "unplugged")
+                target.write_bytes(b"keep")
+
+            # Exercise the block-device lock path on regular files only.
+            with mock.patch.object(flash, "assert_writable_target", return_value=str(target)), \
+                    mock.patch.object(flash.fcntl, "flock", side_effect=swap) as lock:
+                with self.assertRaisesRegex(SystemExit, "changed"):
+                    flash.write_raw(str(iso), str(target), True, verify=False)
+            lock.assert_called_once()
+            self.assertEqual(target.read_bytes(), b"keep")
+            self.assertEqual((work / "unplugged").read_bytes(), b"old")
+
+    def test_windows_tools_keep_the_same_target_after_partitioning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            os.environ[flash.WORK_ENV] = str(work)
+            target = work / "disk.img"
+            target.write_bytes(b"old" * 1000)
+            plan = {"block": True, "size": 3000, "device": str(target), "stat": target.stat()}
+
+            def extract(_iso, dest):
+                (dest / "sources").mkdir(parents=True)
+                (dest / "sources/install.wim").write_bytes(b"wim")
+
+            def tool(cmd, **kwargs):
+                if cmd[0] == "sfdisk":
+                    target.rename(work / "unplugged")
+                    target.write_bytes(b"keep")
+                if cmd[0] in {"sfdisk", "mkfs.vfat", "mcopy"}:
+                    path = cmd[-1] if cmd[0] == "sfdisk" else cmd[-2]
+                    if cmd[0] == "mcopy":
+                        path = cmd[cmd.index("-i") + 1].split("@@")[0]
+                    self.assertTrue(os.path.samefile(path, work / "unplugged"), cmd)
+
+            table = {"partitiontable": {"partitions": [{"start": 2048, "size": 4096}]}}
+            with mock.patch.object(flash, "assert_writable_target", return_value=str(target)), \
+                    mock.patch.object(flash, "prepare_for_write", return_value=plan), \
+                    mock.patch.object(flash, "extract_iso", extract), \
+                    mock.patch.object(flash, "capture", return_value=json.dumps(table)), \
+                    mock.patch.object(system, "require_tools"), mock.patch.object(system, "run", side_effect=tool):
+                flash.write_windows("win.iso", str(target), str(target), verify=False)
+            self.assertEqual(target.read_bytes(), b"keep")
+
     def test_raw_write_round_trip(self):
         os.environ[flash.TEST_ENV] = "1"
         with tempfile.TemporaryDirectory() as tmp:

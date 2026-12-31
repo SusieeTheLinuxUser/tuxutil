@@ -1583,6 +1583,8 @@ def _metadata_and_boot(iso, paths, scratch, info, label, args, root, changed):
             # A later entry may use this scratch path as a parent.
             if dest.is_symlink():
                 dest.unlink()
+            elif is_boot_config(path):
+                raise
             continue
         # A symlink extracted from the ISO could point at any file on this machine.
         if dest.is_symlink() or not dest.is_file():

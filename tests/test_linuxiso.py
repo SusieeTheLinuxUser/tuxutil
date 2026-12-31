@@ -575,7 +575,8 @@ class ImageSymlinkTest(unittest.TestCase):
             else:
                 raise SystemExit("missing boot config")
 
-        with patch.object(linuxiso, "run", side_effect=extract) as run:
+        with patch.object(linuxiso, "run", side_effect=extract) as run, self.assertRaisesRegex(
+                SystemExit, "missing boot config"):
             linuxiso._metadata_and_boot("x.iso", paths, work, {"squashfs": "/live/fs.squashfs"},
                                         "L", self.args(kernel_arg=[], label=""), self.root, {})
         self.assertEqual(run.call_count, 2)

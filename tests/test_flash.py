@@ -606,6 +606,17 @@ class WriteGuardTest(unittest.TestCase):
         self.addCleanup(proc.stdout.close)
         return proc, target
 
+    def test_cancel_with_broken_stdout(self):
+        with mock.patch.object(flash.os, "getpgrp", return_value=os.getpid()), \
+                mock.patch.object(flash.signal, "signal"), mock.patch.object(flash.threading, "Thread") as thread:
+            flash.cancel_on_stdin_eof()
+        with mock.patch.object(flash.os, "read", return_value=b""), \
+                mock.patch("builtins.print", side_effect=BrokenPipeError), \
+                mock.patch.object(flash.os, "kill", side_effect=SystemExit) as kill:
+            with self.assertRaises(SystemExit):
+                thread.call_args.kwargs["target"]()
+            kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
+
     def test_closing_stdin_stops_the_real_writer(self):
         proc, target = self.run_real_writer(subprocess.PIPE, "--cancel-on-eof")
         output, _ = proc.communicate(timeout=60)  # Closes stdin.

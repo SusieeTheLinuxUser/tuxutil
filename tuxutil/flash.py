@@ -1053,7 +1053,10 @@ def cancel_on_stdin_eof():
                 pass
         except OSError:
             pass
-        print("flash: cancelled; flash the stick again before using it.", flush=True)
+        try:
+            print("flash: cancelled; flash the stick again before using it.", flush=True)
+        except (OSError, ValueError):
+            pass  # The GUI may have closed stdout along with stdin.
         # Repeated, as one that lands just before the main thread blocks wouldn't wake it. stop ignores the rest.
         while True:
             os.kill(os.getpid(), signal.SIGTERM)

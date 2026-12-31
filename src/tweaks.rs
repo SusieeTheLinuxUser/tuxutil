@@ -77,7 +77,8 @@ fn py_bool(value: &Value) -> bool {
 pub fn select<'a>(catalog: &'a [Value], ids: &[String]) -> Result<Vec<&'a Value>, String> {
     let mut missing = Vec::new();
     let mut out = Vec::new();
-    for id in ids {
+    let mut seen = std::collections::HashSet::new();
+    for id in ids.iter().filter(|id| seen.insert(*id)) {
         match catalog.iter().find(|t| t["id"].as_str() == Some(id)) {
             Some(t) => out.push(t),
             None => missing.push(id.clone()),
@@ -438,6 +439,16 @@ mod tests {
         assert_eq!(v["available"], false);
         assert_eq!(v["reason"], "only for arch");
         assert_eq!(v["applied"], Value::Null);
+    }
+
+    #[test]
+    fn select_once_in_order() {
+        let catalog = load().unwrap();
+        let ids = ["tcp-bbr", "swappiness", "tcp-bbr"].map(String::from);
+        let chosen = select(&catalog, &ids).unwrap();
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[0]["id"], "tcp-bbr");
+        assert_eq!(chosen[1]["id"], "swappiness");
     }
 
     #[test]

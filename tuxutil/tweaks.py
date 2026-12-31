@@ -28,7 +28,7 @@ def select(catalog, ids):
     missing = [tweak_id for tweak_id in ids if tweak_id not in found]
     if missing:
         raise SystemExit(f"Unknown tweak(s): {', '.join(missing)}")
-    return [found[tweak_id] for tweak_id in ids]
+    return [found[tweak_id] for tweak_id in dict.fromkeys(ids)]
 
 
 def unit_files():

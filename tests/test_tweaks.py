@@ -91,6 +91,10 @@ def expected_commands(tweak, key):
 
 
 class CatalogTest(unittest.TestCase):
+    def test_select_once_in_order(self):
+        chosen = tweaks.select(tweaks.load(), ["tcp-bbr", "swappiness", "tcp-bbr"])
+        self.assertEqual([t["id"] for t in chosen], ["tcp-bbr", "swappiness"])
+
     def test_catalog_shape(self):
         catalog = tweaks.load()
         self.assertGreaterEqual(len(catalog), 30)

@@ -67,7 +67,7 @@ impl Etc {
             "sh" => (PathBuf::from("/bin/sh"), &argv[1..]),
             tool => (self.dir.join("bin").join(tool), &argv[1..]),
         };
-        Command::new(program)
+        common::allow_cancel(&mut Command::new(program))
             .args(args)
             .env("PATH", self.dir.join("bin"))
             .status()
@@ -159,6 +159,75 @@ fn sysctl_failures_keep_the_live_values_and_allow_retry() {
         assert_eq!(std::fs::read_to_string(bin.join(cc)).unwrap(), "reno\n");
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn interrupted_bbr_restores_or_keeps_backups() {
+    let t = tweak("tcp-bbr");
+    for signal in ["INT", "TERM", "HUP", "failed-restore"] {
+        let etc = Etc::new(signal);
+        etc.write("sysctl.d/other.conf", "");
+        let bin = etc.dir.join("bin");
+        std::fs::write(bin.join("cc"), "reno\n").unwrap();
+        std::fs::write(bin.join("signal"), signal).unwrap();
+        common::write_stub(
+            &bin,
+            "sysctl",
+            r#"
+            cd "${0%/*}" || exit 1
+            sig=$(cat signal)
+            case "$2" in
+                net.core.default_qdisc) echo cake ;;
+                net.ipv4.tcp_congestion_control) cat cc ;;
+                *=bbr) echo bbr > cc
+                       if [ "$sig" = failed-restore ]; then sig=TERM; fi
+                       kill -s "$sig" "$PPID" ;;
+                *=reno) [ "$sig" != failed-restore ] || exit 1; echo reno > cc ;;
+            esac
+        "#,
+        );
+        assert!(!etc.succeeds(&t["apply"][0]));
+        assert!(!etc.succeeds(&t["check"]));
+        if signal == "failed-restore" {
+            assert_eq!(etc.read("sysctl.d/99-tuxutil-bbr.conf.cc.prev"), "reno\n");
+            assert_eq!(
+                etc.read("sysctl.d/99-tuxutil-bbr.conf.qdisc.prev"),
+                "cake\n"
+            );
+        } else {
+            assert_eq!(std::fs::read_to_string(bin.join("cc")).unwrap(), "reno\n");
+            assert!(!etc.exists("sysctl.d/99-tuxutil-bbr.conf.cc.prev"));
+        }
+    }
+}
+
+#[test]
+fn failed_config_removal_keeps_undo_values() {
+    let etc = Etc::new("remove");
+    common::write_stub(&etc.dir.join("bin"), "sysctl", "echo cake");
+    for id in [
+        "tcp-bbr",
+        "swappiness",
+        "max-map-count",
+        "inotify-watches",
+        "vfs-cache-pressure",
+    ] {
+        let name = id.strip_prefix("tcp-").unwrap_or(id);
+        let conf = format!("sysctl.d/99-tuxutil-{name}.conf");
+        etc.write(&format!("{conf}/keep"), "cannot unlink a directory");
+        let suffixes: &[&str] = if id == "tcp-bbr" {
+            &["cc.prev", "qdisc.prev"]
+        } else {
+            &["prev"]
+        };
+        for suffix in suffixes {
+            etc.write(&format!("{conf}.{suffix}"), "42");
+        }
+        assert!(!etc.succeeds(&tweak(id)["undo"][0]));
+        for suffix in suffixes {
+            assert!(etc.exists(&format!("{conf}.{suffix}")), "{id}");
+        }
+    }
 }
 
 #[test]

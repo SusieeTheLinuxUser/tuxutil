@@ -216,7 +216,7 @@ class DryRunTest(unittest.TestCase):
             rc, out, err = invoke(["--dry-run", "tweaks", "undo", "swappiness"])
         self.assertEqual(rc, 0, err)
         self.assertNotIn("skipping", out)
-        self.assertIn("sysctl -w", commands(out)[0][2])
+        self.assertIn("sysctl -q -w", commands(out)[0][2])
 
     def test_dry_run_does_not_execute(self):
         with as_family("arch"), query_returning(1), mock.patch("tuxutil.system.subprocess.run") as run:

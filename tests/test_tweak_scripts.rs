@@ -56,6 +56,10 @@ impl Etc {
 
     /// Run one catalog argv with every /etc pointing at the scratch dir.
     fn succeeds(&self, argv: &Value) -> bool {
+        self.run_with_stdout(argv, std::process::Stdio::inherit())
+    }
+
+    fn run_with_stdout(&self, argv: &Value, stdout: std::process::Stdio) -> bool {
         let etc = self.dir.join("etc");
         let argv: Vec<String> = argv
             .as_array()
@@ -68,6 +72,7 @@ impl Etc {
             tool => (self.dir.join("bin").join(tool), &argv[1..]),
         };
         common::allow_cancel(&mut Command::new(program))
+            .stdout(stdout)
             .args(args)
             .env("PATH", self.dir.join("bin"))
             .status()
@@ -101,6 +106,47 @@ fn tweak(id: &str) -> Value {
 }
 
 #[test]
+fn sysctl_writes_survive_a_closed_output_pipe() {
+    let etc = Etc::new("closed-pipe");
+    etc.write("sysctl.d/other.conf", "");
+    common::write_stub(
+        &etc.dir.join("bin"),
+        "sysctl",
+        r#"
+        if [ "$1" = -n ]; then echo 42; exit; fi
+        quiet=no
+        if [ "$1" = -q ]; then quiet=yes; shift; fi
+        [ "$1" = -w ] || exit 1
+        echo "$2" >> "${0%/*}/writes"
+        if [ "$quiet" = no ]; then echo "$2"; fi
+    "#,
+    );
+    for id in [
+        "swappiness",
+        "max-map-count",
+        "inotify-watches",
+        "vfs-cache-pressure",
+        "tcp-bbr",
+    ] {
+        let t = tweak(id);
+        for action in ["apply", "undo"] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            assert!(
+                etc.run_with_stdout(&t[action][0], writer.into()),
+                "{action} {id}"
+            );
+            assert_eq!(etc.succeeds(&t["check"]), action == "apply");
+        }
+    }
+    let writes = std::fs::read_to_string(etc.dir.join("bin/writes")).unwrap();
+    assert_eq!(
+        writes.lines().filter(|line| line.ends_with("=42")).count(),
+        6
+    );
+}
+
+#[test]
 fn sysctl_failures_keep_the_live_values_and_allow_retry() {
     let etc = Etc::new("sysctl");
     let bin = etc.dir.join("bin");
@@ -109,6 +155,7 @@ fn sysctl_failures_keep_the_live_values_and_allow_retry() {
         "sysctl",
         r#"
         cd "${0%/*}" || exit 1
+        if [ "$1" = -q ]; then shift; fi
         key=${2%%=*}
         if [ "$1" = -n ]; then cat "$key"; exit; fi
         [ "$2" != "$(cat refuse)" ] || exit 1
@@ -176,6 +223,7 @@ fn interrupted_bbr_restores_or_keeps_backups() {
             r#"
             cd "${0%/*}" || exit 1
             sig=$(cat signal)
+            if [ "$1" = -q ]; then shift; fi
             case "$2" in
                 net.core.default_qdisc) echo cake ;;
                 net.ipv4.tcp_congestion_control) cat cc ;;

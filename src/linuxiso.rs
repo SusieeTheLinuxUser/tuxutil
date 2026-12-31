@@ -4283,6 +4283,12 @@ fn patch_fat(
                 &[("MTOOLS_SKIP_CHECK", "1")],
             )?;
             if got.code != 0 || !local.is_file() {
+                if is_boot_config(inner) {
+                    return Err(die(format!(
+                        "mcopy failed to extract {inner} from {image_s}: {}",
+                        got.stderr.trim()
+                    )));
+                }
                 continue;
             }
             let raw = std::fs::read(&local).map_err(io_err)?;

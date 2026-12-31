@@ -438,6 +438,17 @@ class IsoMetadataTest(unittest.TestCase):
         text = "aaa  ./grub.cfg.sig\nbbb  ./.grub.cfg.sig\n"
         self.assertEqual(linuxiso.drop_md5_rows(text, ["/grub.cfg.sig"]), "bbb  ./.grub.cfg.sig\n")
 
+    def test_fat_listing_and_boot_extraction_failures_stop_the_build(self):
+        failed = SimpleNamespace(returncode=1, stderr="read failed")
+        for name in ("", "::/EFI/BOOT/grub.cfg", "::/README.txt"):
+            listed = SimpleNamespace(returncode=0, stdout=name, stderr="") if name else failed
+            with self.subTest(name=name), patch.object(linuxiso.subprocess, "run", side_effect=[listed, failed]):
+                if name.endswith("README.txt"):
+                    self.assertFalse(linuxiso._patch_fat("efi.img", old_label="", new_label="", kernel_args=[], timeout=5))
+                else:
+                    with self.assertRaisesRegex(SystemExit, "grub.cfg" if name else "mdir"):
+                        linuxiso._patch_fat("efi.img", old_label="", new_label="", kernel_args=[], timeout=5)
+
     def test_the_timeout_goes_only_into_fat_boot_configs(self):
         written = {}
 

@@ -1658,7 +1658,7 @@ def _patch_fat(image, *, old_label, new_label, kernel_args, timeout, hostname=""
     env["MTOOLS_SKIP_CHECK"] = "1"
     listed = subprocess.run(["mdir", "-i", str(image), "-s", "-b", "::"], capture_output=True, text=True, env=env)
     if listed.returncode != 0:
-        return False
+        raise SystemExit(f"mdir failed to list {image}: {listed.stderr.strip()}")
     changed = False
     with tempfile.TemporaryDirectory() as tmp:
         for line in listed.stdout.splitlines():
@@ -1674,6 +1674,8 @@ def _patch_fat(image, *, old_label, new_label, kernel_args, timeout, hostname=""
             got = subprocess.run(["mcopy", "-i", str(image), "-n", inner, str(local)],
                                  capture_output=True, text=True, env=env)
             if got.returncode != 0 or not local.is_file():
+                if is_boot_config(inner):
+                    raise SystemExit(f"mcopy failed to extract {inner} from {image}: {got.stderr.strip()}")
                 continue
             raw = local.read_bytes()
             if b"\x00" in raw[:80]:

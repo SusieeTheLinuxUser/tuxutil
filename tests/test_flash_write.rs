@@ -387,6 +387,23 @@ fn raw_write_no_verify_skips_the_readback() {
 }
 
 #[test]
+fn changed_raw_source_is_not_verified() {
+    // A hard link makes the write itself change the source mtime deterministically.
+    let fx = Fixture::new("source-changed");
+    std::fs::remove_file(&fx.stick).unwrap();
+    std::fs::hard_link(&fx.iso, &fx.stick).unwrap();
+    for flags in [&[][..], &["--no-verify"][..]] {
+        std::fs::File::open(&fx.iso)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let out = fx.run_write(flags);
+        assert!(stderr(&out).contains("ISO changed"), "{}", stdout(&out));
+        assert!(!stdout(&out).contains("verified raw write"));
+    }
+}
+
+#[test]
 fn write_raw_library_round_trip() {
     // The same round trip through the library, like Python's
     // test_raw_write_round_trip calling flash.write_raw directly. Test mode
@@ -753,8 +770,9 @@ fn fat_partition_copy_and_verify_on_an_image_file() {
         )
         .unwrap();
         assert_eq!(fd_offset, offset);
+        let files = tuxutil::flash::tree_files(&src).unwrap();
         tuxutil::flash::copy_tree(&src, &fd_path, fd_offset).unwrap();
-        tuxutil::flash::verify_tree(&src, &fd_path, fd_offset).unwrap();
+        tuxutil::flash::verify_tree(&src, &fd_path, fd_offset, &files).unwrap();
     }
     assert!(length > 32 * 1024 * 1024);
     // Windows does not mount an EFI System Partition, so Setup would fail:
@@ -767,8 +785,9 @@ fn fat_partition_copy_and_verify_on_an_image_file() {
     assert_eq!(table["partitiontable"]["label"], "dos");
     assert_eq!(table["partitiontable"]["partitions"][0]["type"], "c");
 
+    let files = tuxutil::flash::tree_files(&src).unwrap();
     tuxutil::flash::copy_tree(&src, target.to_str().unwrap(), offset).unwrap();
-    tuxutil::flash::verify_tree(&src, target.to_str().unwrap(), offset).unwrap();
+    tuxutil::flash::verify_tree(&src, target.to_str().unwrap(), offset, &files).unwrap();
     // still a regular file: test mode never opened a block device
     assert!(target.metadata().unwrap().is_file());
 
@@ -900,6 +919,23 @@ fn windows_fat_path_end_to_end_with_stubs() {
         records.iter().all(|r| *r == expected),
         "every mcopy call must use the exact image spec {expected:?}, got {records:?}"
     );
+    // Lose one scratch file after the copy. The other file still verifies.
+    write_stub(
+        &fx.dir,
+        "mcopy",
+        r#"
+        for a in "$@"; do
+            case "$a" in
+                */extract/setup.exe) rm -f "$a" ;;
+                ::/*) rel="${a#::/}" ;;
+            esac
+        done
+        if [ "$a" = "-" ]; then cat "$TUXUTIL_STUB_TREE/$rel"; fi
+    "#,
+    );
+    let out = fx.run_env(&args, &env_refs, &[]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("flash: verified"));
     // scratch cleaned up
     let leftovers: Vec<_> = std::fs::read_dir(&fx.work)
         .unwrap()

@@ -745,6 +745,58 @@ class WriteGuardTest(unittest.TestCase):
                 flash.write_windows("win.iso", str(target), str(target), verify=False)
             self.assertEqual(target.read_bytes(), b"keep")
 
+    def test_changed_raw_source_is_not_verified(self):
+        os.environ[flash.TEST_ENV] = "1"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            iso, target = work / "x.iso", work / "stick"
+            for verify in (True, False):
+                iso.write_bytes(b"new")
+                target.write_bytes(b"keep")
+                def change(_fd):
+                    if verify:
+                        iso.write_bytes(b"new data")
+                    else:
+                        os.utime(iso, ns=(0, 0))
+                with mock.patch.object(os, "fsync", side_effect=change), self.assertRaisesRegex(SystemExit, "changed"):
+                    flash.write_raw(str(iso), str(target), False, verify)
+                self.assertEqual(target.read_bytes(), b"newp")
+
+    def test_tree_listing_error_is_fatal(self):
+        with mock.patch.object(os, "scandir", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                flash.tree_files("extract")
+
+    def test_empty_extract_is_refused_before_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            (tree / "sources").mkdir()
+            with self.assertRaisesRegex(SystemExit, "no files"):
+                flash.split_oversized_wims(tree)
+
+    def test_missing_scratch_file_cannot_pass_verification(self):
+        os.environ[flash.TEST_ENV] = "1"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            os.environ[flash.WORK_ENV] = str(work)
+            iso, target = work / "x.iso", work / "stick"
+            iso.write_bytes(b"iso")
+            target.write_bytes(b"disk")
+
+            def extract(_iso, tree):
+                (tree / "sources").mkdir(parents=True)
+                (tree / "sources/install.wim").write_bytes(b"x")
+
+            def copy(tree, *_):
+                (tree / "sources/install.wim").unlink()
+
+            with mock.patch.object(system, "require_tools"), mock.patch.object(flash, "extract_iso", extract), \
+                    mock.patch.object(flash, "partition_and_format", return_value=(0, 4)), \
+                    mock.patch.object(flash, "copy_tree", copy), self.assertRaises(FileNotFoundError):
+                flash.write_windows(str(iso), str(target), str(target))
+
     def test_raw_write_round_trip(self):
         os.environ[flash.TEST_ENV] = "1"
         with tempfile.TemporaryDirectory() as tmp:
@@ -893,8 +945,9 @@ class FatCopyTest(unittest.TestCase):
                 table = json.loads(subprocess.check_output(["sfdisk", "--json", str(target)]))
                 self.assertEqual(table["partitiontable"]["label"], "dos")
                 self.assertEqual(table["partitiontable"]["partitions"][0]["type"], "c")
+                files = flash.tree_files(src)
                 flash.copy_tree(src, str(target), _offset)
-                flash.verify_tree(src, str(target), _offset)
+                flash.verify_tree(src, str(target), _offset, files)
                 self.assertTrue(stat.S_ISREG(target.stat().st_mode))
         finally:
             os.environ.pop(flash.TEST_ENV, None)

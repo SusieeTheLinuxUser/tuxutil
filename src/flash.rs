@@ -1682,13 +1682,9 @@ pub fn write_raw_with(
     // Validate the OPEN source's size against the target capacity before
     // writing anything: if the ISO grew since the checks, refuse now
     // instead of writing past the validated length.
-    let total = {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(src.as_raw_fd(), &mut st) } != 0 {
-            return Err(write_failed(std::io::Error::last_os_error()));
-        }
-        st.st_size as u64
-    };
+    let initial = src.metadata().map_err(write_failed)?;
+    let total = initial.len();
+    let modified = initial.modified().map_err(write_failed)?;
     if total == 0 {
         return Err(refuse("ISO is empty".to_string()));
     }
@@ -1744,6 +1740,16 @@ pub fn write_raw_with(
         if unsafe { libc::fsync(dst.as_raw_fd()) } != 0 {
             return Err(write_failed(std::io::Error::last_os_error()));
         }
+        let check_source = || {
+            let current = src.metadata().map_err(write_failed)?;
+            if current.len() != total || current.modified().map_err(write_failed)? != modified {
+                return Err(refuse(
+                    "ISO changed while writing; flash again with a finished download".into(),
+                ));
+            }
+            Ok(())
+        };
+        check_source()?;
         if verify {
             drop_cache(dst.as_raw_fd());
             system::progress(75, "verifying");
@@ -1768,6 +1774,7 @@ pub fn write_raw_with(
                     }),
                 )?,
             };
+            check_source()?;
             if readback != hex_of(source_hash) {
                 return Err(refuse(
                     "SHA-256 of the target does not match the ISO".to_string(),
@@ -2005,22 +2012,25 @@ impl Drop for ScratchGuard {
     }
 }
 
-fn rglob_files(root: &Path) -> Vec<PathBuf> {
-    fn visit(dir: &Path, out: &mut Vec<PathBuf>) {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for entry in rd.flatten() {
-                let path = entry.path();
-                match entry.file_type() {
-                    Ok(ft) if ft.is_dir() => visit(&path, out),
-                    Ok(ft) if ft.is_file() => out.push(path),
-                    _ => {}
-                }
+pub fn tree_files(root: &Path) -> Result<Vec<PathBuf>, CliErr> {
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                visit(&entry.path(), out)?;
+            } else if kind.is_file() {
+                out.push(entry.path());
             }
         }
+        Ok(())
     }
     let mut out = Vec::new();
-    visit(root, &mut out);
-    out
+    visit(root, &mut out).map_err(write_failed)?;
+    if out.is_empty() {
+        return Err(refuse("ISO extract has no files".into()));
+    }
+    Ok(out)
 }
 
 /// Return (mkfs.vfat --offset, byte offset). sfdisk's start and mkfs.vfat
@@ -2131,13 +2141,11 @@ fn image_spec(target: &str, offset: u64) -> String {
 
 pub fn copy_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
-        .map(|rd| rd.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
+        .map_err(write_failed)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()
+        .map_err(write_failed)?;
     entries.sort();
-    let files = rglob_files(src);
-    if files.is_empty() {
-        return Err(refuse("ISO extract has no files".to_string()));
-    }
     // -o: don't prompt when a name already exists. stdin is /dev/null so mtools
     // cannot fall back to an interactive question.
     let mut cmd = vec![
@@ -2161,16 +2169,21 @@ pub fn copy_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> {
     Ok(())
 }
 
-pub fn verify_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> {
-    let spec = image_spec(target, offset);
-    let files = rglob_files(src);
-    let total: u64 = files
+fn tree_size(files: &[PathBuf]) -> Result<u64, CliErr> {
+    files
         .iter()
-        .map(|f| f.metadata().map(|m| m.len()).unwrap_or(0))
-        .sum::<u64>()
-        .max(1);
+        .map(|f| f.metadata().map(|m| m.len()).map_err(write_failed))
+        .sum()
+}
+
+pub fn verify_tree(src: &Path, target: &str, offset: u64, files: &[PathBuf]) -> Result<(), CliErr> {
+    let spec = image_spec(target, offset);
+    if files.is_empty() {
+        return Err(refuse("ISO extract has no files".into()));
+    }
+    let total = tree_size(files)?.max(1);
     let mut done: u64 = 0;
-    for path in &files {
+    for path in files {
         let rel = path
             .strip_prefix(src)
             .unwrap_or(path)
@@ -2237,7 +2250,7 @@ pub fn find_named(root: &Path, relative: &str) -> Option<PathBuf> {
     Some(current)
 }
 
-pub fn split_oversized_wims(tree: &Path) -> Result<(), CliErr> {
+pub fn split_oversized_wims(tree: &Path) -> Result<Vec<PathBuf>, CliErr> {
     let Some(sources) = find_named(tree, "sources") else {
         return Err(refuse("Windows ISO has no sources directory".to_string()));
     };
@@ -2321,15 +2334,16 @@ pub fn split_oversized_wims(tree: &Path) -> Result<(), CliErr> {
             )));
         }
     }
-    for path in rglob_files(tree) {
-        if path.metadata().map(|m| m.len()).unwrap_or(0) > FAT32_MAX_FILE {
+    let files = tree_files(tree)?;
+    for path in &files {
+        if path.metadata().map_err(write_failed)?.len() > FAT32_MAX_FILE {
             return Err(refuse(format!(
                 "{} is over the FAT32 4 GiB limit",
                 path.display()
             )));
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 pub fn extract_iso(iso: &str, dest: &Path) -> Result<(), CliErr> {
@@ -2406,13 +2420,10 @@ pub fn write_windows(
     // 7z invents this for the El Torito image. It is not on the ISO's filesystem.
     let _ = std::fs::remove_dir_all(root.join("[BOOT]"));
     system::progress(30, "preparing install images");
-    split_oversized_wims(&root)?;
+    let files = split_oversized_wims(&root)?;
     // Extract can take a long time. Unmount and check again before touching the disk.
     let plan = prepare_for_write(iso, device, confirm, expect_id)?;
-    let payload: u64 = rglob_files(&root)
-        .iter()
-        .map(|f| f.metadata().map(|m| m.len()).unwrap_or(0))
-        .sum();
+    let payload = tree_size(&files)?;
     // ponytail: 5% is a rough allowance for FAT tables and cluster slack.
     if payload as f64 > plan.size as f64 * 0.95 {
         return Err(refuse(format!(
@@ -2445,7 +2456,7 @@ pub fn write_windows(
         }
         if verify {
             system::progress(80, "verifying");
-            verify_tree(&root, &tool_path, offset)?;
+            verify_tree(&root, &tool_path, offset, &files)?;
         }
     }
     if plan.block {
@@ -3421,6 +3432,14 @@ mod writer_tests {
         );
         assert!(find_named(tmp.path(), "sources/boot.wim").is_none());
         assert!(find_named(tmp.path(), "nope/x").is_none());
+    }
+
+    #[test]
+    fn empty_extract_is_refused_before_copy() {
+        let tmp = TempDir::new("empty-extract");
+        std::fs::create_dir(tmp.path().join("sources")).unwrap();
+        assert!(tree_files(&tmp.path().join("missing")).is_err());
+        assert!(split_oversized_wims(tmp.path()).is_err());
     }
 
     #[test]

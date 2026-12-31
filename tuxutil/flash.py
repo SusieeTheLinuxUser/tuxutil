@@ -758,7 +758,8 @@ def write_raw(iso, target, block, verify=True, target_size=None, checked=None):
     source_hash = hashlib.sha256()
     step = 64 * 1024 * 1024
     with held_device(target, block, exclusive=True, checked=checked) as dst, open(iso, "rb") as src:
-        total = os.fstat(src.fileno()).st_size
+        initial = os.fstat(src.fileno())
+        total = initial.st_size
         if not total:
             refuse("ISO is empty")
         if target_size is not None and total > target_size:
@@ -780,6 +781,13 @@ def write_raw(iso, target, block, verify=True, target_size=None, checked=None):
         os.fsync(dst.fileno())
         if written != total:
             refuse(f"short write: {written} of {total} bytes")
+
+        def check_source():
+            current = os.fstat(src.fileno())
+            if (current.st_size, current.st_mtime_ns) != (total, initial.st_mtime_ns):
+                refuse("ISO changed while writing; flash again with a finished download")
+
+        check_source()
         if not verify:
             system.progress(100, "written")
             return
@@ -793,6 +801,7 @@ def write_raw(iso, target, block, verify=True, target_size=None, checked=None):
         # sha256_file closes its input. Give it a duplicate of the locked descriptor.
         dst.seek(0)
         readback = sha256_file(os.dup(dst.fileno()), length=total, on_progress=on_progress)
+        check_source()
         if readback != source_hash.hexdigest():
             refuse("SHA-256 of the target does not match the ISO")
         print(f"flash: verified raw write {readback}", flush=True)
@@ -862,18 +871,32 @@ def image_spec(target, offset):
 
 def copy_tree(src, target, offset):
     entries = sorted(path for path in Path(src).iterdir())
-    files = [path for path in Path(src).rglob("*") if path.is_file()]
-    if not files:
-        refuse("ISO extract has no files")
     # -o: don't prompt when a name already exists. stdin is closed so mtools
     # cannot fall back to an interactive question.
     cmd = ["mcopy", "-b", "-s", "-n", "-o", "-i", image_spec(target, offset), *map(str, entries), "::/"]
     system.run(cmd, env=mtools_env(), stdin=subprocess.DEVNULL)
 
 
-def verify_tree(src, target, offset):
+def tree_files(src):
+    # Path.rglob can silently skip unreadable directories.
+    def visit(folder):
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    yield from visit(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    yield Path(entry.path)
+
+    files = list(visit(src))
+    if not files:
+        refuse("ISO extract has no files")
+    return files
+
+
+def verify_tree(src, target, offset, files):
     spec = image_spec(target, offset)
-    files = [path for path in Path(src).rglob("*") if path.is_file()]
+    if not files:
+        refuse("ISO extract has no files")
     total = sum(path.stat().st_size for path in files) or 1
     done = 0
     for path in files:
@@ -937,9 +960,11 @@ def split_oversized_wims(tree):
                 refuse(f"{part.name} is still over the FAT32 limit")
             print(f"flash: {part.name} {part.stat().st_size} bytes", flush=True)
         system.run(["wimlib-imagex", "info", str(parts[0])])
-    for path in Path(tree).rglob("*"):
-        if path.is_file() and path.stat().st_size > FAT32_MAX_FILE:
+    files = tree_files(tree)
+    for path in files:
+        if path.stat().st_size > FAT32_MAX_FILE:
             refuse(f"{path} is over the FAT32 4 GiB limit")
+    return files
 
 
 def extract_iso(iso, dest):
@@ -971,10 +996,10 @@ def write_windows(iso, device, confirm, verify=True, expect_id=None):
         # 7z invents this for the El Torito image. It is not on the ISO's filesystem.
         shutil.rmtree(root / "[BOOT]", ignore_errors=True)
         system.progress(30, "preparing install images")
-        split_oversized_wims(root)
+        files = split_oversized_wims(root)
         # Extract can take a long time. Unmount and check again before touching the disk.
         plan = prepare_for_write(iso, device, confirm, expect_id)
-        payload = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
+        payload = sum(path.stat().st_size for path in files)
         # ponytail: 5% is a rough allowance for FAT tables and cluster slack.
         if payload > plan["size"] * 0.95:
             refuse(f"files are {payload} bytes and the target is {plan['size']} bytes")
@@ -989,7 +1014,7 @@ def write_windows(iso, device, confirm, verify=True, expect_id=None):
             drop_cache(fd, target)
             if verify:
                 system.progress(80, "verifying")
-                verify_tree(root, target, offset)
+                verify_tree(root, target, offset, files)
         if plan["block"]:
             # The lock is gone, so the kernel can now see the finished table.
             system.run(["blockdev", "--rereadpt", plan["device"]], check=False)

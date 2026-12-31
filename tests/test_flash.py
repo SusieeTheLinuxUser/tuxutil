@@ -797,6 +797,28 @@ class WriteGuardTest(unittest.TestCase):
                     mock.patch.object(flash, "copy_tree", copy), self.assertRaises(FileNotFoundError):
                 flash.write_windows(str(iso), str(target), str(target))
 
+    def test_same_reader_new_card_is_refused_after_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp, "disk.img")
+            target.write_bytes(b"keep")
+            plan = {"block": True, "stat": target.stat(), "id": "4:Reader:S:17",
+                    "size": 4, "device": str(target), "iso": str(Path(tmp, "x.iso"))}
+            Path(plan["iso"]).write_bytes(b"new")
+            with mock.patch.object(flash, "prepare", return_value=plan), \
+                    mock.patch.object(flash, "prepare_for_write", return_value=plan), \
+                    mock.patch.object(flash, "assert_writable_target", return_value=str(target)), \
+                    mock.patch.object(flash, "detect_mode", return_value=("raw", [])), \
+                    mock.patch.object(flash.signal, "signal"), mock.patch.object(flash.fcntl, "flock") as lock, \
+                    mock.patch.object(flash.fcntl, "ioctl") as ioctl:
+                def read_seq(fd, request, buf):
+                    lock.assert_called_once_with(fd, flash.fcntl.LOCK_EX)
+                    self.assertEqual(request, 0x80081280)
+                    return (18).to_bytes(8, sys.byteorder)
+                ioctl.side_effect = read_seq
+                with self.assertRaisesRegex(SystemExit, "diskseq"):
+                    flash.cmd_write_root(argparse_ns(plan["iso"], str(target), str(target)))
+                self.assertEqual(target.read_bytes(), b"keep")
+
     def test_raw_write_round_trip(self):
         os.environ[flash.TEST_ENV] = "1"
         with tempfile.TemporaryDirectory() as tmp:

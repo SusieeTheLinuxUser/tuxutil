@@ -431,6 +431,7 @@ fn write_raw_library_round_trip() {
         true, // test mode, explicit
         payload.len() as u64,
         0, // regular file: no rdev binding
+        None,
     )
     .unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), payload);

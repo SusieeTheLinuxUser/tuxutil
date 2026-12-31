@@ -1060,7 +1060,6 @@ fn prepare_with(
         }
         let (devices, _p) = build_topology(&snap.0, &snap.1);
         id = node_for(&real, &devices).map(disk_id);
-        // ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
         if expect_id.is_some_and(|e| !id.as_deref().is_some_and(|id| same_disk(id, e))) {
             return Err(refuse(format!(
                 "{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again"
@@ -1478,12 +1477,29 @@ pub struct HeldDevice {
     file: Option<std::fs::File>,
 }
 
+// Old kernels omit the fourth ID field. If present, require the same media
+// even when a card reader keeps its device node and major/minor numbers.
+fn check_diskseq(
+    id: Option<&str>,
+    read: impl FnOnce() -> std::io::Result<u64>,
+) -> Result<(), CliErr> {
+    if let Some(expected) = id.and_then(|id| id.split(':').nth(3)) {
+        if read().map_err(write_failed)?.to_string() != expected {
+            return Err(refuse(
+                "media changed since the safety checks (diskseq mismatch)".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl HeldDevice {
     pub fn acquire(
         path: &str,
         block: bool,
         expect_rdev: u64,
         exclusive: bool,
+        id: Option<&str>,
     ) -> Result<HeldDevice, CliErr> {
         if !block {
             return Ok(HeldDevice { file: None });
@@ -1507,6 +1523,14 @@ impl HeldDevice {
         let held = HeldDevice { file: Some(file) };
         held.check_rdev(expect_rdev)?;
         lock_exclusive(fd, LOCK_WAIT).map_err(in_use)?;
+        check_diskseq(id, || {
+            let mut seq = 0u64;
+            // BLKGETDISKSEQ writes one u64 to the supplied pointer.
+            if unsafe { libc::ioctl(fd, libc::_IOR::<u64>(0x12, 128), &mut seq) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(seq)
+        })?;
         if !exclusive {
             // Only now: the desktop may have mounted the stick during the wait.
             // Read-only, as closing a writable open makes udev lock the disk.
@@ -1665,6 +1689,7 @@ impl Read for FdReader<'_> {
 /// validated; the open image's size is re-validated against it before a single
 /// byte is written. `expect_rdev` is the st_rdev the checks approved (0 for a
 /// regular file): the write binds its open fd to that identity.
+#[allow(clippy::too_many_arguments)]
 pub fn write_raw_with(
     iso: &str,
     target: &str,
@@ -1673,6 +1698,7 @@ pub fn write_raw_with(
     test_mode: bool,
     target_size: u64,
     expect_rdev: u64,
+    id: Option<&str>,
 ) -> Result<(), CliErr> {
     let dst_path = assert_writable_target_with(target, block, test_mode, &real_meta)?;
     let mut written: u64 = 0;
@@ -1696,7 +1722,7 @@ pub fn write_raw_with(
     {
         // One open, bound to the approved device, is used for the write AND
         // the read-back: no pathname is reopened in between.
-        let held = HeldDevice::acquire(target, block, expect_rdev, true)?; // raw: keep the O_EXCL claim
+        let held = HeldDevice::acquire(target, block, expect_rdev, true, id)?; // raw: keep the O_EXCL claim
         held.check_rdev(expect_rdev)?;
         let owned_dst;
         let dst: &std::fs::File = match held.file() {
@@ -2432,10 +2458,16 @@ pub fn write_windows(
         )));
     }
     {
-        let held = HeldDevice::acquire(&plan.device, plan.block, plan.rdev, false)?; // FAT tools reopen via /proc/<pid>/fd/N
-                                                                                     // Every destructive tool runs through the held open: /proc/<pid>/fd/N
-                                                                                     // for a block device (a pathname could be re-resolved to a replacement
-                                                                                     // stick between check and write), the plain path for a test file.
+        let held = HeldDevice::acquire(
+            &plan.device,
+            plan.block,
+            plan.rdev,
+            false,
+            plan.id.as_deref(),
+        )?; // FAT tools reopen via /proc/<pid>/fd/N
+            // Every destructive tool runs through the held open: /proc/<pid>/fd/N
+            // for a block device (a pathname could be re-resolved to a replacement
+            // stick between check and write), the plain path for a test file.
         let tool_path = held.device_path().unwrap_or_else(|| plan.device.clone());
         held.check_rdev(plan.rdev)?;
         let _held = held;
@@ -2602,6 +2634,7 @@ pub fn cmd_write_root(args: &WriteArgs) -> Result<i32, CliErr> {
                 test_mode(),
                 plan.size,
                 plan.rdev,
+                plan.id.as_deref(),
             )?;
             if plan.block {
                 // The lock is gone, so the kernel can now see the new layout.
@@ -4117,13 +4150,22 @@ mod review_fix_tests {
     }
 
     #[test]
+    fn same_reader_new_card_is_refused() {
+        let id = Some("4:Reader:S:17");
+        assert!(check_diskseq(id, || Ok(18)).is_err());
+        assert!(check_diskseq(id, || Ok(17)).is_ok());
+        assert!(check_diskseq(id, || Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        check_diskseq(Some("4:Reader:S"), || panic!("no diskseq")).unwrap();
+    }
+
+    #[test]
     fn held_device_refuses_a_device_identity_mismatch() {
         // A regular file stands in for a block device here (never a real /dev
         // node): with an expected rdev that cannot match, the open is refused.
         let tmp = TempDir::new("held");
         let f = tmp.path().join("disk.img");
         std::fs::write(&f, vec![0u8; 64]).unwrap();
-        let err = match HeldDevice::acquire(f.to_str().unwrap(), true, 0xdeadbeef, true) {
+        let err = match HeldDevice::acquire(f.to_str().unwrap(), true, 0xdeadbeef, true, None) {
             Err(e) => e,
             Ok(_) => panic!("expected a refusal"),
         };
@@ -4132,10 +4174,10 @@ mod review_fix_tests {
             _ => panic!(),
         }
         // no expectation: the open succeeds and is flocked (regular files allow it)
-        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true, None).unwrap();
         assert!(held.file().is_some());
         // test files hold nothing
-        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false, None).unwrap();
         assert!(held.file().is_none());
     }
 
@@ -4154,7 +4196,7 @@ mod review_fix_tests {
                 std::thread::sleep(Duration::from_millis(100));
                 drop(udev);
             });
-            let _held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, exclusive).unwrap();
+            let _held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, exclusive, None).unwrap();
             done.join().unwrap();
             // A holder that stays is still refused in the end.
             let late = std::fs::File::open(&f).unwrap();
@@ -4168,7 +4210,7 @@ mod review_fix_tests {
         let tmp = TempDir::new("toollock");
         let f = tmp.path().join("disk.img");
         std::fs::write(&f, vec![0u8; 64]).unwrap();
-        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, false).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, false, None).unwrap();
         let mut tool = std::process::Command::new("/bin/sleep")
             .arg("60")
             .spawn()
@@ -4316,7 +4358,7 @@ mod toctou_fix_tests {
         std::fs::create_dir_all(&work).unwrap();
         let f = work.join("disk.img");
         std::fs::write(&f, b"device-bytes").unwrap();
-        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true, None).unwrap();
         let fd_path = held.device_path().expect("block holds have a device_path");
         // /proc/<pid>/fd/N, not /proc/self (that would resolve in the tool child)
         let expected = format!("/proc/{}/fd/", std::process::id());
@@ -4332,7 +4374,7 @@ mod toctou_fix_tests {
         }
         held.check_rdev(0).unwrap();
         // test files expose no device path
-        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false, None).unwrap();
         assert!(held.device_path().is_none());
     }
 
@@ -4356,6 +4398,7 @@ mod toctou_fix_tests {
             true, // test mode
             50,   // validated capacity: smaller than the 100-byte ISO
             0,    // regular file: no rdev binding
+            None,
         )
         .unwrap_err();
         match err {
@@ -4379,6 +4422,7 @@ mod toctou_fix_tests {
             true,
             1000,
             0,
+            None,
         )
         .unwrap();
         let got = std::fs::read(&target).unwrap();

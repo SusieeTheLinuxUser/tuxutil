@@ -490,7 +490,6 @@ def prepare(iso, device, confirm, snapshot=None, expect_id=None):
             refuse(f"{real}: {reason}")
         # Not None: reason_for has just found this disk.
         disk = disk_id(node_for(real, build_topology(snapshot[0], snapshot[1])[0]))
-        # ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
         if expect_id is not None and not same_disk(disk, expect_id):
             refuse(f"{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again")
         size = _block_size(real, snapshot)
@@ -735,7 +734,7 @@ def assert_writable_target(path, block):
 
 
 @contextmanager
-def held_device(path, block, *, exclusive, checked=None):
+def held_device(path, block, *, exclusive, checked=None, disk_id=None):
     """Keep the checked file descriptor open through writing and verification."""
     real = assert_writable_target(path, block)
     flags = os.O_RDWR | (os.O_EXCL if block and exclusive else 0)
@@ -747,17 +746,23 @@ def held_device(path, block, *, exclusive, checked=None):
         if not os.path.samestat(held, os.stat(real)) or (
                 checked is not None and (not os.path.samestat(held, checked) or held.st_rdev != checked.st_rdev)):
             refuse(f"{path} changed since the safety checks")
+        # Old kernels without diskseq supply a three-field ID. Keep their existing checks.
+        if block and disk_id and disk_id.count(":") == 3:
+            # BLKGETDISKSEQ = _IOR(0x12, 128, __u64).
+            seq = fcntl.ioctl(fd, 0x80081280, bytes(8))
+            if str(int.from_bytes(seq, sys.byteorder)) != disk_id.rsplit(":", 1)[1]:
+                refuse(f"{path} changed media since the safety checks (diskseq mismatch)")
         if block and not exclusive:
             # mkfs needs its own exclusive open. Probe after waiting for udev.
             os.close(os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_EXCL))
         yield dst
 
 
-def write_raw(iso, target, block, verify=True, target_size=None, checked=None):
+def write_raw(iso, target, block, verify=True, target_size=None, checked=None, disk_id=None):
     written = 0
     source_hash = hashlib.sha256()
     step = 64 * 1024 * 1024
-    with held_device(target, block, exclusive=True, checked=checked) as dst, open(iso, "rb") as src:
+    with held_device(target, block, exclusive=True, checked=checked, disk_id=disk_id) as dst, open(iso, "rb") as src:
         initial = os.fstat(src.fileno())
         total = initial.st_size
         if not total:
@@ -1003,7 +1008,8 @@ def write_windows(iso, device, confirm, verify=True, expect_id=None):
         # ponytail: 5% is a rough allowance for FAT tables and cluster slack.
         if payload > plan["size"] * 0.95:
             refuse(f"files are {payload} bytes and the target is {plan['size']} bytes")
-        with held_device(plan["device"], plan["block"], exclusive=False, checked=plan["stat"]) as dst:
+        with held_device(plan["device"], plan["block"], exclusive=False,
+                         checked=plan["stat"], disk_id=plan.get("id")) as dst:
             fd = dst.fileno()
             target = f"/proc/{os.getpid()}/fd/{fd}" if plan["block"] else plan["device"]
             system.progress(45, "partitioning")
@@ -1107,7 +1113,7 @@ def cmd_write_root(args):
         else:
             plan = prepare_for_write(args.iso, args.device, args.confirm, plan["id"])
             write_raw(plan["iso"], plan["device"], plan["block"], verify=not args.no_verify,
-                      target_size=plan["size"], checked=plan["stat"])
+                      target_size=plan["size"], checked=plan["stat"], disk_id=plan["id"])
     except subprocess.CalledProcessError as err:
         refuse(f"command failed ({err.returncode}): {shlex.join(str(part) for part in err.cmd)}")
     except OSError as err:

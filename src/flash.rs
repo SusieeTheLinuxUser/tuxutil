@@ -1836,12 +1836,8 @@ fn hybrid_summary_line_has_boot(text: &str) -> bool {
 /// MBR or GPT system area (isohybrid, grub2-mbr, ...). Microsoft ISOs have no
 /// system area; their files are read with 7z.
 fn hybrid_boot_from_output(code: i32, text: &str, iso: &str) -> Result<bool, CliErr> {
-    if code < 0
-        || (code != 0
-            && !text.to_lowercase().contains("isohybrid")
-            && !text.contains("System area")
-            && !text.contains("No System Area"))
-    {
+    // A partial summary cannot override a failed inspection.
+    if code != 0 && !(code == 1 && text.contains("No System Area was loaded")) {
         return Err(refuse(format!(
             "xorriso could not inspect {iso}: {}",
             text.trim()

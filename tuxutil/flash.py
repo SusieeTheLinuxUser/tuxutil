@@ -622,8 +622,8 @@ def hybrid_boot(iso):
         check=False, capture_output=True, text=True,
     )
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    if proc.returncode < 0 or (proc.returncode != 0 and "isohybrid" not in text.lower()
-                               and "System area" not in text and "No System Area" not in text):
+    # A partial summary cannot override a failed inspection.
+    if proc.returncode != 0 and not (proc.returncode == 1 and "No System Area was loaded" in text):
         refuse(f"xorriso could not inspect {iso}: {text.strip()}")
     return re.search(r"System area summary:.*\b(MBR|GPT)\b", text) is not None
 

@@ -642,19 +642,19 @@ class WriteGuardTest(unittest.TestCase):
         self.assertNotIn("cancelled", output)
         self.assertTrue(target.read_bytes().endswith(b"END"))
 
-    def test_killed_inspector_never_starts_a_write(self):
+    def test_failed_inspector_never_starts_a_write(self):
         os.environ[flash.TEST_ENV] = "1"
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp, ".work")
             work.mkdir()
             iso, target = work / "x.iso", work / "disk.img"
             iso.write_bytes(b"new")
-            for tool in ("7z", "xorriso"):
+            for tool, status in (("7z", -signal.SIGKILL), ("xorriso", -signal.SIGKILL), ("xorriso", 5)):
                 target.write_bytes(b"keep")
                 def fake(cmd, **kwargs):
-                    code = -signal.SIGKILL if cmd[0] == tool else 0
+                    code = status if cmd[0] == tool else 0
                     return subprocess.CompletedProcess(cmd, code, "System area summary: MBR\n", "")
-                with self.subTest(tool=tool), mock.patch.object(system, "require_tools"), \
+                with self.subTest(tool=tool, status=status), mock.patch.object(system, "require_tools"), \
                         mock.patch.object(flash.signal, "signal"), \
                         mock.patch.object(flash.subprocess, "run", side_effect=fake):
                     with self.assertRaisesRegex(SystemExit, tool):

@@ -327,13 +327,17 @@ fn regular_file_outside_test_mode_is_refused() {
 // --- the real writer, on a regular file (test mode) ---
 
 #[test]
-fn killed_inspector_never_starts_a_write() {
-    for tool in ["7z", "xorriso"] {
+fn failed_inspector_never_starts_a_write() {
+    for (tool, failure) in [
+        ("7z", "kill -KILL $$"),
+        ("xorriso", "kill -KILL $$"),
+        ("xorriso", "exit 5"),
+    ] {
         let fx = Fixture::new(tool);
         write_stub(
             &fx.dir,
             tool,
-            "echo 'System area summary: MBR'; kill -KILL $$",
+            &format!("echo 'System area summary: MBR'; {failure}"),
         );
         let out = fx.run_write(&[]);
         assert_eq!(std::fs::read(&fx.stick).unwrap(), vec![0; 1000], "{tool}");

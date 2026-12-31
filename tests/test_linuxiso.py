@@ -563,6 +563,25 @@ class ImageSymlinkTest(unittest.TestCase):
         linuxiso._restore_resolv(self.root, saved)
         self.assertEqual(os.readlink(self.root / "etc/resolv.conf"), "../run/resolv.conf")
 
+    def test_skipped_boot_link_cannot_become_a_parent(self):
+        first = "/boot/grub/grub.cfg"
+        paths = [first, first + "/made/grub.cfg"]
+        work = self.root / "work"
+
+        def extract(cmd):
+            dest = Path(cmd[-1])
+            if cmd[-2] == first:
+                dest.symlink_to(self.outside)
+            else:
+                raise SystemExit("missing boot config")
+
+        with patch.object(linuxiso, "run", side_effect=extract) as run:
+            linuxiso._metadata_and_boot("x.iso", paths, work, {"squashfs": "/live/fs.squashfs"},
+                                        "L", self.args(kernel_arg=[], label=""), self.root, {})
+        self.assertEqual(run.call_count, 2)
+        self.assertFalse((self.outside / "made").exists())
+        self.assertTrue((work / "meta/boot/boot/grub/grub.cfg/made").is_dir())
+
     def test_symlinked_boot_config_is_left_alone(self):
         def extract(_iso, _path, dest):
             dest.parent.mkdir(parents=True, exist_ok=True)

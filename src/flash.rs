@@ -1523,14 +1523,7 @@ impl HeldDevice {
         let held = HeldDevice { file: Some(file) };
         held.check_rdev(expect_rdev)?;
         lock_exclusive(fd, LOCK_WAIT).map_err(in_use)?;
-        check_diskseq(id, || {
-            let mut seq = 0u64;
-            // BLKGETDISKSEQ writes one u64 to the supplied pointer.
-            if unsafe { libc::ioctl(fd, libc::_IOR::<u64>(0x12, 128), &mut seq) } < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(seq)
-        })?;
+        held.check_media(id)?;
         if !exclusive {
             // Only now: the desktop may have mounted the stick during the wait.
             // Read-only, as closing a writable open makes udev lock the disk.
@@ -1538,6 +1531,21 @@ impl HeldDevice {
             open(&own, libc::O_RDONLY | libc::O_EXCL).map_err(in_use)?;
         }
         Ok(held)
+    }
+
+    fn check_media(&self, id: Option<&str>) -> Result<(), CliErr> {
+        let Some(file) = self.file() else {
+            return Ok(());
+        };
+        let fd = file.as_raw_fd();
+        check_diskseq(id, || {
+            let mut seq = 0u64;
+            // BLKGETDISKSEQ writes one u64 to the supplied pointer.
+            if unsafe { libc::ioctl(fd, libc::_IOR::<u64>(0x12, 128), &mut seq) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(seq)
+        })
     }
 
     /// The held device, for writing and read-back through the same open.
@@ -2087,7 +2095,7 @@ pub fn partition_and_format_with(
     block: bool,
     test_mode: bool,
 ) -> Result<(u64, u64), CliErr> {
-    partition_and_format_on(target, target, block, test_mode)
+    partition_and_format_on(target, target, block, test_mode, || Ok(()))
 }
 
 /// Partition and format `tool_path`, after asserting on `assert_path`. For a
@@ -2099,9 +2107,11 @@ pub fn partition_and_format_on(
     tool_path: &str,
     block: bool,
     test_mode: bool,
+    check_media: impl Fn() -> Result<(), CliErr>,
 ) -> Result<(u64, u64), CliErr> {
     let _asserted = assert_writable_target_with(assert_path, block, test_mode, &real_meta)?;
     let target = tool_path.to_string();
+    check_media()?;
     system::run_opts(
         &[
             "sfdisk".into(),
@@ -2143,6 +2153,7 @@ pub fn partition_and_format_on(
     let length = psize * sector;
     // -I: the kernel still lists the old partitions (--no-tell-kernel), and
     // mkfs would refuse a disk with children. We already checked this target.
+    check_media()?;
     system::run(
         &[
             "mkfs.vfat".into(),
@@ -2165,7 +2176,12 @@ fn image_spec(target: &str, offset: u64) -> String {
     format!("{target}@@{offset}")
 }
 
-pub fn copy_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> {
+pub fn copy_tree(
+    src: &Path,
+    target: &str,
+    offset: u64,
+    check_media: impl Fn() -> Result<(), CliErr>,
+) -> Result<(), CliErr> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
         .map_err(write_failed)?
         .map(|entry| entry.map(|e| e.path()))
@@ -2185,6 +2201,7 @@ pub fn copy_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> {
     ];
     cmd.extend(entries.iter().map(|p| p.to_string_lossy().into_owned()));
     cmd.push("::/".into());
+    check_media()?;
     system::run_with(
         &cmd,
         true,
@@ -2470,14 +2487,19 @@ pub fn write_windows(
             // stick between check and write), the plain path for a test file.
         let tool_path = held.device_path().unwrap_or_else(|| plan.device.clone());
         held.check_rdev(plan.rdev)?;
-        let _held = held;
+        let check_media = || held.check_media(plan.id.as_deref());
         system::progress(45, "partitioning");
-        let (offset, _length) =
-            partition_and_format_on(&plan.device, &tool_path, plan.block, test_mode())?;
+        let (offset, _length) = partition_and_format_on(
+            &plan.device,
+            &tool_path,
+            plan.block,
+            test_mode(),
+            check_media,
+        )?;
         system::progress(55, "copying files");
-        copy_tree(&root, &tool_path, offset)?;
+        copy_tree(&root, &tool_path, offset, check_media)?;
         // fsync/drop the held fd itself — no pathname reopen.
-        if let Some(f) = _held.file() {
+        if let Some(f) = held.file() {
             let fd = f.as_raw_fd();
             let sync = unsafe { libc::fsync(fd) };
             let sync_err = std::io::Error::last_os_error();

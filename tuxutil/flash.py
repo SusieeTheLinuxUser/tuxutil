@@ -733,6 +733,15 @@ def assert_writable_target(path, block):
     return real
 
 
+def check_media(fd, disk_id):
+    # Old kernels without diskseq supply a three-field ID. Keep their existing checks.
+    if disk_id and disk_id.count(":") == 3:
+        # BLKGETDISKSEQ = _IOR(0x12, 128, __u64).
+        seq = fcntl.ioctl(fd, 0x80081280, bytes(8))
+        if str(int.from_bytes(seq, sys.byteorder)) != disk_id.rsplit(":", 1)[1]:
+            refuse("target changed media since the safety checks (diskseq mismatch)")
+
+
 @contextmanager
 def held_device(path, block, *, exclusive, checked=None, disk_id=None):
     """Keep the checked file descriptor open through writing and verification."""
@@ -746,12 +755,8 @@ def held_device(path, block, *, exclusive, checked=None, disk_id=None):
         if not os.path.samestat(held, os.stat(real)) or (
                 checked is not None and (not os.path.samestat(held, checked) or held.st_rdev != checked.st_rdev)):
             refuse(f"{path} changed since the safety checks")
-        # Old kernels without diskseq supply a three-field ID. Keep their existing checks.
-        if block and disk_id and disk_id.count(":") == 3:
-            # BLKGETDISKSEQ = _IOR(0x12, 128, __u64).
-            seq = fcntl.ioctl(fd, 0x80081280, bytes(8))
-            if str(int.from_bytes(seq, sys.byteorder)) != disk_id.rsplit(":", 1)[1]:
-                refuse(f"{path} changed media since the safety checks (diskseq mismatch)")
+        if block:
+            check_media(fd, disk_id)
         if block and not exclusive:
             # mkfs needs its own exclusive open. Probe after waiting for udev.
             os.close(os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_EXCL))
@@ -824,7 +829,7 @@ def mtools_env():
     return env
 
 
-def partition_and_format(target, block, held=None):
+def partition_and_format(target, block, held=None, disk_id=None):
     """MBR with one FAT32 partition (type 0x0C), formatted in place. No loop device.
 
     Not an EFI System Partition: Windows does not mount those, so Setup boots
@@ -836,6 +841,7 @@ def partition_and_format(target, block, held=None):
     target = assert_writable_target(target, block)
     if block and held is not None:
         target = f"/proc/{os.getpid()}/fd/{held.fileno()}"
+        check_media(held.fileno(), disk_id)
     system.run(
         ["sfdisk", "--wipe", "always", "--wipe-partitions", "always",
          "--no-reread", "--no-tell-kernel", target],
@@ -850,6 +856,8 @@ def partition_and_format(target, block, held=None):
     length = int(parts[0]["size"]) * sector
     # -I: the kernel still lists the old partitions (--no-tell-kernel), and mkfs would
     # refuse a disk with children. We already checked this target ourselves.
+    if block and held is not None:
+        check_media(held.fileno(), disk_id)
     system.run(["mkfs.vfat", "-I", "-F", "32", "-n", "TUXUTIL", f"--offset={mkfs_offset}",
                 target, str(length // 1024)])
     return offset, length
@@ -874,11 +882,13 @@ def image_spec(target, offset):
     return f"{target}@@{offset}"
 
 
-def copy_tree(src, target, offset):
+def copy_tree(src, target, offset, held=None, disk_id=None):
     entries = sorted(path for path in Path(src).iterdir())
     # -o: don't prompt when a name already exists. stdin is closed so mtools
     # cannot fall back to an interactive question.
     cmd = ["mcopy", "-b", "-s", "-n", "-o", "-i", image_spec(target, offset), *map(str, entries), "::/"]
+    if held is not None:
+        check_media(held.fileno(), disk_id)
     system.run(cmd, env=mtools_env(), stdin=subprocess.DEVNULL)
 
 
@@ -1013,9 +1023,9 @@ def write_windows(iso, device, confirm, verify=True, expect_id=None):
             fd = dst.fileno()
             target = f"/proc/{os.getpid()}/fd/{fd}" if plan["block"] else plan["device"]
             system.progress(45, "partitioning")
-            offset, _length = partition_and_format(plan["device"], plan["block"], dst)
+            offset, _length = partition_and_format(plan["device"], plan["block"], dst, plan.get("id"))
             system.progress(55, "copying files")
-            copy_tree(root, target, offset)
+            copy_tree(root, target, offset, dst if plan["block"] else None, plan.get("id"))
             os.fsync(fd)
             drop_cache(fd, target)
             if verify:

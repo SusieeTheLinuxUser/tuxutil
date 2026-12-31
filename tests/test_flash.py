@@ -713,6 +713,43 @@ class WriteGuardTest(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"keep")
             self.assertEqual((work / "unplugged").read_bytes(), b"old")
 
+    def test_recheck_card_before_each_windows_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            os.environ[flash.WORK_ENV] = str(work)
+            target = work / "disk.img"
+            target.write_bytes(b"old" * 1000)
+            plan = {"block": True, "size": 3000, "device": str(target), "stat": target.stat(), "id": "3000:R:S:17"}
+            table = {"partitiontable": {"partitions": [{"start": 2048, "size": 4096}]}}
+
+            def extract(_iso, dest):
+                (dest / "sources").mkdir(parents=True)
+                (dest / "sources/install.wim").write_bytes(b"wim")
+
+            def tool(cmd, **kwargs):
+                if cmd[0] in ("sfdisk", "mkfs.vfat", "mcopy"):
+                    writes.append(cmd[0])
+
+            def sequence(fd, request, buf):
+                return (18 if len(writes) == swap_after else 17).to_bytes(8, sys.byteorder)
+
+            with mock.patch.object(flash, "assert_writable_target", return_value=str(target)), \
+                    mock.patch.object(flash, "prepare_for_write", return_value=plan), \
+                    mock.patch.object(flash, "extract_iso", extract), mock.patch.object(system, "require_tools"), \
+                    mock.patch.object(flash, "capture", return_value=json.dumps(table)), \
+                    mock.patch.object(flash.fcntl, "ioctl", side_effect=sequence), \
+                    mock.patch.object(system, "run", side_effect=tool):
+                for swap_after in (1, 2, None):
+                    writes = []
+                    with self.subTest(swap_after=swap_after):
+                        if swap_after:
+                            with self.assertRaisesRegex(SystemExit, "diskseq"):
+                                flash.write_windows("win.iso", str(target), str(target), verify=False)
+                        else:
+                            flash.write_windows("win.iso", str(target), str(target), verify=False)
+                        self.assertEqual(writes, ["sfdisk", "mkfs.vfat", "mcopy"][:swap_after])
+
     def test_windows_tools_keep_the_same_target_after_partitioning(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp, ".work")

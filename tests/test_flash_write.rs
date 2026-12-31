@@ -642,6 +642,53 @@ fn losing_the_gui_stops_the_tool_and_removes_the_scratch_folder() {
 // --- the Windows (FAT hybrid) path, refused before any wipe ---
 
 #[test]
+fn recheck_card_before_format() {
+    // Isolate the fake tool PATH from the other tests in this process.
+    if std::env::var_os("TUXUTIL_TEST_CARD").is_none() {
+        let fx = Fixture::new("card-tools");
+        write_stub(
+            &fx.dir,
+            "sfdisk",
+            r#"
+            if [ "$1" = --json ]; then
+                echo '{"partitiontable":{"partitions":[{"start":2048,"size":4096}]}}'
+            else
+                echo partitioned > "$TUXUTIL_TEST_CARD"
+            fi
+        "#,
+        );
+        write_stub(
+            &fx.dir,
+            "mkfs.vfat",
+            r#"echo formatted > "$TUXUTIL_TEST_CARD""#,
+        );
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recheck_card_before_format"])
+            .env("PATH", &fx.dir)
+            .env("TUXUTIL_TEST_CARD", fx.dir.join("stage"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let stage = PathBuf::from(std::env::var_os("TUXUTIL_TEST_CARD").unwrap());
+    for swapped in [true, false] {
+        let target = stage.parent().unwrap().join(".work/stick.img");
+        let target = target.to_str().unwrap();
+        let result = tuxutil::flash::partition_and_format_on(target, target, false, true, || {
+            let seq = if swapped && stage.exists() { 18 } else { 17 };
+            if seq != 17 {
+                return Err(tuxutil::flash::refuse("diskseq mismatch".into()));
+            }
+            Ok(())
+        });
+        assert_eq!(result.is_err(), swapped);
+        let expected = if swapped { "partitioned" } else { "formatted" };
+        assert_eq!(std::fs::read_to_string(&stage).unwrap().trim(), expected);
+    }
+}
+
+#[test]
 fn windows_path_refuses_a_too_small_target_before_wiping() {
     let fx = Fixture::new("winsmall");
     // 7z lists a sources/install.wim (so detect_mode picks "windows") and
@@ -768,11 +815,12 @@ fn fat_partition_copy_and_verify_on_an_image_file() {
             &fd_path,
             false,
             true,
+            || Ok(()),
         )
         .unwrap();
         assert_eq!(fd_offset, offset);
         let files = tuxutil::flash::tree_files(&src).unwrap();
-        tuxutil::flash::copy_tree(&src, &fd_path, fd_offset).unwrap();
+        tuxutil::flash::copy_tree(&src, &fd_path, fd_offset, || Ok(())).unwrap();
         tuxutil::flash::verify_tree(&src, &fd_path, fd_offset, &files).unwrap();
     }
     assert!(length > 32 * 1024 * 1024);
@@ -787,7 +835,7 @@ fn fat_partition_copy_and_verify_on_an_image_file() {
     assert_eq!(table["partitiontable"]["partitions"][0]["type"], "c");
 
     let files = tuxutil::flash::tree_files(&src).unwrap();
-    tuxutil::flash::copy_tree(&src, target.to_str().unwrap(), offset).unwrap();
+    tuxutil::flash::copy_tree(&src, target.to_str().unwrap(), offset, || Ok(())).unwrap();
     tuxutil::flash::verify_tree(&src, target.to_str().unwrap(), offset, &files).unwrap();
     // still a regular file: test mode never opened a block device
     assert!(target.metadata().unwrap().is_file());

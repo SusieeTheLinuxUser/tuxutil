@@ -49,7 +49,7 @@
       [
         "sh",
         "-c",
-        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-swappiness.conf\nold=$(sysctl -n vm.swappiness)\ntmp=$conf.tmp.$$\ntrap 'rm -f \"$tmp\"' EXIT\nprintf '%s\\n' 'vm.swappiness=10' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    printf '%s\\n' \"$old\" > \"$conf.prev\" || { rm -f \"$conf.prev\"; exit 1; }\n    trap 'rm -f \"$tmp\" \"$conf.prev\"' EXIT\nfi\nsysctl -q -w vm.swappiness=10\nif ! mv -T \"$tmp\" \"$conf\"; then\n    sysctl -q -w vm.swappiness=\"$old\"\n    exit 1\nfi\ntrap - EXIT\n"
+        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-swappiness.conf\nold=$(sysctl -n vm.swappiness)\ntmp=$conf.tmp.$$\ncleanup() {\n    trap '' INT TERM HUP\n    # After the rename the config is committed and Undo needs the backup.\n    [ -f \"$tmp\" ] || return 0\n    if [ \"$restore\" = yes ] && ! sysctl -q -w vm.swappiness=\"$old\"; then\n        rm -f \"$tmp\"\n        return 1\n    fi\n    rm -f \"$tmp\"\n    if [ \"$new_prev\" = yes ]; then rm -f \"$conf.prev\"; fi\n}\nnew_prev=no\nrestore=no\ntrap cleanup EXIT\ntrap 'exit 1' INT TERM HUP\nprintf '%s\\n' 'vm.swappiness=10' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    new_prev=yes\n    printf '%s\\n' \"$old\" > \"$conf.prev\"\nfi\nrestore=yes\nsysctl -q -w vm.swappiness=10\nmv -T \"$tmp\" \"$conf\"\ntrap - EXIT INT TERM HUP\n"
       ]
     ],
     "undo": [
@@ -532,7 +532,7 @@
       [
         "sh",
         "-c",
-        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-max-map-count.conf\nold=$(sysctl -n vm.max_map_count)\ntmp=$conf.tmp.$$\ntrap 'rm -f \"$tmp\"' EXIT\nprintf '%s\\n' 'vm.max_map_count=1048576' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    printf '%s\\n' \"$old\" > \"$conf.prev\" || { rm -f \"$conf.prev\"; exit 1; }\n    trap 'rm -f \"$tmp\" \"$conf.prev\"' EXIT\nfi\nsysctl -q -w vm.max_map_count=1048576\nif ! mv -T \"$tmp\" \"$conf\"; then\n    sysctl -q -w vm.max_map_count=\"$old\"\n    exit 1\nfi\ntrap - EXIT\n"
+        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-max-map-count.conf\nold=$(sysctl -n vm.max_map_count)\ntmp=$conf.tmp.$$\ncleanup() {\n    trap '' INT TERM HUP\n    # After the rename the config is committed and Undo needs the backup.\n    [ -f \"$tmp\" ] || return 0\n    if [ \"$restore\" = yes ] && ! sysctl -q -w vm.max_map_count=\"$old\"; then\n        rm -f \"$tmp\"\n        return 1\n    fi\n    rm -f \"$tmp\"\n    if [ \"$new_prev\" = yes ]; then rm -f \"$conf.prev\"; fi\n}\nnew_prev=no\nrestore=no\ntrap cleanup EXIT\ntrap 'exit 1' INT TERM HUP\nprintf '%s\\n' 'vm.max_map_count=1048576' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    new_prev=yes\n    printf '%s\\n' \"$old\" > \"$conf.prev\"\nfi\nrestore=yes\nsysctl -q -w vm.max_map_count=1048576\nmv -T \"$tmp\" \"$conf\"\ntrap - EXIT INT TERM HUP\n"
       ]
     ],
     "undo": [
@@ -764,7 +764,7 @@
       [
         "sh",
         "-c",
-        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-inotify-watches.conf\nold=$(sysctl -n fs.inotify.max_user_watches)\ntmp=$conf.tmp.$$\ntrap 'rm -f \"$tmp\"' EXIT\nprintf '%s\\n' 'fs.inotify.max_user_watches=524288' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    printf '%s\\n' \"$old\" > \"$conf.prev\" || { rm -f \"$conf.prev\"; exit 1; }\n    trap 'rm -f \"$tmp\" \"$conf.prev\"' EXIT\nfi\nsysctl -q -w fs.inotify.max_user_watches=524288\nif ! mv -T \"$tmp\" \"$conf\"; then\n    sysctl -q -w fs.inotify.max_user_watches=\"$old\"\n    exit 1\nfi\ntrap - EXIT\n"
+        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-inotify-watches.conf\nold=$(sysctl -n fs.inotify.max_user_watches)\ntmp=$conf.tmp.$$\ncleanup() {\n    trap '' INT TERM HUP\n    # After the rename the config is committed and Undo needs the backup.\n    [ -f \"$tmp\" ] || return 0\n    if [ \"$restore\" = yes ] && ! sysctl -q -w fs.inotify.max_user_watches=\"$old\"; then\n        rm -f \"$tmp\"\n        return 1\n    fi\n    rm -f \"$tmp\"\n    if [ \"$new_prev\" = yes ]; then rm -f \"$conf.prev\"; fi\n}\nnew_prev=no\nrestore=no\ntrap cleanup EXIT\ntrap 'exit 1' INT TERM HUP\nprintf '%s\\n' 'fs.inotify.max_user_watches=524288' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    new_prev=yes\n    printf '%s\\n' \"$old\" > \"$conf.prev\"\nfi\nrestore=yes\nsysctl -q -w fs.inotify.max_user_watches=524288\nmv -T \"$tmp\" \"$conf\"\ntrap - EXIT INT TERM HUP\n"
       ]
     ],
     "undo": [
@@ -1028,7 +1028,7 @@
       [
         "sh",
         "-c",
-        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-vfs-cache-pressure.conf\nold=$(sysctl -n vm.vfs_cache_pressure)\ntmp=$conf.tmp.$$\ntrap 'rm -f \"$tmp\"' EXIT\nprintf '%s\\n' 'vm.vfs_cache_pressure=50' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    printf '%s\\n' \"$old\" > \"$conf.prev\" || { rm -f \"$conf.prev\"; exit 1; }\n    trap 'rm -f \"$tmp\" \"$conf.prev\"' EXIT\nfi\nsysctl -q -w vm.vfs_cache_pressure=50\nif ! mv -T \"$tmp\" \"$conf\"; then\n    sysctl -q -w vm.vfs_cache_pressure=\"$old\"\n    exit 1\nfi\ntrap - EXIT\n"
+        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-vfs-cache-pressure.conf\nold=$(sysctl -n vm.vfs_cache_pressure)\ntmp=$conf.tmp.$$\ncleanup() {\n    trap '' INT TERM HUP\n    # After the rename the config is committed and Undo needs the backup.\n    [ -f \"$tmp\" ] || return 0\n    if [ \"$restore\" = yes ] && ! sysctl -q -w vm.vfs_cache_pressure=\"$old\"; then\n        rm -f \"$tmp\"\n        return 1\n    fi\n    rm -f \"$tmp\"\n    if [ \"$new_prev\" = yes ]; then rm -f \"$conf.prev\"; fi\n}\nnew_prev=no\nrestore=no\ntrap cleanup EXIT\ntrap 'exit 1' INT TERM HUP\nprintf '%s\\n' 'vm.vfs_cache_pressure=50' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    new_prev=yes\n    printf '%s\\n' \"$old\" > \"$conf.prev\"\nfi\nrestore=yes\nsysctl -q -w vm.vfs_cache_pressure=50\nmv -T \"$tmp\" \"$conf\"\ntrap - EXIT INT TERM HUP\n"
       ]
     ],
     "undo": [

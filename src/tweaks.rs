@@ -78,9 +78,10 @@ pub fn select<'a>(catalog: &'a [Value], ids: &[String]) -> Result<Vec<&'a Value>
     let mut missing = Vec::new();
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for id in ids.iter().filter(|id| seen.insert(*id)) {
+    for id in ids {
         match catalog.iter().find(|t| t["id"].as_str() == Some(id)) {
-            Some(t) => out.push(t),
+            Some(t) if seen.insert(id) => out.push(t),
+            Some(_) => {}
             None => missing.push(id.clone()),
         }
     }
@@ -454,8 +455,12 @@ mod tests {
     #[test]
     fn select_reports_unknown_ids() {
         let catalog = load().unwrap();
-        let err = select(&catalog, &["bogus".to_string()]).unwrap_err();
-        assert_eq!(err, "Unknown tweak(s): bogus");
+        let err = select(
+            &catalog,
+            &["bogus".into(), "tcp-bbr".into(), "bogus".into()],
+        )
+        .unwrap_err();
+        assert_eq!(err, "Unknown tweak(s): bogus, bogus");
     }
 
     #[test]

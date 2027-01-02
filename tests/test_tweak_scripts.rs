@@ -209,6 +209,61 @@ fn sysctl_failures_keep_the_live_values_and_allow_retry() {
 }
 
 #[test]
+fn interrupted_sysctl_restores_or_keeps_the_original_for_retry() {
+    for id in [
+        "swappiness",
+        "max-map-count",
+        "inotify-watches",
+        "vfs-cache-pressure",
+    ] {
+        let t = tweak(id);
+        let prev = format!("sysctl.d/99-tuxutil-{id}.conf.prev");
+        let etc = Etc::new(id);
+        etc.write("sysctl.d/other.conf", "");
+        let bin = etc.dir.join("bin");
+        common::write_stub(
+            &bin,
+            "sysctl",
+            r#"
+            cd "${0%/*}" || exit 1
+            if [ "$1" = -n ]; then cat live; exit; fi
+            mode=$(cat mode)
+            value=${3#*=}
+            if [ "$value" = 42 ] && [ "$mode" = failed-restore ]; then exit 1; fi
+            echo "$value" > live
+            if [ "$value" != 42 ] && [ "$mode" != retry ]; then
+                if [ "$mode" = failed-restore ]; then mode=TERM; fi
+                kill -s "$mode" "$PPID"
+            fi
+        "#,
+        );
+        for mode in ["INT", "TERM", "HUP", "failed-restore"] {
+            std::fs::write(bin.join("live"), "42\n").unwrap();
+            std::fs::write(bin.join("mode"), mode).unwrap();
+            assert!(!etc.succeeds(&t["apply"][0]), "{id} {mode}");
+            assert!(!etc.succeeds(&t["check"]));
+            if mode != "failed-restore" {
+                assert_eq!(
+                    std::fs::read_to_string(bin.join("live")).unwrap(),
+                    "42\n",
+                    "{id} {mode}"
+                );
+                assert!(!etc.exists(&prev));
+            }
+        }
+        assert_eq!(etc.read(&prev), "42\n");
+        // Another interrupted attempt must not discard the earlier backup.
+        std::fs::write(bin.join("mode"), "TERM").unwrap();
+        assert!(!etc.succeeds(&t["apply"][0]));
+        assert_eq!(etc.read(&prev), "42\n");
+        std::fs::write(bin.join("mode"), "retry").unwrap();
+        etc.apply(&t);
+        etc.undo(&t);
+        assert_eq!(std::fs::read_to_string(bin.join("live")).unwrap(), "42\n");
+    }
+}
+
+#[test]
 fn interrupted_bbr_restores_or_keeps_backups() {
     let t = tweak("tcp-bbr");
     for signal in ["INT", "TERM", "HUP", "failed-restore"] {

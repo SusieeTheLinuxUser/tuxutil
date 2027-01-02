@@ -3,6 +3,8 @@
 //! tests/test_tweaks.py. PATH holds links to a few text tools and nothing else,
 //! so a script that calls systemctl, pacman or the like fails instead of running it.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -54,6 +56,10 @@ impl Etc {
 
     /// Run one catalog argv with every /etc pointing at the scratch dir.
     fn succeeds(&self, argv: &Value) -> bool {
+        self.run_with_stdout(argv, std::process::Stdio::inherit())
+    }
+
+    fn run_with_stdout(&self, argv: &Value, stdout: std::process::Stdio) -> bool {
         let etc = self.dir.join("etc");
         let argv: Vec<String> = argv
             .as_array()
@@ -65,7 +71,8 @@ impl Etc {
             "sh" => (PathBuf::from("/bin/sh"), &argv[1..]),
             tool => (self.dir.join("bin").join(tool), &argv[1..]),
         };
-        Command::new(program)
+        common::allow_cancel(&mut Command::new(program))
+            .stdout(stdout)
             .args(args)
             .env("PATH", self.dir.join("bin"))
             .status()
@@ -96,6 +103,234 @@ fn tweak(id: &str) -> Value {
         .into_iter()
         .find(|t| t["id"] == id)
         .unwrap()
+}
+
+#[test]
+fn sysctl_writes_survive_a_closed_output_pipe() {
+    let etc = Etc::new("closed-pipe");
+    etc.write("sysctl.d/other.conf", "");
+    common::write_stub(
+        &etc.dir.join("bin"),
+        "sysctl",
+        r#"
+        if [ "$1" = -n ]; then echo 42; exit; fi
+        quiet=no
+        if [ "$1" = -q ]; then quiet=yes; shift; fi
+        [ "$1" = -w ] || exit 1
+        echo "$2" >> "${0%/*}/writes"
+        if [ "$quiet" = no ]; then echo "$2"; fi
+    "#,
+    );
+    for id in [
+        "swappiness",
+        "max-map-count",
+        "inotify-watches",
+        "vfs-cache-pressure",
+        "tcp-bbr",
+    ] {
+        let t = tweak(id);
+        for action in ["apply", "undo"] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            assert!(
+                etc.run_with_stdout(&t[action][0], writer.into()),
+                "{action} {id}"
+            );
+            assert_eq!(etc.succeeds(&t["check"]), action == "apply");
+        }
+    }
+    let writes = std::fs::read_to_string(etc.dir.join("bin/writes")).unwrap();
+    assert_eq!(
+        writes.lines().filter(|line| line.ends_with("=42")).count(),
+        6
+    );
+}
+
+#[test]
+fn sysctl_failures_keep_the_live_values_and_allow_retry() {
+    let etc = Etc::new("sysctl");
+    let bin = etc.dir.join("bin");
+    common::write_stub(
+        &bin,
+        "sysctl",
+        r#"
+        cd "${0%/*}" || exit 1
+        if [ "$1" = -q ]; then shift; fi
+        key=${2%%=*}
+        if [ "$1" = -n ]; then cat "$key"; exit; fi
+        [ "$2" != "$(cat refuse)" ] || exit 1
+        printf '%s\n' "${2#*=}" > "$key"
+    "#,
+    );
+    let mut failures = Vec::new();
+    for (id, key, old, new) in [
+        ("swappiness", "vm.swappiness", "20", "10"),
+        ("max-map-count", "vm.max_map_count", "90000", "1048576"),
+        (
+            "inotify-watches",
+            "fs.inotify.max_user_watches",
+            "12000",
+            "524288",
+        ),
+        ("vfs-cache-pressure", "vm.vfs_cache_pressure", "75", "50"),
+        ("tcp-bbr", "net.core.default_qdisc", "cake", "fq"),
+    ] {
+        let t = tweak(id);
+        let cc = "net.ipv4.tcp_congestion_control";
+        etc.write("sysctl.d/other.conf", "untouched");
+        std::fs::write(bin.join(cc), "reno\n").unwrap();
+        std::fs::write(bin.join(key), old).unwrap();
+        std::fs::write(bin.join("refuse"), format!("{key}={new}")).unwrap();
+        assert!(!etc.succeeds(&t["apply"][0]));
+        if etc.succeeds(&t["check"]) || std::fs::read_to_string(bin.join(cc)).unwrap() != "reno\n" {
+            failures.push(format!("{id} left changes after failed apply"));
+        }
+        std::fs::write(bin.join("refuse"), "").unwrap();
+        etc.apply(&t);
+        let refused = if id == "tcp-bbr" {
+            format!("{cc}=reno")
+        } else {
+            format!("{key}={old}")
+        };
+        std::fs::write(bin.join("refuse"), refused).unwrap();
+        assert!(!etc.succeeds(&t["undo"][0]));
+        if !etc.succeeds(&t["check"])
+            || std::fs::read_to_string(bin.join(key)).unwrap().trim() != new
+        {
+            failures.push(format!("{id} cannot retry undo"));
+            continue;
+        }
+        std::fs::write(bin.join("refuse"), "").unwrap();
+        etc.undo(&t);
+        assert_eq!(std::fs::read_to_string(bin.join(key)).unwrap().trim(), old);
+        assert_eq!(std::fs::read_to_string(bin.join(cc)).unwrap(), "reno\n");
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn interrupted_sysctl_restores_or_keeps_the_original_for_retry() {
+    for id in [
+        "swappiness",
+        "max-map-count",
+        "inotify-watches",
+        "vfs-cache-pressure",
+    ] {
+        let t = tweak(id);
+        let prev = format!("sysctl.d/99-tuxutil-{id}.conf.prev");
+        let etc = Etc::new(id);
+        etc.write("sysctl.d/other.conf", "");
+        let bin = etc.dir.join("bin");
+        common::write_stub(
+            &bin,
+            "sysctl",
+            r#"
+            cd "${0%/*}" || exit 1
+            if [ "$1" = -n ]; then cat live; exit; fi
+            mode=$(cat mode)
+            value=${3#*=}
+            if [ "$value" = 42 ] && [ "$mode" = failed-restore ]; then exit 1; fi
+            echo "$value" > live
+            if [ "$value" != 42 ] && [ "$mode" != retry ]; then
+                if [ "$mode" = failed-restore ]; then mode=TERM; fi
+                kill -s "$mode" "$PPID"
+            fi
+        "#,
+        );
+        for mode in ["INT", "TERM", "HUP", "failed-restore"] {
+            std::fs::write(bin.join("live"), "42\n").unwrap();
+            std::fs::write(bin.join("mode"), mode).unwrap();
+            assert!(!etc.succeeds(&t["apply"][0]), "{id} {mode}");
+            assert!(!etc.succeeds(&t["check"]));
+            if mode != "failed-restore" {
+                assert_eq!(
+                    std::fs::read_to_string(bin.join("live")).unwrap(),
+                    "42\n",
+                    "{id} {mode}"
+                );
+                assert!(!etc.exists(&prev));
+            }
+        }
+        assert_eq!(etc.read(&prev), "42\n");
+        // Another interrupted attempt must not discard the earlier backup.
+        std::fs::write(bin.join("mode"), "TERM").unwrap();
+        assert!(!etc.succeeds(&t["apply"][0]));
+        assert_eq!(etc.read(&prev), "42\n");
+        std::fs::write(bin.join("mode"), "retry").unwrap();
+        etc.apply(&t);
+        etc.undo(&t);
+        assert_eq!(std::fs::read_to_string(bin.join("live")).unwrap(), "42\n");
+    }
+}
+
+#[test]
+fn interrupted_bbr_restores_or_keeps_backups() {
+    let t = tweak("tcp-bbr");
+    for signal in ["INT", "TERM", "HUP", "failed-restore"] {
+        let etc = Etc::new(signal);
+        etc.write("sysctl.d/other.conf", "");
+        let bin = etc.dir.join("bin");
+        std::fs::write(bin.join("cc"), "reno\n").unwrap();
+        std::fs::write(bin.join("signal"), signal).unwrap();
+        common::write_stub(
+            &bin,
+            "sysctl",
+            r#"
+            cd "${0%/*}" || exit 1
+            sig=$(cat signal)
+            if [ "$1" = -q ]; then shift; fi
+            case "$2" in
+                net.core.default_qdisc) echo cake ;;
+                net.ipv4.tcp_congestion_control) cat cc ;;
+                *=bbr) echo bbr > cc
+                       if [ "$sig" = failed-restore ]; then sig=TERM; fi
+                       kill -s "$sig" "$PPID" ;;
+                *=reno) [ "$sig" != failed-restore ] || exit 1; echo reno > cc ;;
+            esac
+        "#,
+        );
+        assert!(!etc.succeeds(&t["apply"][0]));
+        assert!(!etc.succeeds(&t["check"]));
+        if signal == "failed-restore" {
+            assert_eq!(etc.read("sysctl.d/99-tuxutil-bbr.conf.cc.prev"), "reno\n");
+            assert_eq!(
+                etc.read("sysctl.d/99-tuxutil-bbr.conf.qdisc.prev"),
+                "cake\n"
+            );
+        } else {
+            assert_eq!(std::fs::read_to_string(bin.join("cc")).unwrap(), "reno\n");
+            assert!(!etc.exists("sysctl.d/99-tuxutil-bbr.conf.cc.prev"));
+        }
+    }
+}
+
+#[test]
+fn failed_config_removal_keeps_undo_values() {
+    let etc = Etc::new("remove");
+    common::write_stub(&etc.dir.join("bin"), "sysctl", "echo cake");
+    for id in [
+        "tcp-bbr",
+        "swappiness",
+        "max-map-count",
+        "inotify-watches",
+        "vfs-cache-pressure",
+    ] {
+        let name = id.strip_prefix("tcp-").unwrap_or(id);
+        let conf = format!("sysctl.d/99-tuxutil-{name}.conf");
+        etc.write(&format!("{conf}/keep"), "cannot unlink a directory");
+        let suffixes: &[&str] = if id == "tcp-bbr" {
+            &["cc.prev", "qdisc.prev"]
+        } else {
+            &["prev"]
+        };
+        for suffix in suffixes {
+            etc.write(&format!("{conf}.{suffix}"), "42");
+        }
+        assert!(!etc.succeeds(&tweak(id)["undo"][0]));
+        for suffix in suffixes {
+            assert!(etc.exists(&format!("{conf}.{suffix}")), "{id}");
+        }
+    }
 }
 
 #[test]

@@ -91,6 +91,10 @@ def expected_commands(tweak, key):
 
 
 class CatalogTest(unittest.TestCase):
+    def test_select_once_in_order(self):
+        chosen = tweaks.select(tweaks.load(), ["tcp-bbr", "swappiness", "tcp-bbr"])
+        self.assertEqual([t["id"] for t in chosen], ["tcp-bbr", "swappiness"])
+
     def test_catalog_shape(self):
         catalog = tweaks.load()
         self.assertGreaterEqual(len(catalog), 30)
@@ -212,7 +216,7 @@ class DryRunTest(unittest.TestCase):
             rc, out, err = invoke(["--dry-run", "tweaks", "undo", "swappiness"])
         self.assertEqual(rc, 0, err)
         self.assertNotIn("skipping", out)
-        self.assertIn("sysctl -w", commands(out)[0][2])
+        self.assertIn("sysctl -q -w", commands(out)[0][2])
 
     def test_dry_run_does_not_execute(self):
         with as_family("arch"), query_returning(1), mock.patch("tuxutil.system.subprocess.run") as run:

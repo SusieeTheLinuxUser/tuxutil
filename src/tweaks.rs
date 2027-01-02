@@ -77,9 +77,11 @@ fn py_bool(value: &Value) -> bool {
 pub fn select<'a>(catalog: &'a [Value], ids: &[String]) -> Result<Vec<&'a Value>, String> {
     let mut missing = Vec::new();
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for id in ids {
         match catalog.iter().find(|t| t["id"].as_str() == Some(id)) {
-            Some(t) => out.push(t),
+            Some(t) if seen.insert(id) => out.push(t),
+            Some(_) => {}
             None => missing.push(id.clone()),
         }
     }
@@ -441,10 +443,24 @@ mod tests {
     }
 
     #[test]
+    fn select_once_in_order() {
+        let catalog = load().unwrap();
+        let ids = ["tcp-bbr", "swappiness", "tcp-bbr"].map(String::from);
+        let chosen = select(&catalog, &ids).unwrap();
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[0]["id"], "tcp-bbr");
+        assert_eq!(chosen[1]["id"], "swappiness");
+    }
+
+    #[test]
     fn select_reports_unknown_ids() {
         let catalog = load().unwrap();
-        let err = select(&catalog, &["bogus".to_string()]).unwrap_err();
-        assert_eq!(err, "Unknown tweak(s): bogus");
+        let err = select(
+            &catalog,
+            &["bogus".into(), "tcp-bbr".into(), "bogus".into()],
+        )
+        .unwrap_err();
+        assert_eq!(err, "Unknown tweak(s): bogus, bogus");
     }
 
     #[test]

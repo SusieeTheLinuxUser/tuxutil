@@ -49,14 +49,14 @@
       [
         "sh",
         "-c",
-        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-swappiness.conf.prev\nif [ ! -f \"$prevfile\" ]; then\n    old=$(sysctl -n vm.swappiness)\n    printf '%s\\n' \"$old\" > \"$prevfile\"\nfi\nprintf '%s\\n' 'vm.swappiness=10' > /etc/sysctl.d/99-tuxutil-swappiness.conf\nsysctl -w vm.swappiness=10\n"
+        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-swappiness.conf\nold=$(sysctl -n vm.swappiness)\ntmp=$conf.tmp.$$\ncleanup() {\n    trap '' INT TERM HUP\n    # After the rename the config is committed and Undo needs the backup.\n    [ -f \"$tmp\" ] || return 0\n    if [ \"$restore\" = yes ] && ! sysctl -q -w vm.swappiness=\"$old\"; then\n        rm -f \"$tmp\"\n        return 1\n    fi\n    rm -f \"$tmp\"\n    if [ \"$new_prev\" = yes ]; then rm -f \"$conf.prev\"; fi\n}\nnew_prev=no\nrestore=no\ntrap cleanup EXIT\ntrap 'exit 1' INT TERM HUP\nprintf '%s\\n' 'vm.swappiness=10' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    new_prev=yes\n    printf '%s\\n' \"$old\" > \"$conf.prev\"\nfi\nrestore=yes\nsysctl -q -w vm.swappiness=10\nmv -T \"$tmp\" \"$conf\"\ntrap - EXIT INT TERM HUP\n"
       ]
     ],
     "undo": [
       [
         "sh",
         "-c",
-        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-swappiness.conf.prev\nif [ -f \"$prevfile\" ]; then old=$(cat \"$prevfile\"); else old=60; fi\nif [ -z \"$old\" ]; then old=60; fi\ncase $old in\n    *[!0-9A-Za-z._-]*) old=60 ;;\nesac\nrm -f /etc/sysctl.d/99-tuxutil-swappiness.conf \"$prevfile\"\nsysctl -w vm.swappiness=\"$old\"\n"
+        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-swappiness.conf.prev\nif [ -f \"$prevfile\" ]; then old=$(cat \"$prevfile\"); else old=60; fi\nif [ -z \"$old\" ]; then old=60; fi\ncase $old in\n    *[!0-9A-Za-z._-]*) old=60 ;;\nesac\nsysctl -q -w vm.swappiness=\"$old\"\nrm -f /etc/sysctl.d/99-tuxutil-swappiness.conf\nrm -f \"$prevfile\"\n"
       ]
     ],
     "check": [
@@ -532,14 +532,14 @@
       [
         "sh",
         "-c",
-        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-max-map-count.conf.prev\nif [ ! -f \"$prevfile\" ]; then\n    old=$(sysctl -n vm.max_map_count)\n    printf '%s\\n' \"$old\" > \"$prevfile\"\nfi\nprintf '%s\\n' 'vm.max_map_count=1048576' > /etc/sysctl.d/99-tuxutil-max-map-count.conf\nsysctl -w vm.max_map_count=1048576\n"
+        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-max-map-count.conf\nold=$(sysctl -n vm.max_map_count)\ntmp=$conf.tmp.$$\ncleanup() {\n    trap '' INT TERM HUP\n    # After the rename the config is committed and Undo needs the backup.\n    [ -f \"$tmp\" ] || return 0\n    if [ \"$restore\" = yes ] && ! sysctl -q -w vm.max_map_count=\"$old\"; then\n        rm -f \"$tmp\"\n        return 1\n    fi\n    rm -f \"$tmp\"\n    if [ \"$new_prev\" = yes ]; then rm -f \"$conf.prev\"; fi\n}\nnew_prev=no\nrestore=no\ntrap cleanup EXIT\ntrap 'exit 1' INT TERM HUP\nprintf '%s\\n' 'vm.max_map_count=1048576' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    new_prev=yes\n    printf '%s\\n' \"$old\" > \"$conf.prev\"\nfi\nrestore=yes\nsysctl -q -w vm.max_map_count=1048576\nmv -T \"$tmp\" \"$conf\"\ntrap - EXIT INT TERM HUP\n"
       ]
     ],
     "undo": [
       [
         "sh",
         "-c",
-        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-max-map-count.conf.prev\nif [ -f \"$prevfile\" ]; then old=$(cat \"$prevfile\"); else old=65530; fi\nif [ -z \"$old\" ]; then old=65530; fi\ncase $old in\n    *[!0-9A-Za-z._-]*) old=65530 ;;\nesac\nrm -f /etc/sysctl.d/99-tuxutil-max-map-count.conf \"$prevfile\"\nsysctl -w vm.max_map_count=\"$old\"\n"
+        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-max-map-count.conf.prev\nif [ -f \"$prevfile\" ]; then old=$(cat \"$prevfile\"); else old=65530; fi\nif [ -z \"$old\" ]; then old=65530; fi\ncase $old in\n    *[!0-9A-Za-z._-]*) old=65530 ;;\nesac\nsysctl -q -w vm.max_map_count=\"$old\"\nrm -f /etc/sysctl.d/99-tuxutil-max-map-count.conf\nrm -f \"$prevfile\"\n"
       ]
     ],
     "check": [
@@ -731,14 +731,14 @@
       [
         "sh",
         "-c",
-        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-bbr.conf\nqdisc=$(sysctl -n net.core.default_qdisc)\ncc=$(sysctl -n net.ipv4.tcp_congestion_control)\n# First, as some kernels ship without the BBR module, and nothing may change then.\nif ! sysctl -w net.ipv4.tcp_congestion_control=bbr; then\n    echo 'This kernel has no BBR module, so nothing was changed.' >&2\n    exit 1\nfi\nif [ ! -f \"$conf.qdisc.prev\" ]; then printf '%s\\n' \"$qdisc\" > \"$conf.qdisc.prev\"; fi\nif [ ! -f \"$conf.cc.prev\" ]; then printf '%s\\n' \"$cc\" > \"$conf.cc.prev\"; fi\nprintf '%s\\n' 'net.core.default_qdisc=fq' 'net.ipv4.tcp_congestion_control=bbr' > \"$conf\"\nsysctl -w net.core.default_qdisc=fq\n"
+        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-bbr.conf\nqdisc=$(sysctl -n net.core.default_qdisc)\ncc=$(sysctl -n net.ipv4.tcp_congestion_control)\ntmp=$conf.tmp.$$\ncleanup() {\n    trap '' INT TERM HUP\n    # A successful rename committed both settings and their undo marker.\n    [ -f \"$tmp\" ] || return 0\n    failed=no\n    if [ \"$restore_qdisc\" = yes ]; then sysctl -q -w net.core.default_qdisc=\"$qdisc\" || failed=yes; fi\n    if [ \"$restore_cc\" = yes ]; then sysctl -q -w net.ipv4.tcp_congestion_control=\"$cc\" || failed=yes; fi\n    rm -f \"$tmp\"\n    [ \"$failed\" = no ] || return 1\n    if [ \"$new_qdisc\" = yes ]; then rm -f \"$conf.qdisc.prev\"; fi\n    if [ \"$new_cc\" = yes ]; then rm -f \"$conf.cc.prev\"; fi\n}\nnew_qdisc=no\nnew_cc=no\nrestore_cc=no\nrestore_qdisc=no\ntrap cleanup EXIT\ntrap 'exit 1' INT TERM HUP\nprintf '%s\\n' 'net.core.default_qdisc=fq' 'net.ipv4.tcp_congestion_control=bbr' > \"$tmp\"\nif [ ! -f \"$conf.qdisc.prev\" ]; then new_qdisc=yes; printf '%s\\n' \"$qdisc\" > \"$conf.qdisc.prev\"; fi\nif [ ! -f \"$conf.cc.prev\" ]; then new_cc=yes; printf '%s\\n' \"$cc\" > \"$conf.cc.prev\"; fi\nrestore_cc=yes\nif ! sysctl -q -w net.ipv4.tcp_congestion_control=bbr; then\n    echo 'Could not enable BBR. The kernel may lack the BBR module.' >&2\n    exit 1\nfi\nrestore_qdisc=yes\nsysctl -q -w net.core.default_qdisc=fq\nmv -T \"$tmp\" \"$conf\"\ntrap - EXIT INT TERM HUP\n"
       ]
     ],
     "undo": [
       [
         "sh",
         "-c",
-        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-bbr.conf\nqdisc=fq_codel\ncc=cubic\nif [ -f \"$conf.qdisc.prev\" ]; then qdisc=$(cat \"$conf.qdisc.prev\"); fi\nif [ -f \"$conf.cc.prev\" ]; then cc=$(cat \"$conf.cc.prev\"); fi\ncase $qdisc in *[!0-9A-Za-z._-]*) qdisc=fq_codel ;; esac\ncase $cc in *[!0-9A-Za-z._-]*) cc=cubic ;; esac\nrm -f \"$conf\" \"$conf.qdisc.prev\" \"$conf.cc.prev\"\nsysctl -w net.core.default_qdisc=\"$qdisc\"\nsysctl -w net.ipv4.tcp_congestion_control=\"$cc\"\n"
+        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-bbr.conf\nqdisc=fq_codel\ncc=cubic\nif [ -f \"$conf.qdisc.prev\" ]; then qdisc=$(cat \"$conf.qdisc.prev\"); fi\nif [ -f \"$conf.cc.prev\" ]; then cc=$(cat \"$conf.cc.prev\"); fi\ncase $qdisc in *[!0-9A-Za-z._-]*) qdisc=fq_codel ;; esac\ncase $cc in *[!0-9A-Za-z._-]*) cc=cubic ;; esac\ncurrent=$(sysctl -n net.core.default_qdisc)\nsysctl -q -w net.core.default_qdisc=\"$qdisc\"\nif ! sysctl -q -w net.ipv4.tcp_congestion_control=\"$cc\"; then\n    sysctl -q -w net.core.default_qdisc=\"$current\"\n    exit 1\nfi\nrm -f \"$conf\"\nrm -f \"$conf.qdisc.prev\" \"$conf.cc.prev\"\n"
       ]
     ],
     "check": [
@@ -764,14 +764,14 @@
       [
         "sh",
         "-c",
-        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-inotify-watches.conf.prev\nif [ ! -f \"$prevfile\" ]; then\n    old=$(sysctl -n fs.inotify.max_user_watches)\n    printf '%s\\n' \"$old\" > \"$prevfile\"\nfi\nprintf '%s\\n' 'fs.inotify.max_user_watches=524288' > /etc/sysctl.d/99-tuxutil-inotify-watches.conf\nsysctl -w fs.inotify.max_user_watches=524288\n"
+        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-inotify-watches.conf\nold=$(sysctl -n fs.inotify.max_user_watches)\ntmp=$conf.tmp.$$\ncleanup() {\n    trap '' INT TERM HUP\n    # After the rename the config is committed and Undo needs the backup.\n    [ -f \"$tmp\" ] || return 0\n    if [ \"$restore\" = yes ] && ! sysctl -q -w fs.inotify.max_user_watches=\"$old\"; then\n        rm -f \"$tmp\"\n        return 1\n    fi\n    rm -f \"$tmp\"\n    if [ \"$new_prev\" = yes ]; then rm -f \"$conf.prev\"; fi\n}\nnew_prev=no\nrestore=no\ntrap cleanup EXIT\ntrap 'exit 1' INT TERM HUP\nprintf '%s\\n' 'fs.inotify.max_user_watches=524288' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    new_prev=yes\n    printf '%s\\n' \"$old\" > \"$conf.prev\"\nfi\nrestore=yes\nsysctl -q -w fs.inotify.max_user_watches=524288\nmv -T \"$tmp\" \"$conf\"\ntrap - EXIT INT TERM HUP\n"
       ]
     ],
     "undo": [
       [
         "sh",
         "-c",
-        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-inotify-watches.conf.prev\nif [ -f \"$prevfile\" ]; then old=$(cat \"$prevfile\"); else old=8192; fi\nif [ -z \"$old\" ]; then old=8192; fi\ncase $old in\n    *[!0-9A-Za-z._-]*) old=8192 ;;\nesac\nrm -f /etc/sysctl.d/99-tuxutil-inotify-watches.conf \"$prevfile\"\nsysctl -w fs.inotify.max_user_watches=\"$old\"\n"
+        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-inotify-watches.conf.prev\nif [ -f \"$prevfile\" ]; then old=$(cat \"$prevfile\"); else old=8192; fi\nif [ -z \"$old\" ]; then old=8192; fi\ncase $old in\n    *[!0-9A-Za-z._-]*) old=8192 ;;\nesac\nsysctl -q -w fs.inotify.max_user_watches=\"$old\"\nrm -f /etc/sysctl.d/99-tuxutil-inotify-watches.conf\nrm -f \"$prevfile\"\n"
       ]
     ],
     "check": [
@@ -1028,14 +1028,14 @@
       [
         "sh",
         "-c",
-        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-vfs-cache-pressure.conf.prev\nif [ ! -f \"$prevfile\" ]; then\n    old=$(sysctl -n vm.vfs_cache_pressure)\n    printf '%s\\n' \"$old\" > \"$prevfile\"\nfi\nprintf '%s\\n' 'vm.vfs_cache_pressure=50' > /etc/sysctl.d/99-tuxutil-vfs-cache-pressure.conf\nsysctl -w vm.vfs_cache_pressure=50\n"
+        "set -eu\nconf=/etc/sysctl.d/99-tuxutil-vfs-cache-pressure.conf\nold=$(sysctl -n vm.vfs_cache_pressure)\ntmp=$conf.tmp.$$\ncleanup() {\n    trap '' INT TERM HUP\n    # After the rename the config is committed and Undo needs the backup.\n    [ -f \"$tmp\" ] || return 0\n    if [ \"$restore\" = yes ] && ! sysctl -q -w vm.vfs_cache_pressure=\"$old\"; then\n        rm -f \"$tmp\"\n        return 1\n    fi\n    rm -f \"$tmp\"\n    if [ \"$new_prev\" = yes ]; then rm -f \"$conf.prev\"; fi\n}\nnew_prev=no\nrestore=no\ntrap cleanup EXIT\ntrap 'exit 1' INT TERM HUP\nprintf '%s\\n' 'vm.vfs_cache_pressure=50' > \"$tmp\"\nif [ ! -f \"$conf.prev\" ]; then\n    new_prev=yes\n    printf '%s\\n' \"$old\" > \"$conf.prev\"\nfi\nrestore=yes\nsysctl -q -w vm.vfs_cache_pressure=50\nmv -T \"$tmp\" \"$conf\"\ntrap - EXIT INT TERM HUP\n"
       ]
     ],
     "undo": [
       [
         "sh",
         "-c",
-        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-vfs-cache-pressure.conf.prev\nif [ -f \"$prevfile\" ]; then old=$(cat \"$prevfile\"); else old=100; fi\nif [ -z \"$old\" ]; then old=100; fi\ncase $old in\n    *[!0-9A-Za-z._-]*) old=100 ;;\nesac\nrm -f /etc/sysctl.d/99-tuxutil-vfs-cache-pressure.conf \"$prevfile\"\nsysctl -w vm.vfs_cache_pressure=\"$old\"\n"
+        "set -eu\nprevfile=/etc/sysctl.d/99-tuxutil-vfs-cache-pressure.conf.prev\nif [ -f \"$prevfile\" ]; then old=$(cat \"$prevfile\"); else old=100; fi\nif [ -z \"$old\" ]; then old=100; fi\ncase $old in\n    *[!0-9A-Za-z._-]*) old=100 ;;\nesac\nsysctl -q -w vm.vfs_cache_pressure=\"$old\"\nrm -f /etc/sysctl.d/99-tuxutil-vfs-cache-pressure.conf\nrm -f \"$prevfile\"\n"
       ]
     ],
     "check": [

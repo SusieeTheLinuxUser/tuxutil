@@ -474,10 +474,19 @@ fn a_stacked_image_gets_the_overlay_and_the_hostname_where_they_show() {
     for (tag, named, changed) in [
         ("stacked", "mhwdfs", &["rootfs", "mhwdfs"][..]),
         ("stacked-none", "none", &["rootfs"][..]),
+        ("fat-read", "fat-read", &[][..]),
+        ("fat-list", "fat-list", &[][..]),
         ("stacked-link", "linked", &[][..]),
     ] {
         let fx = Fixture::new(tag);
         build_stubs(&fx);
+        fx.stub(
+            "mdir",
+            r#"[ "$HOSTNAME_IN" != fat-list ] || exit 1
+            echo ::/README.txt
+            echo ::/EFI/BOOT/grub.cfg"#,
+        );
+        fx.stub("mcopy", "exit 1");
         fx.stub("unshare", UNSHARE);
         fx.stub(
             "xorriso",
@@ -497,6 +506,7 @@ case "$*" in
   *osirrox*)
     case "$before:$HOSTNAME_IN" in
       */livefs.sfs:linked) ln -s "$TUXUTIL_STUB_DIR/backup.sfs" "$last" ;;
+      */grub.cfg:fat-*) printf '%54sFAT16%42s' '' '' > "$last" ;;
       */grub.cfg:*) ln -s "$TUXUTIL_STUB_DIR/precious" "$last" ;;
       *) echo "hsqs$before" > "$last" ;;
     esac ;;
@@ -559,6 +569,18 @@ esac
                 ("HOSTNAME_IN", named),
             ],
         );
+        if named.starts_with("fat-") {
+            let expected = if named == "fat-list" {
+                "mdir failed"
+            } else {
+                "::/EFI/BOOT/grub.cfg"
+            };
+            assert!(!out.status.success());
+            assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+            assert!(!out_iso.exists());
+            assert!(!fx.dir.join("rebuild.txt").exists());
+            continue;
+        }
         if named == "linked" {
             assert!(!out.status.success());
             assert!(stderr(&out)

@@ -3979,8 +3979,10 @@ fn metadata_and_boot_with(
         }
         let dest = work.join("boot").join(path.trim_start_matches('/'));
         if let Err(err) = extract(iso, path, &dest) {
-            // Leave linked boot configs untouched in the original ISO.
-            if is_boot_config(path) && !dest.is_symlink() {
+            // A later entry may use this scratch path as a parent.
+            if dest.is_symlink() {
+                std::fs::remove_file(&dest).map_err(io_err)?;
+            } else if is_boot_config(path) {
                 return Err(err);
             }
             continue;
@@ -4281,6 +4283,12 @@ fn patch_fat(
                 &[("MTOOLS_SKIP_CHECK", "1")],
             )?;
             if got.code != 0 || !local.is_file() {
+                if is_boot_config(inner) {
+                    return Err(die(format!(
+                        "mcopy failed to extract {inner} from {image_s}: {}",
+                        got.stderr.trim()
+                    )));
+                }
                 continue;
             }
             let raw = std::fs::read(&local).map_err(io_err)?;
@@ -5299,6 +5307,30 @@ drwxr-xr-x 0/0 3 2024-01-01 00:00 squashfs-root/dev\n\
             compression: String::new(),
         };
         std::fs::write(&victim, "linux /vmlinuz quiet\n").unwrap();
+        let first = "/boot/linked-grub.cfg";
+        let result = metadata_and_boot_with(
+            Path::new("x.iso"),
+            &[first.into(), format!("{first}/made/grub.cfg")],
+            &work,
+            &info,
+            "L",
+            &args,
+            &args.kernel_arg,
+            &root,
+            &[],
+            |_iso, path, dest| {
+                std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                if path == first {
+                    symlink(&outside, dest).unwrap();
+                    return Err(die("linked boot config"));
+                }
+                Err(die("missing boot config"))
+            },
+        );
+        assert!(result.is_err());
+        assert!(!outside.join("made").exists());
+        assert!(work.join("meta/boot/boot/linked-grub.cfg/made").is_dir());
+
         metadata_and_boot_with(
             Path::new("x.iso"),
             &["/boot/grub/grub.cfg".into()],

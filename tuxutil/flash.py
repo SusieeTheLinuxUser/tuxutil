@@ -237,8 +237,9 @@ def parse_swaps(text):
     devices = []
     for line in (text or "").splitlines()[1:]:
         parts = line.split()
-        if parts and parts[0].startswith("/dev/"):
-            devices.append(parts[0])
+        if parts and parts[0].startswith("/"):
+            # /proc/swaps escapes whitespace and backslashes as octal.
+            devices.append(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), parts[0]))
     return devices
 
 
@@ -277,8 +278,15 @@ def mounts_by_disk(devices, parents, findmnt_doc, swaps_text, zram_backing=()):
     for node in devices.values():
         for label in mount_labels(node):
             add(node.get("path"), label)
-    for dev in parse_swaps(swaps_text):
-        add(dev, "swap")
+    for path in parse_swaps(swaps_text):
+        if path.startswith("/dev/"):
+            add(path, "swap")
+        else:
+            mount = covering_mount(path, findmnt_doc)
+            if mount is None:
+                unresolved.add("swap")
+            else:
+                add(device_from_source(mount.get("source")), "swap")
     # A zram writeback store holds live data on a disk no mount or swap shows.
     # One we cannot place blocks every disk, like any other unknown holder. A loop
     # store counts too: its backing file may sit on a stick mounted under /mnt.
@@ -411,14 +419,18 @@ def list_disks(normal, inverse, findmnt_doc, swaps_text, zram_backing=()):
     return rows
 
 
-def disks_holding_path(path, devices, parents, findmnt_doc):
-    real = canon(path)
+def covering_mount(real, findmnt_doc):
     best = None
     for mount in flatten_findmnt(findmnt_doc):
         target = mount.get("target") or ""
         if real == target or real.startswith(target.rstrip("/") + "/"):
             if best is None or len(target) > len(best.get("target") or ""):
                 best = mount
+    return best
+
+
+def disks_holding_path(path, devices, parents, findmnt_doc):
+    best = covering_mount(canon(path), findmnt_doc)
     if not best:
         return []
     return ancestor_disks(best.get("source"), devices, parents)
@@ -478,7 +490,6 @@ def prepare(iso, device, confirm, snapshot=None, expect_id=None):
             refuse(f"{real}: {reason}")
         # Not None: reason_for has just found this disk.
         disk = disk_id(node_for(real, build_topology(snapshot[0], snapshot[1])[0]))
-        # ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
         if expect_id is not None and not same_disk(disk, expect_id):
             refuse(f"{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again")
         size = _block_size(real, snapshot)
@@ -500,6 +511,7 @@ def prepare(iso, device, confirm, snapshot=None, expect_id=None):
         "device": real,
         "size": size,
         "block": block,
+        "stat": st,
         "id": disk,
     }
 
@@ -516,27 +528,26 @@ def _block_size(path, snapshot):
 
 
 def unmount_one(device, mountpoint):
-    if device and shutil.which("udisksctl"):
-        proc = subprocess.run(
-            ["udisksctl", "unmount", "-b", device],
-            check=False, capture_output=True, text=True,
-        )
-        if proc.returncode == 0:
-            return True
-    for target in (mountpoint, device):
-        if not target or target in {"swap", "[SWAP]"}:
-            continue
-        proc = subprocess.run(["umount", target], check=False, capture_output=True, text=True)
-        if proc.returncode == 0:
-            return True
-    return False
+    # Unmount only this mount. A device can have other, protected mounts.
+    if not device or not mountpoint or not is_data_mount(mountpoint):
+        return False
+    live = system.query(["findmnt", "-rn", "-o", "SOURCE", "--mountpoint", mountpoint], timeout=30)
+    sources = live.stdout.splitlines()
+    if live.returncode or not sources or canon(device_from_source(sources[-1])) != canon(device):
+        return False
+    return system.query(["umount", mountpoint], timeout=3600).returncode == 0
 
 
-def unmount_target(device):
+def unmount_target(device, expect_id):
     """Unmount filesystems that resolve onto this disk. Abort if any remain."""
     snapshot = load_snapshot()
+    reason = reason_for(device, *snapshot)
+    if reason:
+        refuse(f"{device}: {reason}")
     devices, parents = build_topology(snapshot[0], snapshot[1])
     wanted = canon(device)
+    if not same_disk(disk_id(node_for(wanted, devices)), expect_id):
+        refuse(f"{device} is no longer the disk you picked; refresh the list and pick again")
     pending = []
     for mount in flatten_findmnt(snapshot[2]):
         disks = ancestor_disks(mount.get("source"), devices, parents)
@@ -551,7 +562,7 @@ def unmount_target(device):
             pending.append((node.get("path"), label))
     seen = set()
     for dev, mountpoint in pending:
-        key = (dev, mountpoint)
+        key = (canon(dev), mountpoint)
         if key in seen:
             continue
         seen.add(key)
@@ -570,7 +581,7 @@ def prepare_for_write(iso, device, confirm, expect_id=None):
     """Check, unmount, then check again immediately before any write."""
     plan = prepare(iso, device, confirm, expect_id=expect_id)
     if plan["block"]:
-        unmount_target(plan["device"])
+        unmount_target(plan["device"], plan["id"])
     return prepare(iso, device, confirm, expect_id=plan["id"])
 
 
@@ -611,7 +622,8 @@ def hybrid_boot(iso):
         check=False, capture_output=True, text=True,
     )
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    if proc.returncode != 0 and "isohybrid" not in text.lower() and "System area" not in text and "No System Area" not in text:
+    # A partial summary cannot override a failed inspection.
+    if proc.returncode != 0 and not (proc.returncode == 1 and "No System Area was loaded" in text):
         refuse(f"xorriso could not inspect {iso}: {text.strip()}")
     return re.search(r"System area summary:.*\b(MBR|GPT)\b", text) is not None
 
@@ -657,7 +669,7 @@ def list_iso(iso):
     system.require_tools(["7z"])
     proc = subprocess.run(["7z", "l", "-slt", "-ba", iso], check=False, capture_output=True, text=True)
     # 7z uses exit status 1 for warnings (for example a quirky El Torito image).
-    if proc.returncode > 1:
+    if proc.returncode not in (0, 1):
         refuse(f"7z could not list {iso}: {(proc.stderr or '').strip()}")
     return parse_7z_slt(proc.stdout)
 
@@ -721,41 +733,49 @@ def assert_writable_target(path, block):
     return real
 
 
-def _open_target(path, block):
-    return open(assert_writable_target(path, block), "r+b", buffering=1024 * 1024)
+def check_media(fd, disk_id):
+    # Old kernels without diskseq supply a three-field ID. Keep their existing checks.
+    if disk_id and disk_id.count(":") == 3:
+        # BLKGETDISKSEQ = _IOR(0x12, 128, __u64).
+        seq = fcntl.ioctl(fd, 0x80081280, bytes(8))
+        if str(int.from_bytes(seq, sys.byteorder)) != disk_id.rsplit(":", 1)[1]:
+            refuse("target changed media since the safety checks (diskseq mismatch)")
 
 
 @contextmanager
-def held_device(path, block):
-    """Kernel check, then keep udev and desktop automounters away while writing.
-
-    O_EXCL fails with EBUSY if anything still holds the disk, including an md,
-    LVM or btrfs member that no lsblk mountpoint shows. udev skips probing a
-    disk under an exclusive BSD lock, so a half-written stick is not automounted.
-    """
-    if not block:
-        yield
-        return
-    try:
-        os.close(os.open(path, os.O_RDONLY | os.O_EXCL))
-    except OSError as err:
-        refuse(f"{path} is in use: {err.strerror}")
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
+def held_device(path, block, *, exclusive, checked=None, disk_id=None):
+    """Keep the checked file descriptor open through writing and verification."""
+    real = assert_writable_target(path, block)
+    flags = os.O_RDWR | (os.O_EXCL if block and exclusive else 0)
+    with os.fdopen(os.open(real, flags), "r+b", buffering=1024 * 1024) as dst:
+        fd = dst.fileno()
+        if block:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        held = os.fstat(fd)
+        if not os.path.samestat(held, os.stat(real)) or (
+                checked is not None and (not os.path.samestat(held, checked) or held.st_rdev != checked.st_rdev)):
+            refuse(f"{path} changed since the safety checks")
+        if block:
+            check_media(fd, disk_id)
+        if block and not exclusive:
+            # mkfs needs its own exclusive open. Probe after waiting for udev.
+            os.close(os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_EXCL))
+        yield dst
 
 
-def write_raw(iso, target, block, verify=True):
-    total = os.path.getsize(iso)
+def write_raw(iso, target, block, verify=True, target_size=None, checked=None, disk_id=None):
     written = 0
     source_hash = hashlib.sha256()
     step = 64 * 1024 * 1024
-    with held_device(target, block), open(iso, "rb") as src, _open_target(target, block) as dst:
-        while True:
-            block_bytes = src.read(1024 * 1024)
+    with held_device(target, block, exclusive=True, checked=checked, disk_id=disk_id) as dst, open(iso, "rb") as src:
+        initial = os.fstat(src.fileno())
+        total = initial.st_size
+        if not total:
+            refuse("ISO is empty")
+        if target_size is not None and total > target_size:
+            refuse(f"ISO is {total} bytes but the target is {target_size} bytes")
+        while written < total:
+            block_bytes = src.read(min(1024 * 1024, total - written))
             if not block_bytes:
                 break
             dst.write(block_bytes)
@@ -769,24 +789,33 @@ def write_raw(iso, target, block, verify=True):
                 system.progress(min(70, int(written * 70 / total)), "writing")
         dst.flush()
         os.fsync(dst.fileno())
-        if verify:
-            drop_cache(dst.fileno(), target)
-    if written != total:
-        refuse(f"short write: {written} of {total} bytes")
-    if not verify:
-        system.progress(100, "written")
-        return
-    system.progress(75, "verifying")
+        if written != total:
+            refuse(f"short write: {written} of {total} bytes")
 
-    def on_progress(done):
-        if total and (done == total or done % (32 * 1024 * 1024) < 1024 * 1024):
-            system.progress(75 + int(25 * done / total), "verifying")
+        def check_source():
+            current = os.fstat(src.fileno())
+            if (current.st_size, current.st_mtime_ns) != (total, initial.st_mtime_ns):
+                refuse("ISO changed while writing; flash again with a finished download")
 
-    readback = sha256_file(target, length=total, on_progress=on_progress)
-    if readback != source_hash.hexdigest():
-        refuse("SHA-256 of the target does not match the ISO")
-    print(f"flash: verified raw write {readback}", flush=True)
-    system.progress(100, "verified")
+        check_source()
+        if not verify:
+            system.progress(100, "written")
+            return
+        drop_cache(dst.fileno(), f"/proc/{os.getpid()}/fd/{dst.fileno()}")
+        system.progress(75, "verifying")
+
+        def on_progress(done):
+            if done == total or done % (32 * 1024 * 1024) < 1024 * 1024:
+                system.progress(75 + int(25 * done / total), "verifying")
+
+        # sha256_file closes its input. Give it a duplicate of the locked descriptor.
+        dst.seek(0)
+        readback = sha256_file(os.dup(dst.fileno()), length=total, on_progress=on_progress)
+        check_source()
+        if readback != source_hash.hexdigest():
+            refuse("SHA-256 of the target does not match the ISO")
+        print(f"flash: verified raw write {readback}", flush=True)
+        system.progress(100, "verified")
 
 
 def make_scratch():
@@ -800,7 +829,7 @@ def mtools_env():
     return env
 
 
-def partition_and_format(target, block):
+def partition_and_format(target, block, held=None, disk_id=None):
     """MBR with one FAT32 partition (type 0x0C), formatted in place. No loop device.
 
     Not an EFI System Partition: Windows does not mount those, so Setup boots
@@ -810,6 +839,9 @@ def partition_and_format(target, block):
     --no-tell-kernel keeps partition nodes from appearing mid-write.
     """
     target = assert_writable_target(target, block)
+    if block and held is not None:
+        target = f"/proc/{os.getpid()}/fd/{held.fileno()}"
+        check_media(held.fileno(), disk_id)
     system.run(
         ["sfdisk", "--wipe", "always", "--wipe-partitions", "always",
          "--no-reread", "--no-tell-kernel", target],
@@ -824,6 +856,8 @@ def partition_and_format(target, block):
     length = int(parts[0]["size"]) * sector
     # -I: the kernel still lists the old partitions (--no-tell-kernel), and mkfs would
     # refuse a disk with children. We already checked this target ourselves.
+    if block and held is not None:
+        check_media(held.fileno(), disk_id)
     system.run(["mkfs.vfat", "-I", "-F", "32", "-n", "TUXUTIL", f"--offset={mkfs_offset}",
                 target, str(length // 1024)])
     return offset, length
@@ -848,20 +882,36 @@ def image_spec(target, offset):
     return f"{target}@@{offset}"
 
 
-def copy_tree(src, target, offset):
+def copy_tree(src, target, offset, held=None, disk_id=None):
     entries = sorted(path for path in Path(src).iterdir())
-    files = [path for path in Path(src).rglob("*") if path.is_file()]
-    if not files:
-        refuse("ISO extract has no files")
     # -o: don't prompt when a name already exists. stdin is closed so mtools
     # cannot fall back to an interactive question.
     cmd = ["mcopy", "-b", "-s", "-n", "-o", "-i", image_spec(target, offset), *map(str, entries), "::/"]
+    if held is not None:
+        check_media(held.fileno(), disk_id)
     system.run(cmd, env=mtools_env(), stdin=subprocess.DEVNULL)
 
 
-def verify_tree(src, target, offset):
+def tree_files(src):
+    # Path.rglob can silently skip unreadable directories.
+    def visit(folder):
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    yield from visit(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    yield Path(entry.path)
+
+    files = list(visit(src))
+    if not files:
+        refuse("ISO extract has no files")
+    return files
+
+
+def verify_tree(src, target, offset, files):
     spec = image_spec(target, offset)
-    files = [path for path in Path(src).rglob("*") if path.is_file()]
+    if not files:
+        refuse("ISO extract has no files")
     total = sum(path.stat().st_size for path in files) or 1
     done = 0
     for path in files:
@@ -925,9 +975,11 @@ def split_oversized_wims(tree):
                 refuse(f"{part.name} is still over the FAT32 limit")
             print(f"flash: {part.name} {part.stat().st_size} bytes", flush=True)
         system.run(["wimlib-imagex", "info", str(parts[0])])
-    for path in Path(tree).rglob("*"):
-        if path.is_file() and path.stat().st_size > FAT32_MAX_FILE:
+    files = tree_files(tree)
+    for path in files:
+        if path.stat().st_size > FAT32_MAX_FILE:
             refuse(f"{path} is over the FAT32 4 GiB limit")
+    return files
 
 
 def extract_iso(iso, dest):
@@ -959,27 +1011,26 @@ def write_windows(iso, device, confirm, verify=True, expect_id=None):
         # 7z invents this for the El Torito image. It is not on the ISO's filesystem.
         shutil.rmtree(root / "[BOOT]", ignore_errors=True)
         system.progress(30, "preparing install images")
-        split_oversized_wims(root)
+        files = split_oversized_wims(root)
         # Extract can take a long time. Unmount and check again before touching the disk.
         plan = prepare_for_write(iso, device, confirm, expect_id)
-        payload = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
+        payload = sum(path.stat().st_size for path in files)
         # ponytail: 5% is a rough allowance for FAT tables and cluster slack.
         if payload > plan["size"] * 0.95:
             refuse(f"files are {payload} bytes and the target is {plan['size']} bytes")
-        with held_device(plan["device"], plan["block"]):
+        with held_device(plan["device"], plan["block"], exclusive=False,
+                         checked=plan["stat"], disk_id=plan.get("id")) as dst:
+            fd = dst.fileno()
+            target = f"/proc/{os.getpid()}/fd/{fd}" if plan["block"] else plan["device"]
             system.progress(45, "partitioning")
-            offset, _length = partition_and_format(plan["device"], plan["block"])
+            offset, _length = partition_and_format(plan["device"], plan["block"], dst, plan.get("id"))
             system.progress(55, "copying files")
-            copy_tree(root, plan["device"], offset)
-            fd = os.open(plan["device"], os.O_RDWR)
-            try:
-                os.fsync(fd)
-                drop_cache(fd, plan["device"])
-            finally:
-                os.close(fd)
+            copy_tree(root, target, offset, dst if plan["block"] else None, plan.get("id"))
+            os.fsync(fd)
+            drop_cache(fd, target)
             if verify:
                 system.progress(80, "verifying")
-                verify_tree(root, plan["device"], offset)
+                verify_tree(root, target, offset, files)
         if plan["block"]:
             # The lock is gone, so the kernel can now see the finished table.
             system.run(["blockdev", "--rereadpt", plan["device"]], check=False)
@@ -1043,7 +1094,10 @@ def cancel_on_stdin_eof():
                 pass
         except OSError:
             pass
-        print("flash: cancelled; flash the stick again before using it.", flush=True)
+        try:
+            print("flash: cancelled; flash the stick again before using it.", flush=True)
+        except (OSError, ValueError):
+            pass  # The GUI may have closed stdout along with stdin.
         # Repeated, as one that lands just before the main thread blocks wouldn't wake it. stop ignores the rest.
         while True:
             os.kill(os.getpid(), signal.SIGTERM)
@@ -1068,7 +1122,8 @@ def cmd_write_root(args):
             write_windows(args.iso, args.device, args.confirm, verify=not args.no_verify, expect_id=plan["id"])
         else:
             plan = prepare_for_write(args.iso, args.device, args.confirm, plan["id"])
-            write_raw(plan["iso"], plan["device"], plan["block"], verify=not args.no_verify)
+            write_raw(plan["iso"], plan["device"], plan["block"], verify=not args.no_verify,
+                      target_size=plan["size"], checked=plan["stat"], disk_id=plan["id"])
     except subprocess.CalledProcessError as err:
         refuse(f"command failed ({err.returncode}): {shlex.join(str(part) for part in err.cmd)}")
     except OSError as err:

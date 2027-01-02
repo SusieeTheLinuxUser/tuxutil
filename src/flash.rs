@@ -1060,7 +1060,6 @@ fn prepare_with(
         }
         let (devices, _p) = build_topology(&snap.0, &snap.1);
         id = node_for(&real, &devices).map(disk_id);
-        // ponytail: diskseq is read from sysfs, not BLKGETDISKSEQ on the held fd.
         if expect_id.is_some_and(|e| !id.as_deref().is_some_and(|id| same_disk(id, e))) {
             return Err(refuse(format!(
                 "{real} is no longer the disk you picked (was it swapped?); refresh the list and pick again"
@@ -1257,18 +1256,30 @@ fn unmount_one(device: Option<&str>, mountpoint: Option<&str>) -> bool {
 }
 
 /// Unmount filesystems that resolve onto this disk. Abort if any remain.
-pub fn unmount_target(device: &str) -> Result<(), CliErr> {
-    unmount_target_impl(device, &load_snapshot()?, &load_snapshot, &unmount_one)
+pub fn unmount_target(device: &str, expect_id: &str) -> Result<(), CliErr> {
+    unmount_target_impl(
+        device,
+        expect_id,
+        &load_snapshot()?,
+        &load_snapshot,
+        &unmount_one,
+    )
 }
 
 fn unmount_target_impl(
     device: &str,
+    expect_id: &str,
     snapshot: &Snapshot,
     reload: &dyn Fn() -> Result<Snapshot, CliErr>,
     unmount: &dyn Fn(Option<&str>, Option<&str>) -> bool,
 ) -> Result<(), CliErr> {
     let (devices, parents) = build_topology(&snapshot.0, &snapshot.1);
     let wanted = canon(device);
+    if !node_for(&wanted, &devices).is_some_and(|node| same_disk(&disk_id(node), expect_id)) {
+        return Err(refuse(format!(
+            "{device} is no longer the disk you picked; refresh the list and pick again"
+        )));
+    }
     // Apply the refusal policy to THIS (newer) snapshot before unmounting
     // anything: a protected mount that appeared since the last check must
     // refuse the write, not be unmounted. Data mounts stay unmountable.
@@ -1376,13 +1387,16 @@ fn prepare_for_write_with(
     expect_id: Option<&str>,
     test_mode: bool,
     meta: &dyn Fn(&str) -> std::io::Result<DeviceMeta>,
-    unmount: &dyn Fn(&str) -> Result<(), CliErr>,
+    unmount: &dyn Fn(&str, &str) -> Result<(), CliErr>,
 ) -> Result<Plan, CliErr> {
     let plan = prepare_with(iso, device, confirm, first, expect_id, test_mode, meta)?;
-    if plan.block {
-        unmount(&plan.device)?;
-    }
     let id = plan.id.as_deref();
+    if plan.block {
+        unmount(
+            &plan.device,
+            id.ok_or_else(|| refuse("missing disk identity".into()))?,
+        )?;
+    }
     prepare_with(iso, device, confirm, second, id, test_mode, meta)
 }
 
@@ -1463,12 +1477,29 @@ pub struct HeldDevice {
     file: Option<std::fs::File>,
 }
 
+// Old kernels omit the fourth ID field. If present, require the same media
+// even when a card reader keeps its device node and major/minor numbers.
+fn check_diskseq(
+    id: Option<&str>,
+    read: impl FnOnce() -> std::io::Result<u64>,
+) -> Result<(), CliErr> {
+    if let Some(expected) = id.and_then(|id| id.split(':').nth(3)) {
+        if read().map_err(write_failed)?.to_string() != expected {
+            return Err(refuse(
+                "media changed since the safety checks (diskseq mismatch)".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl HeldDevice {
     pub fn acquire(
         path: &str,
         block: bool,
         expect_rdev: u64,
         exclusive: bool,
+        id: Option<&str>,
     ) -> Result<HeldDevice, CliErr> {
         if !block {
             return Ok(HeldDevice { file: None });
@@ -1492,6 +1523,7 @@ impl HeldDevice {
         let held = HeldDevice { file: Some(file) };
         held.check_rdev(expect_rdev)?;
         lock_exclusive(fd, LOCK_WAIT).map_err(in_use)?;
+        held.check_media(id)?;
         if !exclusive {
             // Only now: the desktop may have mounted the stick during the wait.
             // Read-only, as closing a writable open makes udev lock the disk.
@@ -1499,6 +1531,21 @@ impl HeldDevice {
             open(&own, libc::O_RDONLY | libc::O_EXCL).map_err(in_use)?;
         }
         Ok(held)
+    }
+
+    fn check_media(&self, id: Option<&str>) -> Result<(), CliErr> {
+        let Some(file) = self.file() else {
+            return Ok(());
+        };
+        let fd = file.as_raw_fd();
+        check_diskseq(id, || {
+            let mut seq = 0u64;
+            // BLKGETDISKSEQ writes one u64 to the supplied pointer.
+            if unsafe { libc::ioctl(fd, libc::_IOR::<u64>(0x12, 128), &mut seq) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(seq)
+        })
     }
 
     /// The held device, for writing and read-back through the same open.
@@ -1650,6 +1697,7 @@ impl Read for FdReader<'_> {
 /// validated; the open image's size is re-validated against it before a single
 /// byte is written. `expect_rdev` is the st_rdev the checks approved (0 for a
 /// regular file): the write binds its open fd to that identity.
+#[allow(clippy::too_many_arguments)]
 pub fn write_raw_with(
     iso: &str,
     target: &str,
@@ -1658,6 +1706,7 @@ pub fn write_raw_with(
     test_mode: bool,
     target_size: u64,
     expect_rdev: u64,
+    id: Option<&str>,
 ) -> Result<(), CliErr> {
     let dst_path = assert_writable_target_with(target, block, test_mode, &real_meta)?;
     let mut written: u64 = 0;
@@ -1667,13 +1716,9 @@ pub fn write_raw_with(
     // Validate the OPEN source's size against the target capacity before
     // writing anything: if the ISO grew since the checks, refuse now
     // instead of writing past the validated length.
-    let total = {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(src.as_raw_fd(), &mut st) } != 0 {
-            return Err(write_failed(std::io::Error::last_os_error()));
-        }
-        st.st_size as u64
-    };
+    let initial = src.metadata().map_err(write_failed)?;
+    let total = initial.len();
+    let modified = initial.modified().map_err(write_failed)?;
     if total == 0 {
         return Err(refuse("ISO is empty".to_string()));
     }
@@ -1685,7 +1730,7 @@ pub fn write_raw_with(
     {
         // One open, bound to the approved device, is used for the write AND
         // the read-back: no pathname is reopened in between.
-        let held = HeldDevice::acquire(target, block, expect_rdev, true)?; // raw: keep the O_EXCL claim
+        let held = HeldDevice::acquire(target, block, expect_rdev, true, id)?; // raw: keep the O_EXCL claim
         held.check_rdev(expect_rdev)?;
         let owned_dst;
         let dst: &std::fs::File = match held.file() {
@@ -1729,6 +1774,16 @@ pub fn write_raw_with(
         if unsafe { libc::fsync(dst.as_raw_fd()) } != 0 {
             return Err(write_failed(std::io::Error::last_os_error()));
         }
+        let check_source = || {
+            let current = src.metadata().map_err(write_failed)?;
+            if current.len() != total || current.modified().map_err(write_failed)? != modified {
+                return Err(refuse(
+                    "ISO changed while writing; flash again with a finished download".into(),
+                ));
+            }
+            Ok(())
+        };
+        check_source()?;
         if verify {
             drop_cache(dst.as_raw_fd());
             system::progress(75, "verifying");
@@ -1753,6 +1808,7 @@ pub fn write_raw_with(
                     }),
                 )?,
             };
+            check_source()?;
             if readback != hex_of(source_hash) {
                 return Err(refuse(
                     "SHA-256 of the target does not match the ISO".to_string(),
@@ -1821,11 +1877,8 @@ fn hybrid_summary_line_has_boot(text: &str) -> bool {
 /// MBR or GPT system area (isohybrid, grub2-mbr, ...). Microsoft ISOs have no
 /// system area; their files are read with 7z.
 fn hybrid_boot_from_output(code: i32, text: &str, iso: &str) -> Result<bool, CliErr> {
-    if code != 0
-        && !text.to_lowercase().contains("isohybrid")
-        && !text.contains("System area")
-        && !text.contains("No System Area")
-    {
+    // A partial summary cannot override a failed inspection.
+    if code != 0 && !(code == 1 && text.contains("No System Area was loaded")) {
         return Err(refuse(format!(
             "xorriso could not inspect {iso}: {}",
             text.trim()
@@ -1921,7 +1974,7 @@ pub fn list_iso(iso: &str) -> Result<Vec<HashMap<String, String>>, CliErr> {
         Duration::from_secs(300),
     );
     // 7z uses exit status 1 for warnings (for example a quirky El Torito image).
-    if out.code > 1 {
+    if !matches!(out.code, 0 | 1) {
         return Err(refuse(format!(
             "7z could not list {iso}: {}",
             out.stderr.trim()
@@ -1993,22 +2046,25 @@ impl Drop for ScratchGuard {
     }
 }
 
-fn rglob_files(root: &Path) -> Vec<PathBuf> {
-    fn visit(dir: &Path, out: &mut Vec<PathBuf>) {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for entry in rd.flatten() {
-                let path = entry.path();
-                match entry.file_type() {
-                    Ok(ft) if ft.is_dir() => visit(&path, out),
-                    Ok(ft) if ft.is_file() => out.push(path),
-                    _ => {}
-                }
+pub fn tree_files(root: &Path) -> Result<Vec<PathBuf>, CliErr> {
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                visit(&entry.path(), out)?;
+            } else if kind.is_file() {
+                out.push(entry.path());
             }
         }
+        Ok(())
     }
     let mut out = Vec::new();
-    visit(root, &mut out);
-    out
+    visit(root, &mut out).map_err(write_failed)?;
+    if out.is_empty() {
+        return Err(refuse("ISO extract has no files".into()));
+    }
+    Ok(out)
 }
 
 /// Return (mkfs.vfat --offset, byte offset). sfdisk's start and mkfs.vfat
@@ -2039,7 +2095,7 @@ pub fn partition_and_format_with(
     block: bool,
     test_mode: bool,
 ) -> Result<(u64, u64), CliErr> {
-    partition_and_format_on(target, target, block, test_mode)
+    partition_and_format_on(target, target, block, test_mode, || Ok(()))
 }
 
 /// Partition and format `tool_path`, after asserting on `assert_path`. For a
@@ -2051,9 +2107,11 @@ pub fn partition_and_format_on(
     tool_path: &str,
     block: bool,
     test_mode: bool,
+    check_media: impl Fn() -> Result<(), CliErr>,
 ) -> Result<(u64, u64), CliErr> {
     let _asserted = assert_writable_target_with(assert_path, block, test_mode, &real_meta)?;
     let target = tool_path.to_string();
+    check_media()?;
     system::run_opts(
         &[
             "sfdisk".into(),
@@ -2095,6 +2153,7 @@ pub fn partition_and_format_on(
     let length = psize * sector;
     // -I: the kernel still lists the old partitions (--no-tell-kernel), and
     // mkfs would refuse a disk with children. We already checked this target.
+    check_media()?;
     system::run(
         &[
             "mkfs.vfat".into(),
@@ -2117,15 +2176,18 @@ fn image_spec(target: &str, offset: u64) -> String {
     format!("{target}@@{offset}")
 }
 
-pub fn copy_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> {
+pub fn copy_tree(
+    src: &Path,
+    target: &str,
+    offset: u64,
+    check_media: impl Fn() -> Result<(), CliErr>,
+) -> Result<(), CliErr> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
-        .map(|rd| rd.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
+        .map_err(write_failed)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()
+        .map_err(write_failed)?;
     entries.sort();
-    let files = rglob_files(src);
-    if files.is_empty() {
-        return Err(refuse("ISO extract has no files".to_string()));
-    }
     // -o: don't prompt when a name already exists. stdin is /dev/null so mtools
     // cannot fall back to an interactive question.
     let mut cmd = vec![
@@ -2139,6 +2201,7 @@ pub fn copy_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> {
     ];
     cmd.extend(entries.iter().map(|p| p.to_string_lossy().into_owned()));
     cmd.push("::/".into());
+    check_media()?;
     system::run_with(
         &cmd,
         true,
@@ -2149,16 +2212,21 @@ pub fn copy_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> {
     Ok(())
 }
 
-pub fn verify_tree(src: &Path, target: &str, offset: u64) -> Result<(), CliErr> {
-    let spec = image_spec(target, offset);
-    let files = rglob_files(src);
-    let total: u64 = files
+fn tree_size(files: &[PathBuf]) -> Result<u64, CliErr> {
+    files
         .iter()
-        .map(|f| f.metadata().map(|m| m.len()).unwrap_or(0))
-        .sum::<u64>()
-        .max(1);
+        .map(|f| f.metadata().map(|m| m.len()).map_err(write_failed))
+        .sum()
+}
+
+pub fn verify_tree(src: &Path, target: &str, offset: u64, files: &[PathBuf]) -> Result<(), CliErr> {
+    let spec = image_spec(target, offset);
+    if files.is_empty() {
+        return Err(refuse("ISO extract has no files".into()));
+    }
+    let total = tree_size(files)?.max(1);
     let mut done: u64 = 0;
-    for path in &files {
+    for path in files {
         let rel = path
             .strip_prefix(src)
             .unwrap_or(path)
@@ -2225,7 +2293,7 @@ pub fn find_named(root: &Path, relative: &str) -> Option<PathBuf> {
     Some(current)
 }
 
-pub fn split_oversized_wims(tree: &Path) -> Result<(), CliErr> {
+pub fn split_oversized_wims(tree: &Path) -> Result<Vec<PathBuf>, CliErr> {
     let Some(sources) = find_named(tree, "sources") else {
         return Err(refuse("Windows ISO has no sources directory".to_string()));
     };
@@ -2309,15 +2377,16 @@ pub fn split_oversized_wims(tree: &Path) -> Result<(), CliErr> {
             )));
         }
     }
-    for path in rglob_files(tree) {
-        if path.metadata().map(|m| m.len()).unwrap_or(0) > FAT32_MAX_FILE {
+    let files = tree_files(tree)?;
+    for path in &files {
+        if path.metadata().map_err(write_failed)?.len() > FAT32_MAX_FILE {
             return Err(refuse(format!(
                 "{} is over the FAT32 4 GiB limit",
                 path.display()
             )));
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 pub fn extract_iso(iso: &str, dest: &Path) -> Result<(), CliErr> {
@@ -2394,13 +2463,10 @@ pub fn write_windows(
     // 7z invents this for the El Torito image. It is not on the ISO's filesystem.
     let _ = std::fs::remove_dir_all(root.join("[BOOT]"));
     system::progress(30, "preparing install images");
-    split_oversized_wims(&root)?;
+    let files = split_oversized_wims(&root)?;
     // Extract can take a long time. Unmount and check again before touching the disk.
     let plan = prepare_for_write(iso, device, confirm, expect_id)?;
-    let payload: u64 = rglob_files(&root)
-        .iter()
-        .map(|f| f.metadata().map(|m| m.len()).unwrap_or(0))
-        .sum();
+    let payload = tree_size(&files)?;
     // ponytail: 5% is a rough allowance for FAT tables and cluster slack.
     if payload as f64 > plan.size as f64 * 0.95 {
         return Err(refuse(format!(
@@ -2409,20 +2475,31 @@ pub fn write_windows(
         )));
     }
     {
-        let held = HeldDevice::acquire(&plan.device, plan.block, plan.rdev, false)?; // FAT tools reopen via /proc/<pid>/fd/N
-                                                                                     // Every destructive tool runs through the held open: /proc/<pid>/fd/N
-                                                                                     // for a block device (a pathname could be re-resolved to a replacement
-                                                                                     // stick between check and write), the plain path for a test file.
+        let held = HeldDevice::acquire(
+            &plan.device,
+            plan.block,
+            plan.rdev,
+            false,
+            plan.id.as_deref(),
+        )?; // FAT tools reopen via /proc/<pid>/fd/N
+            // Every destructive tool runs through the held open: /proc/<pid>/fd/N
+            // for a block device (a pathname could be re-resolved to a replacement
+            // stick between check and write), the plain path for a test file.
         let tool_path = held.device_path().unwrap_or_else(|| plan.device.clone());
         held.check_rdev(plan.rdev)?;
-        let _held = held;
+        let check_media = || held.check_media(plan.id.as_deref());
         system::progress(45, "partitioning");
-        let (offset, _length) =
-            partition_and_format_on(&plan.device, &tool_path, plan.block, test_mode())?;
+        let (offset, _length) = partition_and_format_on(
+            &plan.device,
+            &tool_path,
+            plan.block,
+            test_mode(),
+            check_media,
+        )?;
         system::progress(55, "copying files");
-        copy_tree(&root, &tool_path, offset)?;
+        copy_tree(&root, &tool_path, offset, check_media)?;
         // fsync/drop the held fd itself — no pathname reopen.
-        if let Some(f) = _held.file() {
+        if let Some(f) = held.file() {
             let fd = f.as_raw_fd();
             let sync = unsafe { libc::fsync(fd) };
             let sync_err = std::io::Error::last_os_error();
@@ -2433,7 +2510,7 @@ pub fn write_windows(
         }
         if verify {
             system::progress(80, "verifying");
-            verify_tree(&root, &tool_path, offset)?;
+            verify_tree(&root, &tool_path, offset, &files)?;
         }
     }
     if plan.block {
@@ -2579,6 +2656,7 @@ pub fn cmd_write_root(args: &WriteArgs) -> Result<i32, CliErr> {
                 test_mode(),
                 plan.size,
                 plan.rdev,
+                plan.id.as_deref(),
             )?;
             if plan.block {
                 // The lock is gone, so the kernel can now see the new layout.
@@ -3265,6 +3343,9 @@ mod write_tests {
 }
 
 #[cfg(test)]
+const TEST_ID: &str = "8589934592:Stick:S2";
+
+#[cfg(test)]
 mod writer_tests {
     use super::*;
 
@@ -3406,6 +3487,14 @@ mod writer_tests {
         );
         assert!(find_named(tmp.path(), "sources/boot.wim").is_none());
         assert!(find_named(tmp.path(), "nope/x").is_none());
+    }
+
+    #[test]
+    fn empty_extract_is_refused_before_copy() {
+        let tmp = TempDir::new("empty-extract");
+        std::fs::create_dir(tmp.path().join("sources")).unwrap();
+        assert!(tree_files(&tmp.path().join("missing")).is_err());
+        assert!(split_oversized_wims(tmp.path()).is_err());
     }
 
     #[test]
@@ -3651,12 +3740,18 @@ mod writer_tests {
         );
         let again = stick_snap(r#"{"filesystems":[]}"#, "");
         let calls = std::cell::RefCell::new(Vec::new());
-        let err = unmount_target_impl(TEST_DISK, &snap, &|| Ok(again.clone()), &|dev, mp| {
-            calls
-                .borrow_mut()
-                .push((dev.map(String::from), mp.map(String::from)));
-            false
-        })
+        let err = unmount_target_impl(
+            TEST_DISK,
+            TEST_ID,
+            &snap,
+            &|| Ok(again.clone()),
+            &|dev, mp| {
+                calls
+                    .borrow_mut()
+                    .push((dev.map(String::from), mp.map(String::from)));
+                false
+            },
+        )
         .unwrap_err();
         match err {
             CliErr::Msg(m) => assert!(
@@ -3684,8 +3779,14 @@ mod writer_tests {
             r#"{"filesystems":[{"target":"/run/media/user/STICK","source":"/dev/tuxutiltest0p1","fstype":"vfat"}]}"#,
             "",
         );
-        let err = unmount_target_impl(TEST_DISK, &mounted, &|| Ok(still.clone()), &|_, _| true)
-            .unwrap_err();
+        let err = unmount_target_impl(
+            TEST_DISK,
+            TEST_ID,
+            &mounted,
+            &|| Ok(still.clone()),
+            &|_, _| true,
+        )
+        .unwrap_err();
         match err {
             CliErr::Msg(m) => assert!(
                 m.contains("/run/media/user/STICK is still mounted on /dev/tuxutiltest0"),
@@ -3695,7 +3796,48 @@ mod writer_tests {
         }
         // once nothing is mounted anymore, the recheck passes
         let empty = stick_snap(r#"{"filesystems":[]}"#, "");
-        unmount_target_impl(TEST_DISK, &mounted, &|| Ok(empty.clone()), &|_, _| true).unwrap();
+        unmount_target_impl(
+            TEST_DISK,
+            TEST_ID,
+            &mounted,
+            &|| Ok(empty.clone()),
+            &|_, _| true,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn replacement_is_refused_before_unmounting_its_data() {
+        let tmp = TempDir::new("swap-before-unmount");
+        let iso = temp_iso(tmp.path());
+        let picked = stick_snap(r#"{"filesystems":[]}"#, "");
+        let mut replacement = picked.clone();
+        replacement.0["blockdevices"][0]["serial"] = v(r#""other""#);
+        let called = std::cell::Cell::new(false);
+        let result = prepare_for_write_with(
+            iso.to_str().unwrap(),
+            TEST_DISK,
+            TEST_DISK,
+            Some(picked),
+            Some(replacement.clone()),
+            None,
+            false,
+            &fake_block_meta,
+            &|dev, id| {
+                unmount_target_impl(
+                    dev,
+                    id,
+                    &replacement,
+                    &|| Ok(replacement.clone()),
+                    &|_, _| {
+                        called.set(true);
+                        true
+                    },
+                )
+            },
+        );
+        assert!(result.is_err());
+        assert!(!called.get(), "the replacement was already unmounted");
     }
 
     #[test]
@@ -3729,7 +3871,7 @@ mod writer_tests {
                 expect,
                 false,
                 &fake_block_meta,
-                &|dev| {
+                &|dev, _| {
                     unmounted.set(true);
                     assert_eq!(dev, TEST_DISK);
                     Ok(())
@@ -4030,13 +4172,22 @@ mod review_fix_tests {
     }
 
     #[test]
+    fn same_reader_new_card_is_refused() {
+        let id = Some("4:Reader:S:17");
+        assert!(check_diskseq(id, || Ok(18)).is_err());
+        assert!(check_diskseq(id, || Ok(17)).is_ok());
+        assert!(check_diskseq(id, || Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        check_diskseq(Some("4:Reader:S"), || panic!("no diskseq")).unwrap();
+    }
+
+    #[test]
     fn held_device_refuses_a_device_identity_mismatch() {
         // A regular file stands in for a block device here (never a real /dev
         // node): with an expected rdev that cannot match, the open is refused.
         let tmp = TempDir::new("held");
         let f = tmp.path().join("disk.img");
         std::fs::write(&f, vec![0u8; 64]).unwrap();
-        let err = match HeldDevice::acquire(f.to_str().unwrap(), true, 0xdeadbeef, true) {
+        let err = match HeldDevice::acquire(f.to_str().unwrap(), true, 0xdeadbeef, true, None) {
             Err(e) => e,
             Ok(_) => panic!("expected a refusal"),
         };
@@ -4045,10 +4196,10 @@ mod review_fix_tests {
             _ => panic!(),
         }
         // no expectation: the open succeeds and is flocked (regular files allow it)
-        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true, None).unwrap();
         assert!(held.file().is_some());
         // test files hold nothing
-        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false, None).unwrap();
         assert!(held.file().is_none());
     }
 
@@ -4067,7 +4218,7 @@ mod review_fix_tests {
                 std::thread::sleep(Duration::from_millis(100));
                 drop(udev);
             });
-            let _held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, exclusive).unwrap();
+            let _held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, exclusive, None).unwrap();
             done.join().unwrap();
             // A holder that stays is still refused in the end.
             let late = std::fs::File::open(&f).unwrap();
@@ -4081,7 +4232,7 @@ mod review_fix_tests {
         let tmp = TempDir::new("toollock");
         let f = tmp.path().join("disk.img");
         std::fs::write(&f, vec![0u8; 64]).unwrap();
-        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, false).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, false, None).unwrap();
         let mut tool = std::process::Command::new("/bin/sleep")
             .arg("60")
             .spawn()
@@ -4115,6 +4266,7 @@ mod review_fix_tests {
         let unmounted = std::cell::Cell::new(false);
         let err = unmount_target_impl(
             "/dev/tuxutiltest0",
+            TEST_ID,
             &snap,
             &|| Ok(again.clone()),
             &|_, _| {
@@ -4165,12 +4317,18 @@ mod review_fix_tests {
             Vec::new(),
         );
         let calls = std::cell::RefCell::new(Vec::new());
-        unmount_target_impl(&disk_path, &snap, &|| Ok(again.clone()), &|dev, mp| {
-            calls
-                .borrow_mut()
-                .push((dev.map(String::from), mp.map(String::from)));
-            true
-        })
+        unmount_target_impl(
+            &disk_path,
+            TEST_ID,
+            &snap,
+            &|| Ok(again.clone()),
+            &|dev, mp| {
+                calls
+                    .borrow_mut()
+                    .push((dev.map(String::from), mp.map(String::from)));
+                true
+            },
+        )
         .unwrap();
         // the by-uuid alias and the lsblk node resolved to the same device:
         // exactly one unmount for the one mountpoint, and the alias itself is
@@ -4222,7 +4380,7 @@ mod toctou_fix_tests {
         std::fs::create_dir_all(&work).unwrap();
         let f = work.join("disk.img");
         std::fs::write(&f, b"device-bytes").unwrap();
-        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), true, 0, true, None).unwrap();
         let fd_path = held.device_path().expect("block holds have a device_path");
         // /proc/<pid>/fd/N, not /proc/self (that would resolve in the tool child)
         let expected = format!("/proc/{}/fd/", std::process::id());
@@ -4238,7 +4396,7 @@ mod toctou_fix_tests {
         }
         held.check_rdev(0).unwrap();
         // test files expose no device path
-        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false).unwrap();
+        let held = HeldDevice::acquire(f.to_str().unwrap(), false, 0, false, None).unwrap();
         assert!(held.device_path().is_none());
     }
 
@@ -4262,6 +4420,7 @@ mod toctou_fix_tests {
             true, // test mode
             50,   // validated capacity: smaller than the 100-byte ISO
             0,    // regular file: no rdev binding
+            None,
         )
         .unwrap_err();
         match err {
@@ -4285,6 +4444,7 @@ mod toctou_fix_tests {
             true,
             1000,
             0,
+            None,
         )
         .unwrap();
         let got = std::fs::read(&target).unwrap();

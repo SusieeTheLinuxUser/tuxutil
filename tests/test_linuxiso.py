@@ -264,6 +264,47 @@ class FirstBootTest(unittest.TestCase):
 
 
 class ScratchTest(unittest.TestCase):
+    def test_failed_unmount_stops_repack_and_keeps_mount_for_cleanup(self):
+        mounts = linuxiso._Mounts()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            mounts.add(root / "proc")
+            with patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=1)) as run:
+                with self.assertRaisesRegex(SystemExit, "proc"):
+                    linuxiso._umount_children(root, mounts)
+                mounts.umount_all()
+                self.assertEqual(run.call_count, 2)
+
+    def test_failed_build_leaves_another_namespace_output_alone(self):
+        # Both builders are PID 1 inside their own unshare --pid namespace.
+        with tempfile.TemporaryDirectory() as folder:
+            scratch = Path(folder, "work")
+            scratch.mkdir()
+            out = Path(folder, "out.iso")
+            out.write_bytes(b"previous")
+            other = Path(folder, "out.iso.1.partial")
+            other.write_bytes(b"other build")
+            image = "/arch/x86_64/airootfs.sfs"
+            args = SimpleNamespace(iso=str(Path(folder, "in.iso")), output=str(out),
+                                   label="", hostname="", overlay=None, first_boot=None,
+                                   add_pkg=[], remove_pkg=[], compression="", kernel_arg=[], default_timeout=None)
+            def no_space(cmd):
+                Path(cmd[cmd.index("-outdev") + 1]).write_bytes(b"partial")
+                raise OSError(28, "No space left on device")
+            with patch.object(os, "getpid", return_value=1), \
+                    patch.object(linuxiso, "list_iso_files", return_value=[image]), \
+                    patch.object(linuxiso, "volume_label", return_value="ARCH"), \
+                    patch.object(linuxiso, "_primary_kind", return_value="squashfs"), \
+                    patch.object(linuxiso, "_materialize", return_value=(scratch, {"iso_path": image})), \
+                    patch.object(linuxiso, "_repack", return_value=scratch / "new.sfs"), \
+                    patch.object(linuxiso, "_metadata_and_boot", return_value=([], {})), \
+                    patch.object(linuxiso, "patch_appended_partitions", return_value=[]), \
+                    patch.object(linuxiso, "run", side_effect=no_space), \
+                    self.assertRaisesRegex(OSError, "No space"):
+                linuxiso.inner_build(args, scratch)
+            self.assertEqual(out.read_bytes(), b"previous")
+            self.assertEqual(other.read_bytes(), b"other build")
+
     def test_existing_work_folder_survives_and_scratch_is_removed(self):
         with tempfile.TemporaryDirectory() as folder:
             tmp = Path(folder)
@@ -397,6 +438,17 @@ class IsoMetadataTest(unittest.TestCase):
         text = "aaa  ./grub.cfg.sig\nbbb  ./.grub.cfg.sig\n"
         self.assertEqual(linuxiso.drop_md5_rows(text, ["/grub.cfg.sig"]), "bbb  ./.grub.cfg.sig\n")
 
+    def test_fat_listing_and_boot_extraction_failures_stop_the_build(self):
+        failed = SimpleNamespace(returncode=1, stderr="read failed")
+        for name in ("", "::/EFI/BOOT/grub.cfg", "::/README.txt"):
+            listed = SimpleNamespace(returncode=0, stdout=name, stderr="") if name else failed
+            with self.subTest(name=name), patch.object(linuxiso.subprocess, "run", side_effect=[listed, failed]):
+                if name.endswith("README.txt"):
+                    self.assertFalse(linuxiso._patch_fat("efi.img", old_label="", new_label="", kernel_args=[], timeout=5))
+                else:
+                    with self.assertRaisesRegex(SystemExit, "grub.cfg" if name else "mdir"):
+                        linuxiso._patch_fat("efi.img", old_label="", new_label="", kernel_args=[], timeout=5)
+
     def test_the_timeout_goes_only_into_fat_boot_configs(self):
         written = {}
 
@@ -521,6 +573,26 @@ class ImageSymlinkTest(unittest.TestCase):
         self.assertEqual(self.victim.read_text(), "precious")
         linuxiso._restore_resolv(self.root, saved)
         self.assertEqual(os.readlink(self.root / "etc/resolv.conf"), "../run/resolv.conf")
+
+    def test_skipped_boot_link_cannot_become_a_parent(self):
+        first = "/boot/grub/grub.cfg"
+        paths = [first, first + "/made/grub.cfg"]
+        work = self.root / "work"
+
+        def extract(cmd):
+            dest = Path(cmd[-1])
+            if cmd[-2] == first:
+                dest.symlink_to(self.outside)
+            else:
+                raise SystemExit("missing boot config")
+
+        with patch.object(linuxiso, "run", side_effect=extract) as run, self.assertRaisesRegex(
+                SystemExit, "missing boot config"):
+            linuxiso._metadata_and_boot("x.iso", paths, work, {"squashfs": "/live/fs.squashfs"},
+                                        "L", self.args(kernel_arg=[], label=""), self.root, {})
+        self.assertEqual(run.call_count, 2)
+        self.assertFalse((self.outside / "made").exists())
+        self.assertTrue((work / "meta/boot/boot/grub/grub.cfg/made").is_dir())
 
     def test_symlinked_boot_config_is_left_alone(self):
         def extract(_iso, _path, dest):

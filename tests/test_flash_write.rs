@@ -327,6 +327,26 @@ fn regular_file_outside_test_mode_is_refused() {
 // --- the real writer, on a regular file (test mode) ---
 
 #[test]
+fn failed_inspector_never_starts_a_write() {
+    for (tool, failure) in [
+        ("7z", "kill -KILL $$"),
+        ("xorriso", "kill -KILL $$"),
+        ("xorriso", "exit 5"),
+    ] {
+        let fx = Fixture::new(tool);
+        write_stub(
+            &fx.dir,
+            tool,
+            &format!("echo 'System area summary: MBR'; {failure}"),
+        );
+        let out = fx.run_write(&[]);
+        assert_eq!(std::fs::read(&fx.stick).unwrap(), vec![0; 1000], "{tool}");
+        assert!(!out.status.success(), "{tool}: {}", stdout(&out));
+        assert!(stderr(&out).contains(tool), "{}", stderr(&out));
+    }
+}
+
+#[test]
 fn raw_write_round_trip_via_the_binary() {
     let fx = Fixture::new("roundtrip");
     // a payload bigger than one 1 MiB block, with a recognizable tail
@@ -367,6 +387,23 @@ fn raw_write_no_verify_skips_the_readback() {
 }
 
 #[test]
+fn changed_raw_source_is_not_verified() {
+    // A hard link makes the write itself change the source mtime deterministically.
+    let fx = Fixture::new("source-changed");
+    std::fs::remove_file(&fx.stick).unwrap();
+    std::fs::hard_link(&fx.iso, &fx.stick).unwrap();
+    for flags in [&[][..], &["--no-verify"][..]] {
+        std::fs::File::open(&fx.iso)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let out = fx.run_write(flags);
+        assert!(stderr(&out).contains("ISO changed"), "{}", stdout(&out));
+        assert!(!stdout(&out).contains("verified raw write"));
+    }
+}
+
+#[test]
 fn write_raw_library_round_trip() {
     // The same round trip through the library, like Python's
     // test_raw_write_round_trip calling flash.write_raw directly. Test mode
@@ -394,6 +431,7 @@ fn write_raw_library_round_trip() {
         true, // test mode, explicit
         payload.len() as u64,
         0, // regular file: no rdev binding
+        None,
     )
     .unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), payload);
@@ -604,6 +642,53 @@ fn losing_the_gui_stops_the_tool_and_removes_the_scratch_folder() {
 // --- the Windows (FAT hybrid) path, refused before any wipe ---
 
 #[test]
+fn recheck_card_before_format() {
+    // Isolate the fake tool PATH from the other tests in this process.
+    if std::env::var_os("TUXUTIL_TEST_CARD").is_none() {
+        let fx = Fixture::new("card-tools");
+        write_stub(
+            &fx.dir,
+            "sfdisk",
+            r#"
+            if [ "$1" = --json ]; then
+                echo '{"partitiontable":{"partitions":[{"start":2048,"size":4096}]}}'
+            else
+                echo partitioned > "$TUXUTIL_TEST_CARD"
+            fi
+        "#,
+        );
+        write_stub(
+            &fx.dir,
+            "mkfs.vfat",
+            r#"echo formatted > "$TUXUTIL_TEST_CARD""#,
+        );
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recheck_card_before_format"])
+            .env("PATH", &fx.dir)
+            .env("TUXUTIL_TEST_CARD", fx.dir.join("stage"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let stage = PathBuf::from(std::env::var_os("TUXUTIL_TEST_CARD").unwrap());
+    for swapped in [true, false] {
+        let target = stage.parent().unwrap().join(".work/stick.img");
+        let target = target.to_str().unwrap();
+        let result = tuxutil::flash::partition_and_format_on(target, target, false, true, || {
+            let seq = if swapped && stage.exists() { 18 } else { 17 };
+            if seq != 17 {
+                return Err(tuxutil::flash::refuse("diskseq mismatch".into()));
+            }
+            Ok(())
+        });
+        assert_eq!(result.is_err(), swapped);
+        let expected = if swapped { "partitioned" } else { "formatted" };
+        assert_eq!(std::fs::read_to_string(&stage).unwrap().trim(), expected);
+    }
+}
+
+#[test]
 fn windows_path_refuses_a_too_small_target_before_wiping() {
     let fx = Fixture::new("winsmall");
     // 7z lists a sources/install.wim (so detect_mode picks "windows") and
@@ -730,11 +815,13 @@ fn fat_partition_copy_and_verify_on_an_image_file() {
             &fd_path,
             false,
             true,
+            || Ok(()),
         )
         .unwrap();
         assert_eq!(fd_offset, offset);
-        tuxutil::flash::copy_tree(&src, &fd_path, fd_offset).unwrap();
-        tuxutil::flash::verify_tree(&src, &fd_path, fd_offset).unwrap();
+        let files = tuxutil::flash::tree_files(&src).unwrap();
+        tuxutil::flash::copy_tree(&src, &fd_path, fd_offset, || Ok(())).unwrap();
+        tuxutil::flash::verify_tree(&src, &fd_path, fd_offset, &files).unwrap();
     }
     assert!(length > 32 * 1024 * 1024);
     // Windows does not mount an EFI System Partition, so Setup would fail:
@@ -747,8 +834,9 @@ fn fat_partition_copy_and_verify_on_an_image_file() {
     assert_eq!(table["partitiontable"]["label"], "dos");
     assert_eq!(table["partitiontable"]["partitions"][0]["type"], "c");
 
-    tuxutil::flash::copy_tree(&src, target.to_str().unwrap(), offset).unwrap();
-    tuxutil::flash::verify_tree(&src, target.to_str().unwrap(), offset).unwrap();
+    let files = tuxutil::flash::tree_files(&src).unwrap();
+    tuxutil::flash::copy_tree(&src, target.to_str().unwrap(), offset, || Ok(())).unwrap();
+    tuxutil::flash::verify_tree(&src, target.to_str().unwrap(), offset, &files).unwrap();
     // still a regular file: test mode never opened a block device
     assert!(target.metadata().unwrap().is_file());
 
@@ -880,6 +968,23 @@ fn windows_fat_path_end_to_end_with_stubs() {
         records.iter().all(|r| *r == expected),
         "every mcopy call must use the exact image spec {expected:?}, got {records:?}"
     );
+    // Lose one scratch file after the copy. The other file still verifies.
+    write_stub(
+        &fx.dir,
+        "mcopy",
+        r#"
+        for a in "$@"; do
+            case "$a" in
+                */extract/setup.exe) rm -f "$a" ;;
+                ::/*) rel="${a#::/}" ;;
+            esac
+        done
+        if [ "$a" = "-" ]; then cat "$TUXUTIL_STUB_TREE/$rel"; fi
+    "#,
+    );
+    let out = fx.run_env(&args, &env_refs, &[]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("flash: verified"));
     // scratch cleaned up
     let leftovers: Vec<_> = std::fs::read_dir(&fx.work)
         .unwrap()

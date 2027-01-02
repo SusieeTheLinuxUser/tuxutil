@@ -995,7 +995,12 @@ pub fn query(cmd: &[String], timeout: Duration) -> Output {
     });
     match rx.recv_timeout(timeout) {
         Ok(Ok(output)) => Output {
-            code: output.status.code().unwrap_or(1),
+            // Like subprocess.returncode, keep a signal distinct from exit 1
+            // (a warning for 7z, whose partial listing must never authorize a flash).
+            code: output.status.code().unwrap_or_else(|| {
+                use std::os::unix::process::ExitStatusExt;
+                -output.status.signal().unwrap_or(1)
+            }),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         },

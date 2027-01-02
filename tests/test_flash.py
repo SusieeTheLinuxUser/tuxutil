@@ -53,6 +53,16 @@ def held(reason):
 
 
 class SafetyTest(unittest.TestCase):
+    def test_swapfile_on_a_data_mount_blocks_its_disk(self):
+        usb = disk("sdx", "/dev/sdx", 8 << 30, "usb", True)
+        other = disk("sdy", "/dev/sdy", 8 << 30, "usb", True)
+        snapshot = snap([usb, other], [
+            {"target": "/", "source": "/dev/sdy"},
+            {"target": "/mnt/My Disk", "source": "/dev/sdx[/data]"},
+        ], "Filename Type Size Used Priority\n/mnt/My\\040Disk/swap file 128 1 -2\n")
+        self.assertIn("swap", flash.reason_for("/dev/sdx", *snapshot))
+        self.assertNotIn("swap", flash.reason_for("/dev/sdy", *snapshot))
+
     def test_nvme_system_disk_refused(self):
         normal, inverse, mounts, swaps, _zram = snap([
             disk("nvme0n1", "/dev/nvme0n1", 4000787030016, "nvme", False, model="Samsung SSD 990", children=[
@@ -436,6 +446,27 @@ class WriteGuardTest(unittest.TestCase):
         self.assertTrue(first.endswith(":17"), first)
         self.assertNotEqual(first, second)
 
+    def test_unmount_refuses_a_replacement_or_new_system_mount(self):
+        dev = "/dev/tuxutiltest0"
+        picked = disk("tuxutiltest0", dev, 8 << 30, "usb", True)
+        for mount, model in [("/boot", "Disk"), ("/mnt/photos", "Replacement")]:
+            with self.subTest(mount=mount):
+                current = snap([dict(picked, model=model, mountpoints=[mount])])
+                with mock.patch.object(flash, "prepare", return_value={
+                        "block": True, "device": dev, "id": flash.disk_id(picked)}), \
+                        mock.patch.object(flash, "load_snapshot", return_value=current), \
+                        mock.patch.object(flash, "unmount_one") as unmount:
+                    with self.assertRaises(SystemExit):
+                        flash.prepare_for_write("image.iso", dev, dev)
+                    unmount.assert_not_called()
+
+    def test_unmount_never_falls_back_to_a_different_mount(self):
+        def fake(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, "/dev/other\n", "")
+        with mock.patch.object(flash.subprocess, "run", side_effect=fake) as run:
+            self.assertFalse(flash.unmount_one("/dev/tuxutiltest0", "/mnt/photos"))
+            self.assertEqual([c.args[0][0] for c in run.call_args_list], ["findmnt"])
+
     def test_a_swap_during_unmount_is_refused_by_the_recheck(self):
         stick = lambda model, serial: snap([dict(disk("sdb", "/dev/sdb", 8 << 30, "usb", True, model=model), serial=serial)])
         picked = flash.disk_id(dict(disk("sdb", "/dev/sdb", 8 << 30, "usb", True, model="A"), serial="1"))
@@ -575,6 +606,17 @@ class WriteGuardTest(unittest.TestCase):
         self.addCleanup(proc.stdout.close)
         return proc, target
 
+    def test_cancel_with_broken_stdout(self):
+        with mock.patch.object(flash.os, "getpgrp", return_value=os.getpid()), \
+                mock.patch.object(flash.signal, "signal"), mock.patch.object(flash.threading, "Thread") as thread:
+            flash.cancel_on_stdin_eof()
+        with mock.patch.object(flash.os, "read", return_value=b""), \
+                mock.patch("builtins.print", side_effect=BrokenPipeError), \
+                mock.patch.object(flash.os, "kill", side_effect=SystemExit) as kill:
+            with self.assertRaises(SystemExit):
+                thread.call_args.kwargs["target"]()
+            kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
+
     def test_closing_stdin_stops_the_real_writer(self):
         proc, target = self.run_real_writer(subprocess.PIPE, "--cancel-on-eof")
         output, _ = proc.communicate(timeout=60)  # Closes stdin.
@@ -610,6 +652,209 @@ class WriteGuardTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, output)
         self.assertNotIn("cancelled", output)
         self.assertTrue(target.read_bytes().endswith(b"END"))
+
+    def test_failed_inspector_never_starts_a_write(self):
+        os.environ[flash.TEST_ENV] = "1"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            iso, target = work / "x.iso", work / "disk.img"
+            iso.write_bytes(b"new")
+            for tool, status in (("7z", -signal.SIGKILL), ("xorriso", -signal.SIGKILL), ("xorriso", 5)):
+                target.write_bytes(b"keep")
+                def fake(cmd, **kwargs):
+                    code = status if cmd[0] == tool else 0
+                    return subprocess.CompletedProcess(cmd, code, "System area summary: MBR\n", "")
+                with self.subTest(tool=tool, status=status), mock.patch.object(system, "require_tools"), \
+                        mock.patch.object(flash.signal, "signal"), \
+                        mock.patch.object(flash.subprocess, "run", side_effect=fake):
+                    with self.assertRaisesRegex(SystemExit, tool):
+                        flash.cmd_write_root(argparse_ns(str(iso), str(target), str(target)))
+                    self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_iso_grown_while_waiting_for_the_disk_does_not_overwrite_it(self):
+        os.environ[flash.TEST_ENV] = "1"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            iso, target = work / "x.iso", work / "disk.img"
+            iso.write_bytes(b"new")
+            target.write_bytes(b"keep")
+            check = flash.prepare_for_write
+            def grow(*args):
+                plan = check(*args)
+                iso.write_bytes(b"too big")
+                return plan
+            with mock.patch.object(flash, "prepare_for_write", side_effect=grow), \
+                    mock.patch.object(flash.signal, "signal"), \
+                    mock.patch.object(flash, "detect_mode", return_value=("raw", [])):
+                with self.assertRaisesRegex(SystemExit, "7 bytes"):
+                    flash.cmd_write_root(argparse_ns(str(iso), str(target), str(target)))
+            self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_raw_write_refuses_a_replacement_during_lock_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            iso, target = work / "x.iso", work / "disk.img"
+            iso.write_bytes(b"new")
+            target.write_bytes(b"old")
+
+            def swap(fd, operation):
+                target.rename(work / "unplugged")
+                target.write_bytes(b"keep")
+
+            # Exercise the block-device lock path on regular files only.
+            with mock.patch.object(flash, "assert_writable_target", return_value=str(target)), \
+                    mock.patch.object(flash.fcntl, "flock", side_effect=swap) as lock:
+                with self.assertRaisesRegex(SystemExit, "changed"):
+                    flash.write_raw(str(iso), str(target), True, verify=False)
+            lock.assert_called_once()
+            self.assertEqual(target.read_bytes(), b"keep")
+            self.assertEqual((work / "unplugged").read_bytes(), b"old")
+
+    def test_recheck_card_before_each_windows_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            os.environ[flash.WORK_ENV] = str(work)
+            target = work / "disk.img"
+            target.write_bytes(b"old" * 1000)
+            plan = {"block": True, "size": 3000, "device": str(target), "stat": target.stat(), "id": "3000:R:S:17"}
+            table = {"partitiontable": {"partitions": [{"start": 2048, "size": 4096}]}}
+
+            def extract(_iso, dest):
+                (dest / "sources").mkdir(parents=True)
+                (dest / "sources/install.wim").write_bytes(b"wim")
+
+            def tool(cmd, **kwargs):
+                if cmd[0] in ("sfdisk", "mkfs.vfat", "mcopy"):
+                    writes.append(cmd[0])
+
+            def sequence(fd, request, buf):
+                return (18 if len(writes) == swap_after else 17).to_bytes(8, sys.byteorder)
+
+            with mock.patch.object(flash, "assert_writable_target", return_value=str(target)), \
+                    mock.patch.object(flash, "prepare_for_write", return_value=plan), \
+                    mock.patch.object(flash, "extract_iso", extract), mock.patch.object(system, "require_tools"), \
+                    mock.patch.object(flash, "capture", return_value=json.dumps(table)), \
+                    mock.patch.object(flash.fcntl, "ioctl", side_effect=sequence), \
+                    mock.patch.object(system, "run", side_effect=tool):
+                for swap_after in (1, 2, None):
+                    writes = []
+                    with self.subTest(swap_after=swap_after):
+                        if swap_after:
+                            with self.assertRaisesRegex(SystemExit, "diskseq"):
+                                flash.write_windows("win.iso", str(target), str(target), verify=False)
+                        else:
+                            flash.write_windows("win.iso", str(target), str(target), verify=False)
+                        self.assertEqual(writes, ["sfdisk", "mkfs.vfat", "mcopy"][:swap_after])
+
+    def test_windows_tools_keep_the_same_target_after_partitioning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            os.environ[flash.WORK_ENV] = str(work)
+            target = work / "disk.img"
+            target.write_bytes(b"old" * 1000)
+            plan = {"block": True, "size": 3000, "device": str(target), "stat": target.stat()}
+
+            def extract(_iso, dest):
+                (dest / "sources").mkdir(parents=True)
+                (dest / "sources/install.wim").write_bytes(b"wim")
+
+            def tool(cmd, **kwargs):
+                if cmd[0] == "sfdisk":
+                    target.rename(work / "unplugged")
+                    target.write_bytes(b"keep")
+                if cmd[0] in {"sfdisk", "mkfs.vfat", "mcopy"}:
+                    path = cmd[-1] if cmd[0] == "sfdisk" else cmd[-2]
+                    if cmd[0] == "mcopy":
+                        path = cmd[cmd.index("-i") + 1].split("@@")[0]
+                    self.assertTrue(os.path.samefile(path, work / "unplugged"), cmd)
+
+            table = {"partitiontable": {"partitions": [{"start": 2048, "size": 4096}]}}
+            with mock.patch.object(flash, "assert_writable_target", return_value=str(target)), \
+                    mock.patch.object(flash, "prepare_for_write", return_value=plan), \
+                    mock.patch.object(flash, "extract_iso", extract), \
+                    mock.patch.object(flash, "capture", return_value=json.dumps(table)), \
+                    mock.patch.object(system, "require_tools"), mock.patch.object(system, "run", side_effect=tool):
+                flash.write_windows("win.iso", str(target), str(target), verify=False)
+            self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_changed_raw_source_is_not_verified(self):
+        os.environ[flash.TEST_ENV] = "1"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            iso, target = work / "x.iso", work / "stick"
+            for verify in (True, False):
+                iso.write_bytes(b"new")
+                target.write_bytes(b"keep")
+                def change(_fd):
+                    if verify:
+                        iso.write_bytes(b"new data")
+                    else:
+                        os.utime(iso, ns=(0, 0))
+                with mock.patch.object(os, "fsync", side_effect=change), self.assertRaisesRegex(SystemExit, "changed"):
+                    flash.write_raw(str(iso), str(target), False, verify)
+                self.assertEqual(target.read_bytes(), b"newp")
+
+    def test_tree_listing_error_is_fatal(self):
+        with mock.patch.object(os, "scandir", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                flash.tree_files("extract")
+
+    def test_empty_extract_is_refused_before_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            (tree / "sources").mkdir()
+            with self.assertRaisesRegex(SystemExit, "no files"):
+                flash.split_oversized_wims(tree)
+
+    def test_missing_scratch_file_cannot_pass_verification(self):
+        os.environ[flash.TEST_ENV] = "1"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp, ".work")
+            work.mkdir()
+            os.environ[flash.WORK_ENV] = str(work)
+            iso, target = work / "x.iso", work / "stick"
+            iso.write_bytes(b"iso")
+            target.write_bytes(b"disk")
+
+            def extract(_iso, tree):
+                (tree / "sources").mkdir(parents=True)
+                (tree / "sources/install.wim").write_bytes(b"x")
+
+            def copy(tree, *_):
+                (tree / "sources/install.wim").unlink()
+
+            with mock.patch.object(system, "require_tools"), mock.patch.object(flash, "extract_iso", extract), \
+                    mock.patch.object(flash, "partition_and_format", return_value=(0, 4)), \
+                    mock.patch.object(flash, "copy_tree", copy), self.assertRaises(FileNotFoundError):
+                flash.write_windows(str(iso), str(target), str(target))
+
+    def test_same_reader_new_card_is_refused_after_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp, "disk.img")
+            target.write_bytes(b"keep")
+            plan = {"block": True, "stat": target.stat(), "id": "4:Reader:S:17",
+                    "size": 4, "device": str(target), "iso": str(Path(tmp, "x.iso"))}
+            Path(plan["iso"]).write_bytes(b"new")
+            with mock.patch.object(flash, "prepare", return_value=plan), \
+                    mock.patch.object(flash, "prepare_for_write", return_value=plan), \
+                    mock.patch.object(flash, "assert_writable_target", return_value=str(target)), \
+                    mock.patch.object(flash, "detect_mode", return_value=("raw", [])), \
+                    mock.patch.object(flash.signal, "signal"), mock.patch.object(flash.fcntl, "flock") as lock, \
+                    mock.patch.object(flash.fcntl, "ioctl") as ioctl:
+                def read_seq(fd, request, buf):
+                    lock.assert_called_once_with(fd, flash.fcntl.LOCK_EX)
+                    self.assertEqual(request, 0x80081280)
+                    return (18).to_bytes(8, sys.byteorder)
+                ioctl.side_effect = read_seq
+                with self.assertRaisesRegex(SystemExit, "diskseq"):
+                    flash.cmd_write_root(argparse_ns(plan["iso"], str(target), str(target)))
+                self.assertEqual(target.read_bytes(), b"keep")
 
     def test_raw_write_round_trip(self):
         os.environ[flash.TEST_ENV] = "1"
@@ -759,8 +1004,9 @@ class FatCopyTest(unittest.TestCase):
                 table = json.loads(subprocess.check_output(["sfdisk", "--json", str(target)]))
                 self.assertEqual(table["partitiontable"]["label"], "dos")
                 self.assertEqual(table["partitiontable"]["partitions"][0]["type"], "c")
+                files = flash.tree_files(src)
                 flash.copy_tree(src, str(target), _offset)
-                flash.verify_tree(src, str(target), _offset)
+                flash.verify_tree(src, str(target), _offset, files)
                 self.assertTrue(stat.S_ISREG(target.stat().st_mode))
         finally:
             os.environ.pop(flash.TEST_ENV, None)
